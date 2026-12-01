@@ -1,0 +1,70 @@
+name: build-u60-openwrt
+
+# 手动触发：仓库页面 Actions -> 左侧 build-u60-openwrt -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: '安装脚本内置的固件托管地址（末尾不带斜杠）'
+        required: false
+        default: 'http://192.168.0.2:8000'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350   # GitHub 单任务上限 6 小时，留出余量
+    steps:
+      - name: 释放磁盘空间（GitHub runner 默认只剩约 14GB，不够编 OpenWrt）
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: false
+
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-setuptools python3-pyelftools rsync swig unzip \
+            zlib1g-dev file wget curl xz-utils pkg-config ccache quilt
+
+      - name: 修正配置（默认配置关掉了 unshare / dropbearconvert，脚本却要拷这两个文件）
+        run: |
+          sed -i 's/^# CONFIG_PACKAGE_unshare is not set$/CONFIG_PACKAGE_unshare=y/' \
+            configs/u60-b31-stage5.config
+          sed -i 's/^# CONFIG_PACKAGE_dropbearconvert is not set$/CONFIG_PACKAGE_dropbearconvert=y/' \
+            configs/u60-b31-stage5.config
+          grep -nE 'CONFIG_PACKAGE_(unshare|dropbearconvert)' configs/u60-b31-stage5.config
+
+      - name: 缓存已下载的源码（二次编译省 10–20 分钟）
+        uses: actions/cache@v4
+        with:
+          path: build/work/openwrt/dl
+          key: dl-${{ hashFiles('configs/u60-b31-stage5.config') }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ hashFiles('configs/u60-b31-stage5.config') }}-
+
+      - name: 全量编译（OpenWrt + FreeType + C 守护进程 + 打包）
+        env:
+          JOBS: 4
+        run: ./scripts/build-from-source.sh --base-url "${{ inputs.base_url }}"
+
+      - name: 打印产物指纹
+        run: |
+          ls -lh dist/
+          cat dist/*.sha256
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: u60pro-openwrt-25.12.6-universal
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
