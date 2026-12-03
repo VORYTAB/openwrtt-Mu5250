@@ -1,7 +1,7 @@
 /*
  * ui_main.c - 60 FPS Pure Native Frosted-Glass Touchscreen UI for ZTE U60 Pro (OpenWrt 25.12.6)
  *             FreeType Vector Typography + Starry Earth Horizon + 5 Main Pages + 11 Subpages
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "gfx.h"
 #include "state.h"
@@ -2156,7 +2156,8 @@ static int build_cover_notifs(const u60_state_t *s, ui_nav_t *nv,
             snprintf(it->title, sizeof(it->title), "%s",
                      cl->hostname[0] ? cl->hostname : (cl->wired ? "有线终端" : "无线终端"));
             if (cl->wired) {
-                snprintf(it->line1, sizeof(it->line1), "USB 有线接入 · 在线终端 %d 台", s->client_n);
+                const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
+                snprintf(it->line1, sizeof(it->line1), "%s · 在线终端 %d 台", ub, s->client_n);
                 if (dl_mbps > 0)
                     snprintf(it->line2, sizeof(it->line2), "IP %s · ↓ %d Mbps", cl->ip, dl_mbps);
                 else
@@ -2810,13 +2811,20 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
     gfx_val_unit(g, 176, 309, v1, 26, th->txt_main, 4, "台", 12, th->txt_muted, ALIGN_LEFT);
     if (s->client_n > 0) {
         int wired_n = 0, wl_n = 0;
+        const char *wired_proto = "USB-CDC-NCM";
         for (int i = 0; i < s->client_n; i++) {
-            if (s->clients[i].wired) wired_n++; else wl_n++;
+            if (s->clients[i].wired) {
+                if (wired_n == 0 && s->clients[i].band[0] && strcmp(s->clients[i].band, "有线") != 0)
+                    wired_proto = s->clients[i].band;
+                wired_n++;
+            } else {
+                wl_n++;
+            }
         }
         if (wired_n > 0 && wl_n > 0)
-            snprintf(buf, sizeof(buf), "无线 %d · 有线 %d", wl_n, wired_n);
+            snprintf(buf, sizeof(buf), "无线 %d · USB %d", wl_n, wired_n);
         else if (wired_n > 0)
-            snprintf(buf, sizeof(buf), "USB 有线直连");
+            snprintf(buf, sizeof(buf), "%s", wired_proto);
         else
             snprintf(buf, sizeof(buf), "无线 %s 在线", s->clients[0].band[0] ? s->clients[0].band : "5G");
     } else if (s->oc_running) {
@@ -2873,7 +2881,7 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
         else
             snprintf(buf, sizeof(buf), "温度 %d °C", s->temp_bat);
     } else if (pkind == 3) {
-        double pw = (s->bat_power_w > 0.05) ? s->bat_power_w : s->power_w;
+        double pw = (s->otg_power_w > 0.01) ? s->otg_power_w : s->power_w;
         if (pw > 0.05) snprintf(buf, sizeof(buf), "输出 %.1f W", pw);
         else snprintf(buf, sizeof(buf), "温度 %d °C", s->temp_bat);
     } else if (pkind == 1) {
@@ -3073,10 +3081,8 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
                     FONT_UI, 14, 132);
         gfx_text_vcenter(g, FONT_UI, 14, 64, 323, hfit, th->txt_main, 255, ALIGN_LEFT);
         if (cl->wired) {
-            if (cl->rate_mbps > 0)
-                snprintf(buf, sizeof(buf), "有线 %d Mbps · %s", cl->rate_mbps, cl->ip);
-            else
-                snprintf(buf, sizeof(buf), "USB 有线 · %s", cl->ip);
+            const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
+            snprintf(buf, sizeof(buf), "%s · %s", ub, cl->ip);
         } else {
             snprintf(buf, sizeof(buf), "%s %d dBm · %s",
                      cl->band[0] ? cl->band : "5G", cl->signal_dbm, cl->ip);
@@ -3602,13 +3608,26 @@ static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme
     gfx_chevron_right(g, 294.0f, 236.0f, 4.2f, th->txt_sub, 245);
     gfx_hit_add(g, 164, 214, 146, 44, ACT_POWER_MENU, 0);
 
-    /* Row 4: 消息推送 (Bark) & 内存释放 (y=264, h=50) */
+    /* Row 4: 消息推送 & 内存释放 (y=264, h=50) */
     gfx_glass_card(g, 10, 264, 146, 50, 14, s->bark_enabled);
     gfx_icon_badge(g, 20, 275, 28, RGB(139, 92, 246), ICON_BELL);
     gfx_text_vcenter(g, FONT_UI, 14, 56, 280, "消息推送", th->txt_main, 255, ALIGN_LEFT);
-    gfx_text_vcenter(g, FONT_UI, 12, 56, 299,
-                     s->bark_enabled ? (s->bark_configured ? "Bark 已启用" : "未配置密钥") : "Bark 未启用",
-                     th->txt_muted, 255, ALIGN_LEFT);
+    {
+        char psub[48], pfit[48];
+        if (s->bark_enabled && s->bark_configured) {
+            const char *ch = s->bark_channels[0] ? s->bark_channels : "已启用";
+            if (!strcmp(ch, "已启用"))
+                snprintf(psub, sizeof(psub), "已启用");
+            else
+                snprintf(psub, sizeof(psub), "%s 已启用", ch);
+        } else if (s->bark_configured) {
+            snprintf(psub, sizeof(psub), "未启用");
+        } else {
+            snprintf(psub, sizeof(psub), "未配置通道");
+        }
+        utf8_fit_px(pfit, sizeof(pfit), psub, FONT_UI, 11, 92);
+        gfx_text_vcenter(g, FONT_UI, 11, 56, 299, pfit, th->txt_muted, 255, ALIGN_LEFT);
+    }
     gfx_hit_add(g, 10, 264, 146, 50, ACT_OPEN_SUB, SUB_BARK);
 
     int mem_pct = 22;
@@ -4327,7 +4346,7 @@ static int draw_sub_battery(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     snprintf(vals[0], sizeof(vals[0]), "%d%% · %s", s->bat_pct, st_zh);
 
     if (pkind == 3) {
-        double pw = (s->bat_power_w > 0.01) ? s->bat_power_w : s->power_w;
+        double pw = (s->otg_power_w > 0.01) ? s->otg_power_w : s->power_w;
         snprintf(vals[1], sizeof(vals[1]), "反向输出 %.2f W", pw);
     } else if (pkind == 1 || pkind == 2) {
         double pw = (s->usb_power_w > 0.01) ? s->usb_power_w : s->power_w;
@@ -4440,13 +4459,14 @@ static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
             gfx_icon_phone(g, 32, y + 32, RGB(147, 197, 253));
         }
 
-        const char *hn = cl->hostname[0] ? cl->hostname : (cl->wired ? "USB 有线终端" : "无线终端");
+        const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
+        const char *hn = cl->hostname[0] ? cl->hostname : (cl->wired ? ub : "无线终端");
         utf8_fit_px(hfit, sizeof(hfit), hn, FONT_UI, 13, 138);
         gfx_text_vcenter(g, FONT_UI, 13, 54, y + 21, hfit, th->txt_main, 255, ALIGN_LEFT);
 
         snprintf(buf, sizeof(buf), "%s · %s",
                  cl->ip[0] ? cl->ip : "--",
-                 cl->wired ? "USB 有线" : (cl->band[0] ? cl->band : "Wi-Fi"));
+                 cl->wired ? ub : (cl->band[0] ? cl->band : "Wi-Fi"));
         gfx_text_vcenter(g, FONT_UI, 11, 54, y + 43, buf, th->txt_muted, 235, ALIGN_LEFT);
 
         /* Right Top: Signal Strength (Wireless dBm / Wired 直连) */
@@ -4693,20 +4713,21 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
     gfx_glass_card(g, 10, y, 300, 158, 16, s->bark_enabled);
     const char *k[5] = {
         "推送服务状态",
-        "推送密钥",
-        "通知分组",
+        "启用推送通道",
+        "通知分组标识",
         "最近推送时间",
         "最近推送结果"
     };
     char v[5][48];
     snprintf(v[0], sizeof(v[0]), "%s", s->bark_enabled ? "已启用" : "未启用");
-    snprintf(v[1], sizeof(v[1]), "%s", s->bark_configured ? "已配置" : "未配置（请在 Web 后台设置）");
+    snprintf(v[1], sizeof(v[1]), "%s",
+             s->bark_configured ? (s->bark_channels[0] ? s->bark_channels : "已配置") : "未配置（请在网页后台设置）");
     snprintf(v[2], sizeof(v[2]), "%s", s->bark_group[0] ? s->bark_group : "U60Pro");
     snprintf(v[3], sizeof(v[3]), "%s", s->bark_last_time[0] ? s->bark_last_time : "暂无记录");
     if (!s->bark_last_time[0])
         snprintf(v[4], sizeof(v[4]), "等待新消息或测试通知");
     else if (s->bark_last_ok)
-        snprintf(v[4], sizeof(v[4]), "发送成功 (%s)", s->bark_last_sender[0] ? s->bark_last_sender : "Bark");
+        snprintf(v[4], sizeof(v[4]), "发送成功 (%s)", s->bark_last_sender[0] ? s->bark_last_sender : "推送");
     else
         snprintf(v[4], sizeof(v[4]), "发送失败");
 
@@ -4725,7 +4746,7 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
     gfx_glass_card(g, 10, y, 300, 128, 16, 0);
 
     gfx_text_vcenter(g, FONT_UI, 14, 22, y + 22, "短信转发后自动已读", th->txt_main, 255, ALIGN_LEFT);
-    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 44, "Bark 推送成功后本机不再显示未读", th->txt_muted, 235, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 44, "消息推送成功后本机不再显示未读", th->txt_muted, 235, ALIGN_LEFT);
     gfx_ios_switch(g, 258, y + 21, 38, 22, s->bark_auto_read_sms);
     gfx_hit_add(g, 10, y, 300, 64, ACT_BARK_TOGGLE_SMS_READ, 0);
 
@@ -4734,7 +4755,7 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
                   th->is_light ? 16 : 22);
 
     gfx_text_vcenter(g, FONT_UI, 14, 22, y + 86, "未接来电转发后自动已读", th->txt_main, 255, ALIGN_LEFT);
-    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 108, "Bark 推送成功后本机不再提示未读", th->txt_muted, 235, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 108, "消息推送成功后本机不再提示未读", th->txt_muted, 235, ALIGN_LEFT);
     gfx_ios_switch(g, 258, y + 85, 38, 22, s->bark_auto_read_mc);
     gfx_hit_add(g, 10, y + 64, 300, 64, ACT_BARK_TOGGLE_MC_READ, 0);
 
@@ -5056,7 +5077,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CHARTS:    title = "系统状态监控"; break;
     case SUB_TRAFFIC:   title = "流量统计与限额"; break;
     case SUB_IPCHECK:   title = "出口 IP 查询"; break;
-    case SUB_BARK:      title = "消息推送 (Bark)"; break;
+    case SUB_BARK:      title = "消息推送"; break;
     case SUB_TOOLS:     title = "应用"; break;
     case SUB_SETTINGS:  title = "设置"; break;
     case SUB_VOICE_LOG:

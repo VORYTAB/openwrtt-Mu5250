@@ -353,10 +353,14 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 				*) ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
 			esac
 		done
-		for _bp in usb0 usb1 ecm0 rndis0 ncm0 wlan2; do
+		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 wlan2; do
 			[ -d "/sys/class/net/$_bp" ] || [ -L "/sys/class/net/$_bp" ] || continue
 			case "$_bp" in
-				usb0|usb1)
+				usb*|ecm0|rndis0)
+					[ -f /dev/.u60-usb-bind.lock ] && continue
+					[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
+					_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+					case "$_act_uif" in ""|*"("*|*" "*) ;; *) [ "$_bp" = "$_act_uif" ] || continue ;; esac
 					case "$(readlink "/sys/class/net/$_bp" 2>/dev/null || :)" in *xhci*) continue ;; esac
 					;;
 			esac
@@ -379,10 +383,14 @@ else
 		uci -q delete network.lan.ip6prefix || :
 		uci commit network
 	fi
-	for _bp in usb0 usb1 ecm0 rndis0 ncm0 wlan2; do
-		[ -d "/sys/class/net/$_bp" ] || continue
+	for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 wlan2; do
+		[ -d "/sys/class/net/$_bp" ] || [ -L "/sys/class/net/$_bp" ] || continue
 		case "$_bp" in
-			usb0|usb1)
+			usb*|ecm0|rndis0)
+				[ -f /dev/.u60-usb-bind.lock ] && continue
+				[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
+				_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+				case "$_act_uif" in ""|*"("*|*" "*) ;; *) [ "$_bp" = "$_act_uif" ] || continue ;; esac
 				case "$(readlink "/sys/class/net/$_bp" 2>/dev/null || :)" in *xhci*) continue ;; esac
 				;;
 		esac

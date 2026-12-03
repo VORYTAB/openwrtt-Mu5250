@@ -5,7 +5,7 @@
  * string (unquoted), or balanced {..}/[..] substring. Sufficient for the
  * flat objects ubus returns.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60_JSON_H
 #define U60_JSON_H

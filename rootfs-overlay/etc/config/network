@@ -16,6 +16,8 @@ config device
 	list ports 'rndis0'
 	list ports 'usb0'
 	list ports 'usb1'
+	list ports 'usb2'
+	list ports 'usb3'
 	list ports 'ncm0'
 
 config interface 'lan'

@@ -17,8 +17,11 @@
   let nbrData = null;
   let ocData = null;
   let smsData = null;
+  let barkData = null;
   let smsSelKey = null;
   let smsComposeOpen = false;
+  let smsPushCfgOpen = false;
+  let smsPushTab = '';
   let smsDraftTo = '';
   let smsDraftBody = '';
   let smsReplyDrafts = {};
@@ -850,6 +853,7 @@
     if (r2.active) wfTags.push('2.4G');
     if (r5.active) wfTags.push('5G');
     if (r6.active) wfTags.push('6G·320MHz');
+    const wiredCli = (wf.clients || []).find(c => c && c.wired);
 
     const caChips = (m.carriers || []).map((c, idx) =>
       `<span class="badge ${idx === 0 ? 'b-purp' : 'b-blue'}">${idx === 0 ? 'PCC' : 'SCC' + idx} ${esc(c.band)} (${c.bandwidth_mhz || '--'} MHz · ${c.arfcn})</span>`
@@ -933,7 +937,7 @@
           <div class="mini-stat">
             <div class="mini-lbl">Wi-Fi 7</div>
             <div class="mini-val" style="font-size:14px;">${wfTags.length ? wfTags.join(' + ') : '已关闭'}</div>
-            <div class="muted">终端 ${(wf.clients || []).length} 台 · ${esc(wf.country_code || 'US')}</div>
+            <div class="muted">终端 ${(wf.clients || []).length} 台 · ${esc(wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US'))}</div>
           </div>
           <div class="mini-stat">
             <div class="mini-lbl">OpenClash</div>
@@ -1359,6 +1363,31 @@
       ${bandBlock('6g', '6 GHz 频段', (r6.live && r6.live.width_mhz ? r6.live.width_mhz + ' MHz' : '6 GHz'), r6, [37, 5, 21, 53, 69, 101, 133, 165], [['EHT320', '320 MHz (双频 160 MHz)'], ['EHT160', '160 MHz'], ['EHT80', '80 MHz']])}
 
       <button class="btn-primary full" id="wf-apply-btn">保存并应用无线设置</button>
+
+      <section class="card" style="margin-top:12px;">
+        <div class="row-between" style="margin-bottom:8px;">
+          <b style="font-size:15px;">当前已连接终端 (${(wf.clients || []).length} 台)</b>
+          ${wf.usb_protocol ? `<span class="badge b-blue">${esc(wf.usb_protocol)}</span>` : ''}
+        </div>
+        ${(wf.clients || []).length === 0
+          ? `<div class="muted">暂无有线或无线终端接入</div>`
+          : (wf.clients || []).map(c => {
+              const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || wf.usb_protocol || 'USB-CDC-NCM')) : (c.band || 'Wi-Fi');
+              const rLbl = c.wired
+                ? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + (c.rate_mbps || 480) + ' Mbps'))
+                : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (c.tx_mbps || 0) + ' Mbps');
+              return `<div class="row-between" style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.12);">
+                <div>
+                  <div style="font-weight:700;font-size:13.5px;">${esc(c.hostname || (c.wired ? (bLbl + ' 终端') : '无线终端'))}</div>
+                  <div class="muted" style="font-size:12px;">${esc(c.ip || '--')} · <span style="font-family:monospace;">${esc(c.mac || '--')}</span></div>
+                </div>
+                <div style="text-align:right;">
+                  <span class="badge ${c.wired ? 'b-blue' : 'b-green'}">${esc(bLbl)}</span>
+                  <div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(rLbl)}</div>
+                </div>
+              </div>`;
+            }).join('')}
+      </section>
     `;
 
     const repOn = !!(wf.repeater && wf.repeater.enabled && wf.repeater.ssid);
@@ -1660,7 +1689,12 @@
     } else if (hubSub === 'oc') {
       ocData = await api('oc_proxies').catch(() => ({}));
     } else {
-      smsData = await api('sms_list').catch(() => ({}));
+      const [smRes, bkRes] = await Promise.all([
+        api('sms_list').catch(() => ({})),
+        api('bark_status').catch(() => (barkData || {}))
+      ]);
+      smsData = smRes;
+      if (bkRes && bkRes.ok) barkData = bkRes;
       if (smsData && smsData.unread_count != null && state) {
         state.sms_unread = Number(smsData.unread_count || 0);
         lastPolledSmsUnread = state.sms_unread;
@@ -1832,7 +1866,7 @@
             </div>
           </div>
           <div class="row-between" style="margin-bottom:10px;">
-            <span>收到新语音留言推送至 iOS Bark</span>
+            <span>收到新语音留言实时推送通知</span>
             <label class="ios-switch"><input type="checkbox" id="vc-bark-vm" ${v.bark_voicemail !== false ? 'checked' : ''}><span class="ios-slider"></span></label>
           </div>
           <button class="btn-primary full" id="vc-save-vm-btn" style="margin-bottom:14px;">保存语音信箱设置</button>
@@ -1906,11 +1940,11 @@
             <label class="ios-switch"><input type="checkbox" id="vc-lan-trust" ${v.sip_lan_trust ? 'checked' : ''}><span class="ios-slider"></span></label>
           </div>
           <div class="row-between" style="margin-bottom:8px;">
-            <span>来电振铃推送至 iOS Bark</span>
+            <span>来电振铃实时推送通知</span>
             <label class="ios-switch"><input type="checkbox" id="vc-bark-in" ${v.bark_incoming ? 'checked' : ''}><span class="ios-slider"></span></label>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
-            <span>未接来电推送至 iOS Bark</span>
+            <span>未接来电实时推送通知</span>
             <label class="ios-switch"><input type="checkbox" id="vc-bark-miss" ${v.bark_missed ? 'checked' : ''}><span class="ios-slider"></span></label>
           </div>
           <button class="btn-primary full" id="vc-save-cfg-btn">保存 SIP 与通话通知设置</button>
@@ -2395,6 +2429,18 @@
         };
       } else {
         // ---------- COMPACT SMS INBOX LIST VIEW ----------
+        const bcfg = (barkData && barkData.config) || {};
+        const bChs = Array.isArray(barkData && barkData.active_channels) ? barkData.active_channels : [];
+        const bLbl = (barkData && barkData.channel_label) || (state && state.bark_channels) || '未配置';
+        const pushActive = !!(bcfg.enabled && bChs.length > 0);
+        if (!smsPushTab) {
+          if (bcfg.wecom_enabled && bcfg.wecom_webhook) smsPushTab = 'wecom';
+          else if (bcfg.tg_enabled && bcfg.tg_bot_token) smsPushTab = 'tg';
+          else if (bcfg.webhook_enabled && bcfg.webhook_url) smsPushTab = 'webhook';
+          else if (bcfg.device_key) smsPushTab = 'bark';
+          else smsPushTab = 'wecom';
+        }
+
         main.innerHTML = seg + `
           <section class="card" style="padding:13px 15px;">
             <div class="row-between" style="flex-wrap:wrap;gap:8px;">
@@ -2404,6 +2450,7 @@
               </div>
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                 <button class="icon-btn" id="sms-compose-toggle">${smsComposeOpen ? '收起发信' : '写短信'}</button>
+                <button class="icon-btn" id="sms-pushcfg-toggle" style="${pushActive ? 'border-color:rgba(16,185,129,0.45);color:#6ee7b7;' : ''}">${smsPushCfgOpen ? '收起推送' : (pushActive ? `推送·${esc(bLbl)}` : '消息推送')}</button>
                 ${unreadCnt > 0 ? `<button class="icon-btn" id="sms-readall-btn" style="background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.4);color:#6ee7b7;">一键全读</button>` : ''}
                 <button class="btn-soft" id="sms-reload-btn" style="padding:5px 11px;font-size:12px;">刷新</button>
               </div>
@@ -2415,6 +2462,79 @@
                 <textarea id="sms-txt" class="ios-input sms-textarea" rows="3" placeholder="输入短信内容（支持中文与长短信）">${esc(smsDraftBody)}</textarea>
                 <div style="display:flex;justify-content:flex-end;margin-top:8px;">
                   <button class="btn-primary full" id="sms-send-btn">发送短信</button>
+                </div>
+              </div>
+            ` : ''}
+
+            ${smsPushCfgOpen ? `
+              <div style="margin-top:12px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);">
+                <div class="row-between" style="margin-bottom:10px;">
+                  <div>
+                    <b style="font-size:14px;">多通道消息推送</b>
+                    <div class="muted" style="font-size:11.5px;">支持企业微信、TG、自定义 curl 链接与 Bark</div>
+                  </div>
+                  <label class="ios-switch"><input type="checkbox" id="mp-en" ${bcfg.enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
+                </div>
+                <div class="seg-bar" style="margin-bottom:10px;">
+                  ${[['wecom','企业微信'],['tg','TG'],['webhook','curl/Webhook'],['bark','Bark']].map(([k, l]) =>
+                    `<button class="seg-btn ${smsPushTab === k ? 'active' : ''} mp-tab-btn" data-ptab="${k}">${l}</button>`
+                  ).join('')}
+                </div>
+
+                <div style="display:${smsPushTab === 'wecom' ? 'block' : 'none'};margin-bottom:10px;">
+                  <div class="row-between" style="margin-bottom:6px;font-size:13px;">
+                    <span>启用企业微信机器人</span>
+                    <label class="ios-switch"><input type="checkbox" id="mp-wecom-en" ${bcfg.wecom_enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
+                  </div>
+                  <input id="mp-wecom-url" class="ios-input" style="font-family:monospace;font-size:12.5px;" value="${esc(bcfg.wecom_webhook || '')}" placeholder="粘贴企微机器人 Webhook 链接、Key 或 curl 命令">
+                </div>
+
+                <div style="display:${smsPushTab === 'tg' ? 'block' : 'none'};margin-bottom:10px;">
+                  <div class="row-between" style="margin-bottom:6px;font-size:13px;">
+                    <span>启用 Telegram 机器人</span>
+                    <label class="ios-switch"><input type="checkbox" id="mp-tg-en" ${bcfg.tg_enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
+                  </div>
+                  <input id="mp-tg-token" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.tg_bot_token || '')}" placeholder="Bot Token (如 123456:ABC...)">
+                  <input id="mp-tg-chatid" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.tg_chat_id || '')}" placeholder="Chat ID (个人或群组 -100...)">
+                  <input id="mp-tg-api" class="ios-input" style="font-family:monospace;font-size:12.5px;" value="${esc(bcfg.tg_api_base || 'https://api.telegram.org')}" placeholder="API 地址 (默认 https://api.telegram.org)">
+                </div>
+
+                <div style="display:${smsPushTab === 'webhook' ? 'block' : 'none'};margin-bottom:10px;">
+                  <div class="row-between" style="margin-bottom:6px;font-size:13px;">
+                    <span>启用自定义 curl / Webhook</span>
+                    <label class="ios-switch"><input type="checkbox" id="mp-wh-en" ${bcfg.webhook_enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
+                  </div>
+                  <input id="mp-wh-url" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.webhook_url || '')}" placeholder="请求 URL 或直接粘贴完整 curl 命令 (兼容钉钉/飞书等)">
+                  <div style="display:flex;gap:6px;margin-bottom:6px;">
+                    <select id="mp-wh-method" class="ios-select" style="width:92px;padding:7px 8px;">
+                      <option value="POST" ${(!bcfg.webhook_method || bcfg.webhook_method === 'POST') ? 'selected' : ''}>POST</option>
+                      <option value="GET" ${bcfg.webhook_method === 'GET' ? 'selected' : ''}>GET</option>
+                    </select>
+                    <input id="mp-wh-headers" class="ios-input" style="font-family:monospace;font-size:12px;flex:1;" value="${esc(bcfg.webhook_headers || '')}" placeholder="可选请求头 Authorization: Bearer ...">
+                  </div>
+                  <input id="mp-wh-body" class="ios-input" style="font-family:monospace;font-size:12px;" value="${esc(bcfg.webhook_body || '')}" placeholder="请求体模板 (留空自动适配；可用 {text} {title} {body} {code})">
+                </div>
+
+                <div style="display:${smsPushTab === 'bark' ? 'block' : 'none'};margin-bottom:10px;">
+                  <div class="row-between" style="margin-bottom:6px;font-size:13px;">
+                    <span>启用 iOS Bark</span>
+                    <label class="ios-switch"><input type="checkbox" id="mp-bark-en" ${bcfg.bark_enabled !== false ? 'checked' : ''}><span class="ios-slider"></span></label>
+                  </div>
+                  <input id="mp-bark-key" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.device_key || '')}" placeholder="Bark Device Key 或完整链接">
+                  <input id="mp-bark-server" class="ios-input" style="font-family:monospace;font-size:12.5px;" value="${esc(bcfg.server || 'https://api.day.app')}" placeholder="https://api.day.app">
+                </div>
+
+                <div class="row-between" style="margin-bottom:7px;font-size:12.5px;">
+                  <span>短信转发成功后本机自动已读</span>
+                  <label class="ios-switch"><input type="checkbox" id="mp-read-sms" ${bcfg.auto_read_sms ? 'checked' : ''}><span class="ios-slider"></span></label>
+                </div>
+                <div class="row-between" style="margin-bottom:10px;font-size:12.5px;">
+                  <span>未接来电转发成功后不再提示未读</span>
+                  <label class="ios-switch"><input type="checkbox" id="mp-read-mc" ${bcfg.auto_read_missed_call ? 'checked' : ''}><span class="ios-slider"></span></label>
+                </div>
+                <div class="grid-2">
+                  <button class="btn-soft" id="mp-test-btn">发送测试通知</button>
+                  <button class="btn-primary" id="mp-save-btn">保存推送配置</button>
                 </div>
               </div>
             ` : ''}
@@ -2448,8 +2568,76 @@
 
         document.getElementById('sms-compose-toggle').onclick = () => {
           smsComposeOpen = !smsComposeOpen;
+          if (smsComposeOpen) smsPushCfgOpen = false;
           renderHub();
         };
+        document.getElementById('sms-pushcfg-toggle').onclick = async () => {
+          smsPushCfgOpen = !smsPushCfgOpen;
+          if (smsPushCfgOpen) {
+            smsComposeOpen = false;
+            if (!barkData) barkData = await api('bark_status').catch(() => ({}));
+          }
+          renderHub();
+        };
+        if (smsPushCfgOpen) {
+          const collectMp = () => {
+            const g = (id) => document.getElementById(id);
+            const wcUrl = (g('mp-wecom-url').value || '').trim();
+            const tgTok = (g('mp-tg-token').value || '').trim();
+            const tgCid = (g('mp-tg-chatid').value || '').trim();
+            const whUrl = (g('mp-wh-url').value || '').trim();
+            const bkKey = (g('mp-bark-key').value || '').trim();
+            return {
+              enabled: g('mp-en').checked,
+              wecom_enabled: g('mp-wecom-en').checked || (smsPushTab === 'wecom' && !!wcUrl),
+              wecom_webhook: wcUrl,
+              tg_enabled: g('mp-tg-en').checked || (smsPushTab === 'tg' && !!tgTok && !!tgCid),
+              tg_bot_token: tgTok,
+              tg_chat_id: tgCid,
+              tg_api_base: (g('mp-tg-api').value || 'https://api.telegram.org').trim(),
+              webhook_enabled: g('mp-wh-en').checked || (smsPushTab === 'webhook' && !!whUrl),
+              webhook_url: whUrl,
+              webhook_method: g('mp-wh-method').value || 'POST',
+              webhook_headers: (g('mp-wh-headers').value || '').trim(),
+              webhook_body: (g('mp-wh-body').value || '').trim(),
+              bark_enabled: g('mp-bark-en').checked || (smsPushTab === 'bark' && !!bkKey),
+              device_key: bkKey,
+              server: (g('mp-bark-server').value || 'https://api.day.app').trim(),
+              auto_read_sms: g('mp-read-sms').checked,
+              auto_read_missed_call: g('mp-read-mc').checked
+            };
+          };
+          document.querySelectorAll('.mp-tab-btn').forEach(tb => {
+            tb.onclick = () => {
+              if (!barkData) barkData = { ok: true, config: {} };
+              barkData.config = Object.assign({}, barkData.config || {}, collectMp());
+              smsPushTab = tb.dataset.ptab;
+              renderHub();
+            };
+          });
+          document.getElementById('mp-test-btn').onclick = async () => {
+            const payload = collectMp();
+            const btn = document.getElementById('mp-test-btn');
+            btn.disabled = true;
+            btn.textContent = '发送中...';
+            const r = await api('bark_test', payload).catch(() => ({}));
+            btn.disabled = false;
+            btn.textContent = '发送测试通知';
+            if (r && r.ok) toast('测试通知发送成功 (' + (r.channel || 'OK') + ')');
+            else toast('测试失败：' + ((r && (r.message || r.error)) || '请检查参数'), true);
+          };
+          document.getElementById('mp-save-btn').onclick = async () => {
+            const payload = collectMp();
+            const r = await api('bark_set', payload).catch(() => ({}));
+            if (r && r.ok) {
+              barkData = r;
+              toast(payload.enabled ? ('推送已保存并启用 (' + (r.channel_label || '') + ')') : '推送配置已保存');
+              await pollStatus(true);
+            } else {
+              toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+            }
+          };
+        }
         const raBtn = document.getElementById('sms-readall-btn');
         if (raBtn) {
           raBtn.onclick = async () => {
@@ -2794,8 +2982,8 @@
         patchVoiceLive(getMergedVoice());
       } else if (curTab === 'hub' && hubSub === 'sms' && smsChanged) {
         const ae = document.activeElement;
-        const isTypingSms = ae && ['sms-reply-txt', 'sms-reply-to', 'sms-txt', 'sms-to'].includes(ae.id);
-        if (!isTypingSms) {
+        const isTypingSms = ae && (['sms-reply-txt', 'sms-reply-to', 'sms-txt', 'sms-to'].includes(ae.id) || /^mp-/.test(ae.id || ''));
+        if (!isTypingSms && !smsPushCfgOpen) {
           loadHubData();
         }
       }

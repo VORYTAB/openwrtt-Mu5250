@@ -1,6 +1,6 @@
 /*
  * gfx.c - Pure Native 2D Anti-Aliased RGB565 Vector, Frosted-Glass & FreeType Engine (320x480)
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "gfx.h"
 #include "ccc_cert_icon.h"

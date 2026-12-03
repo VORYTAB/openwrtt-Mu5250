@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * u60-qmi-wwan: Lightweight QRTR QMI Dual-Stack 5G Session Manager for ZTE U60 Pro (SDXPINN)
  *

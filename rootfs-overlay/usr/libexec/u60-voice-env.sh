@@ -64,6 +64,17 @@ modem_graceful_reload() {
 	/etc/init.d/u60-5g restart >/dev/null 2>&1 || :
 }
 
+is_hal_cmdline() {
+	line="$1"
+	pat="$2"
+	case "$line" in
+		"$pat "* | "/proc/1/root$pat "* | "ld-musl-aarch64.so.1 "*"$pat "* | "/proc/1/root/lib/ld-musl-aarch64.so.1 "*"$pat "*)
+			return 0
+			;;
+	esac
+	return 1
+}
+
 count_proc_arg() {
 	pat="$1"
 	cnt=0
@@ -73,9 +84,9 @@ count_proc_arg() {
 		pid="${pid%/cmdline}"
 		[ "$pid" = "$$" ] && continue
 		line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
-		case "$line" in
-			*"$pat"*) cnt=$((cnt + 1)) ;;
-		esac
+		if is_hal_cmdline "$line" "$pat"; then
+			cnt=$((cnt + 1))
+		fi
 	done
 	printf '%d\n' "$cnt"
 }
@@ -89,9 +100,9 @@ kill_proc_arg() {
 		pid="${pid%/cmdline}"
 		[ "$pid" = "$$" ] && continue
 		line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
-		case "$line" in
-			*"$pat"*) kill "-$sig" "$pid" 2>/dev/null || : ;;
-		esac
+		if is_hal_cmdline "$line" "$pat"; then
+			kill "-$sig" "$pid" 2>/dev/null || :
+		fi
 	done
 }
 
@@ -142,11 +153,22 @@ start_hal() {
 
 	# 4. Ensure exactly 1 instance each of diag-router (keeps agm_server libdiag socket connected
 	#    at 0% CPU and suppresses Diag_Lib syslog spam), servicemanager, agm_server, and csd_server
+	if ubus call service list '{"name":"u60-voice"}' 2>/dev/null | grep -q '"diag_router"'; then
+		for _dw in 1 2 3; do
+			[ "$(count_proc_arg '/usr/bin/diag-router')" -ge 1 ] && break
+			sleep 1
+		done
+	fi
 	dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
 	if [ "$dr_cnt" -gt 1 ]; then
-		kill_proc_arg '/proc/1/root/usr/bin/diag-router' KILL
+		cleanup_stray_diag
 		sleep 1
 		dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
+		if [ "$dr_cnt" -gt 1 ]; then
+			kill_proc_arg '/usr/bin/diag-router' KILL
+			sleep 1
+			dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
+		fi
 	fi
 	if [ "$dr_cnt" -eq 0 ]; then
 		spawn_clean_daemon /proc/1/root/usr/bin/diag-router
@@ -155,7 +177,7 @@ start_hal() {
 
 	sm_cnt="$(count_proc_arg '/usr/bin/servicemanager')"
 	if [ "$sm_cnt" -gt 1 ]; then
-		kill_proc_arg '/proc/1/root/usr/bin/servicemanager' KILL
+		kill_proc_arg '/usr/bin/servicemanager' KILL
 		sleep 1
 		sm_cnt="$(count_proc_arg '/usr/bin/servicemanager')"
 	fi
@@ -166,7 +188,7 @@ start_hal() {
 
 	agm_cnt="$(count_proc_arg '/usr/bin/agm_server')"
 	if [ "$agm_cnt" -gt 1 ]; then
-		kill_proc_arg '/proc/1/root/usr/bin/agm_server' KILL
+		kill_proc_arg '/usr/bin/agm_server' KILL
 		rm -f /tmp/mbb_agm_server_ready
 		sleep 1
 		agm_cnt="$(count_proc_arg '/usr/bin/agm_server')"
@@ -182,7 +204,7 @@ start_hal() {
 
 	csd_cnt="$(count_proc_arg '/usr/bin/csd_server')"
 	if [ "$csd_cnt" -gt 1 ]; then
-		kill_proc_arg '/proc/1/root/usr/bin/csd_server' KILL
+		kill_proc_arg '/usr/bin/csd_server' KILL
 		sleep 1
 		csd_cnt="$(count_proc_arg '/usr/bin/csd_server')"
 	fi
@@ -214,11 +236,11 @@ stop_hal() {
 		return 0
 	fi
 
-	kill_proc_arg '/proc/1/root/usr/bin/csd_server' TERM
-	kill_proc_arg '/proc/1/root/usr/bin/agm_server' TERM
+	kill_proc_arg '/usr/bin/csd_server' TERM
+	kill_proc_arg '/usr/bin/agm_server' TERM
 	sleep 1
-	kill_proc_arg '/proc/1/root/usr/bin/csd_server' KILL
-	kill_proc_arg '/proc/1/root/usr/bin/agm_server' KILL
+	kill_proc_arg '/usr/bin/csd_server' KILL
+	kill_proc_arg '/usr/bin/agm_server' KILL
 	rm -f /tmp/mbb_agm_server_ready
 
 	# Restore pure data-centric / IoT-SIM friendly sms_only=1, ue_usage_setting=1 & Sub0 IMS SMS-only config if changed
@@ -231,12 +253,48 @@ stop_hal() {
 	return 0
 }
 
+cleanup_stray_diag() {
+	# Kill only unmanaged diag-router instances (whose PID does NOT match procd's
+	# u60-voice.diag_router instance) before/after procd registers diag_router.
+	managed_pid="$(ubus call service list '{"name":"u60-voice"}' 2>/dev/null | \
+		jsonfilter -e '@["u60-voice"].instances.diag_router.pid' 2>/dev/null || :)"
+	killed_any=0
+	for cmdf in /proc/[0-9]*/cmdline; do
+		[ -r "$cmdf" ] || continue
+		pid="${cmdf#/proc/}"
+		pid="${pid%/cmdline}"
+		[ "$pid" = "$$" ] && continue
+		[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
+		line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
+		if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
+			kill -TERM "$pid" 2>/dev/null || :
+			killed_any=1
+		fi
+	done
+	if [ "$killed_any" = "1" ]; then
+		usleep 150000 2>/dev/null || sleep 1
+		for cmdf in /proc/[0-9]*/cmdline; do
+			[ -r "$cmdf" ] || continue
+			pid="${cmdf#/proc/}"
+			pid="${pid%/cmdline}"
+			[ "$pid" = "$$" ] && continue
+			[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
+			line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
+			if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
+				kill -KILL "$pid" 2>/dev/null || :
+			fi
+		done
+	fi
+	return 0
+}
+
 case "${1:-}" in
-	ensure-cert) ensure_cert ;;
-	start-hal)   ensure_cert; start_hal ;;
-	stop-hal)    stop_hal "${2:-}" ;;
+	ensure-cert)        ensure_cert ;;
+	cleanup-stray-diag) cleanup_stray_diag ;;
+	start-hal)          ensure_cert; start_hal ;;
+	stop-hal)           stop_hal "${2:-}" ;;
 	*)
-		echo "Usage: $0 {ensure-cert|start-hal|stop-hal [--no-nv]}" >&2
+		echo "Usage: $0 {ensure-cert|cleanup-stray-diag|start-hal|stop-hal [--no-nv]}" >&2
 		exit 1
 		;;
 esac

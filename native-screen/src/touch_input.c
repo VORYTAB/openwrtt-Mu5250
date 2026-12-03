@@ -3,7 +3,7 @@
  *
  * Built only on the standard Linux input UAPI. No vendor gesture library.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "touch_input.h"
 #include "devui_config.h"

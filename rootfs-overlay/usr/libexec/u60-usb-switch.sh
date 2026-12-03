@@ -1,16 +1,60 @@
 #!/bin/sh
-# Unified Software-Path USB Gadget Composition Switcher for ZTE U60 Pro (SDX75 / OpenWrt 25.12.6)
-# Replaces stock /sbin/usb/compositions/usb_switch (via bind-mount in init mountns) so USB LAN
-# always uses mainline CPU u_ether functions (functions/ecm.ecm & functions/rndis.rndis) instead of
-# Qualcomm's ipacm-dependent IPA GSI rings (gsi.ecm / gsi.rndis) which stall ep1in after LPM idle.
+# Unified Cross-Platform High-Speed USB Gadget Switcher for ZTE U60 Pro (SDX75 / OpenWrt 25.12.6)
+# Replaces stock /sbin/usb/compositions/usb_switch (via bind-mount in init mountns):
+#   - Primary default (macOS / iPhone / iPad / Windows 11 / Linux / Android 12+):
+#     1.2+ Gbps CDC-NCM (0x19d2:0x1408, functions/ncm.0) with 16KB NTB aggregation, qmult=32,
+#     UAA unicast host_addr, and MS OS 1.0 WINNCM descriptor, serialized across mount namespaces
+#     via /dev/.u60-usb-bind.lock so concurrent ConfigFS bind/unbind can never occur.
+#   - Automatic one-way fallbacks:
+#     * Legacy Android without cdc_ncm -> CDC-ECM (0x19d2:0x1405, functions/ecm.ecm)
+#     * Legacy Windows without UsbNcm.sys -> RNDIS 6.0 (0x19d2:0x1403, functions/rndis.rndis)
 
 LOG_FILE="/tmp/usb.log"
+USB_LOCK="/dev/.u60-usb-bind.lock"
 G1="/sys/kernel/config/usb_gadget/g1"
 SYMLINK_F1="$G1/configs/c.1/f1"
 
-# During quiet off-mode USB battery charging, keep USB Gadget UDC unbound so connected hosts
-# only supply clean VBUS power without enumerating an unconfigured NIC or 0x0016 diag port.
-if [ -f /tmp/.u60-offmode-charger ] || [ -f /proc/1/root/tmp/.u60-offmode-charger ]; then
+# Keep DWC3 & eUSB2 PHY runtime PM in native 'auto' mode so Qualcomm dwc3-msm's
+# LPM <-> usb_role_switch(device) state machine never races on fast unplug/replug.
+for pm in /sys/devices/platform/soc/a600000.ssusb/power/control \
+          /sys/devices/platform/soc/a600000.ssusb/a600000.dwc3/power/control \
+          /sys/devices/platform/soc/ff4000.hsphy/power/control; do
+	[ -f "$pm" ] && echo auto > "$pm" 2>/dev/null || :
+done
+
+quiesce_usb_netdevs() {
+	_dyn_ifs=""
+	for _ifp in "$G1"/functions/*/ifname; do
+		[ -f "$_ifp" ] || continue
+		_ifv="$(cat "$_ifp" 2>/dev/null || :)"
+		case "$_ifv" in
+			""|*"("*|*" "*) ;;
+			*) _dyn_ifs="$_dyn_ifs $_ifv" ;;
+		esac
+	done
+	_quiesced=0
+	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 $_dyn_ifs; do
+		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
+		case "$uif" in
+			usb*)
+				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
+				case "$devp" in *xhci*) continue ;; esac
+				;;
+		esac
+		ip link set dev "$uif" down 2>/dev/null || :
+		ip link set dev "$uif" nomaster 2>/dev/null || :
+		_quiesced=1
+	done
+	if [ "$_quiesced" = "1" ]; then
+		ucode -e 'sleep(150)' 2>/dev/null || sleep 1
+	fi
+}
+
+# During quiet off-mode USB battery charging OR Mode 2 (18W Fast-Charge PowerBank mode),
+# keep USB Gadget UDC unbound so VBUS power delivery runs cleanly with USB network paused.
+if [ -f /tmp/.u60-offmode-charger ] || [ -f /proc/1/root/tmp/.u60-offmode-charger ] || \
+   [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ]; then
+	quiesce_usb_netdevs
 	echo "" > "$G1/UDC" 2>/dev/null || :
 	exit 0
 fi
@@ -26,7 +70,7 @@ for _ids in /tmp/.u60-usb-ids /proc/1/root/tmp/.u60-usb-ids; do
 	fi
 done
 if [ -z "$USB_DEV_PFX" ] || [ -z "$USB_HOST_PFX" ]; then
-	_bmac="$(tr 'A-F' 'a-f' < /sys/class/net/br-lan/address 2>/dev/null || echo "02:52:50:00:01:fe")"
+	_bmac="$(tr 'A-F' 'a-f' < /sys/class/net/br-lan/address 2>/dev/null || echo "34:4b:50:00:01:fe")"
 	_m1="${_bmac%%:*}"; _r="${_bmac#*:}"
 	_m2="${_r%%:*}";    _r="${_r#*:}"
 	_m3="${_r%%:*}";    _r="${_r#*:}"
@@ -35,25 +79,32 @@ if [ -z "$USB_DEV_PFX" ] || [ -z "$USB_HOST_PFX" ]; then
 	_d5="$(printf '%02x' $(( (0x${_m5:-01} + 1) & 0xff )) 2>/dev/null || echo 02)"
 	_h5="$(printf '%02x' $(( (0x${_m5:-01} + 2) & 0xff )) 2>/dev/null || echo 03)"
 	USB_DEV_PFX="${_m1:-02}:${_m2:-52}:${_m3:-50}:${_m4:-00}:${_d5}"
-	USB_HOST_PFX="${_m1:-02}:${_m2:-52}:${_m3:-50}:${_m4:-00}:${_h5}"
+	USB_HOST_PFX="${_m1:-34}:${_m2:-4b}:${_m3:-50}:${_m4:-00}:${_h5}"
 fi
 [ -n "$USB_SERIAL" ] || USB_SERIAL="MU5250ZTED0000000"
 
-# Keep DWC3 & eUSB2 PHY runtime PM in native 'auto' mode so Qualcomm dwc3-msm's
-# LPM <-> usb_role_switch(device) state machine never races on fast unplug/replug.
-for pm in /sys/devices/platform/soc/a600000.ssusb/power/control \
-          /sys/devices/platform/soc/a600000.ssusb/a600000.dwc3/power/control \
-          /sys/devices/platform/soc/ff4000.hsphy/power/control; do
-	[ -f "$pm" ] && echo auto > "$pm" 2>/dev/null || :
-done
+# Clear multicast (bit 0) and locally-administered (bit 1) flags on host_addr's first byte:
+# Linux/Android usbnet_probe() ONLY names cdc_ether/rndis_host interfaces 'eth%d' (matching
+# Android EthernetTracker's eth\d regex) when (dev_addr[0] & 0x02) == 0!
+_hm1="${USB_HOST_PFX%%:*}"
+_hm_rest="${USB_HOST_PFX#*:}"
+_hm1_uaa="$(printf '%02x' $(( 0x${_hm1:-34} & 0xfc )) 2>/dev/null || echo 34)"
+[ "$_hm1_uaa" = "00" ] && _hm1_uaa="34"
+USB_HOST_UAA_PFX="${_hm1_uaa}:${_hm_rest}"
 
 enslave_usb_netdevs() {
 	[ -d /sys/class/net/br-lan ] || return 0
+	[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && return 0
 	ip link set dev br-lan up 2>/dev/null || :
-	for uif in usb0 usb1 ecm0 rndis0 ncm0; do
+	_act_if="$(cat "$G1/configs/c.1/f1/ifname" 2>/dev/null || :)"
+	case "$_act_if" in
+		""|*"("*|*" "*) _cand_ifs="usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0" ;;
+		*)              _cand_ifs="$_act_if" ;;
+	esac
+	for uif in $_cand_ifs; do
 		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
 		case "$uif" in
-			usb0|usb1)
+			usb*)
 				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
 				case "$devp" in *xhci*) continue ;; esac
 				;;
@@ -96,13 +147,22 @@ is_openwrt_active() {
 	return 1
 }
 
+# Keep ZTE kernel USB hook in passive mode (2) so Chromium/Electron WebUSB probes on macOS/Android
+# never trigger kernel-side RNDIS switches; u60-modemd switches to RNDIS only when a PC sink host
+# leaves CDC-ECM unconfigured / carrier-down for >=6s.
+if is_openwrt_active && [ -f /sys/class/android_usb/android0/usb_op ]; then
+	if [ "$(cat /sys/class/android_usb/android0/usb_op 2>/dev/null || :)" != "2" ]; then
+		echo 2 > /sys/class/android_usb/android0/usb_op 2>/dev/null || :
+	fi
+fi
+
 preferred_lan_comp() {
 	if [ -f /data/openwrt-custom/state/usb_force_rndis ]; then
-		echo "0x19d2 0x1403 rndis,mass_storage"
-	elif [ -f /data/openwrt-custom/state/usb_force_ecm ] || [ ! -d "$G1/functions/ncm.0" ]; then
-		echo "0x19d2 0x1405 ecm,mass_storage"
+		echo "0x19d2 0x1403 rndis"
+	elif [ -f /data/openwrt-custom/state/usb_force_ecm ]; then
+		echo "0x19d2 0x1405 ecm"
 	else
-		echo "0x19d2 0x1405 ncm,mass_storage"
+		echo "0x19d2 0x1408 ncm"
 	fi
 }
 
@@ -113,10 +173,10 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 			_need_recomp=0
 			if [ -f /data/openwrt-custom/state/usb_force_rndis ]; then
 				case "$f1_tgt" in *rndis.rndis*) ;; *) _need_recomp=1 ;; esac
-			elif [ -f /data/openwrt-custom/state/usb_force_ecm ] || [ ! -d "$G1/functions/ncm.0" ]; then
+			elif [ -f /data/openwrt-custom/state/usb_force_ecm ]; then
 				case "$f1_tgt" in *ecm.ecm*) ;; *) _need_recomp=1 ;; esac
 			else
-				case "$f1_tgt" in *ncm*) ;; *) _need_recomp=1 ;; esac
+				case "$f1_tgt" in *ncm.0*|*ecm.ecm*|*rndis.rndis*) ;; *) _need_recomp=1 ;; esac
 			fi
 			if [ "$_need_recomp" = "1" ]; then
 				# shellcheck disable=SC2046
@@ -148,46 +208,43 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 fi
 
 vid="${1:-0x19d2}"
-pid="${2:-0x1405}"
-fuctions="${3:-ncm,mass_storage}"
+pid="${2:-0x1408}"
+fuctions="${3:-ncm}"
 serial_num="${4:-$USB_SERIAL}"
 
-# Block Stock early-boot / MPSS pil_ready_nb / SSR daemons from switching g1 to diag-only (0x0016),
-# CD-ROM-only (0x1225), or RNDIS-only (0x1404, unsupported on macOS/iOS) whenever OpenWrt is active
+# Normalize stock/MPSS composition requests strictly to LAN functions:
+#   - Default ('ncm*'):   0x19d2:0x1408 functions/ncm.0 (1.2+ Gbps CDC-NCM for iOS / macOS / Win11 / Linux / Android 12+)
+#   - Fallback ('ecm*'):  0x19d2:0x1405 functions/ecm.ecm (CDC-ECM for legacy Android without cdc_ncm)
+#   - Windows ('rndis*'): 0x19d2:0x1403 functions/rndis.rndis (RNDIS 6.0 for legacy Windows without UsbNcm.sys)
 if is_openwrt_active; then
 	if [ -f /data/openwrt-custom/state/usb_force_rndis ]; then
-		case "$fuctions" in
-			*rndis*) ;;
-			*)
-				vid="0x19d2"; pid="0x1403"; fuctions="rndis,mass_storage"
-				;;
-		esac
-	elif [ -f /data/openwrt-custom/state/usb_force_ecm ] || [ ! -d "$G1/functions/ncm.0" ]; then
-		case "$fuctions" in
-			*ecm*) ;;
-			*)
-				echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] normalized ($vid:$pid $fuctions) -> ecm,mass_storage" >> "$LOG_FILE" 2>/dev/null || :
-				vid="0x19d2"; pid="0x1405"; fuctions="ecm,mass_storage"
-				;;
-		esac
+		vid="0x19d2"; pid="0x1403"; fuctions="rndis"
+	elif [ -f /data/openwrt-custom/state/usb_force_ecm ]; then
+		vid="0x19d2"; pid="0x1405"; fuctions="ecm"
 	else
 		case "$fuctions" in
-			*ncm*|*ecm*)
-				vid="0x19d2"; pid="0x1405"; fuctions="ncm,mass_storage"
+			*rndis*)
+				vid="0x19d2"; pid="0x1403"; fuctions="rndis"
+				;;
+			*ecm*)
+				vid="0x19d2"; pid="0x1405"; fuctions="ecm"
+				;;
+			*ncm*)
+				vid="0x19d2"; pid="0x1408"; fuctions="ncm"
 				;;
 			*)
-				echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] blocked non-NCM USB switch ($vid:$pid $fuctions); keeping ncm,mass_storage" >> "$LOG_FILE" 2>/dev/null || :
-				vid="0x19d2"; pid="0x1405"; fuctions="ncm,mass_storage"
+				echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] normalized ($vid:$pid $fuctions) -> 0x19d2:0x1408 ncm" >> "$LOG_FILE" 2>/dev/null || :
+				vid="0x19d2"; pid="0x1408"; fuctions="ncm"
 				;;
 		esac
 	fi
 fi
 
-in_progress="$(cat /tmp/usb_bind_in_progress 2>/dev/null || :)"
+in_progress="$(cat "$USB_LOCK" 2>/dev/null || cat /tmp/usb_bind_in_progress 2>/dev/null || :)"
 if [ -n "$in_progress" ] && [ "$in_progress" != "$$" ]; then
 	case "$in_progress" in
-		*[!0-9]*) rm -f /tmp/usb_bind_in_progress 2>/dev/null || : ;;
-		*) kill -0 "$in_progress" 2>/dev/null && exit 0 || rm -f /tmp/usb_bind_in_progress 2>/dev/null || : ;;
+		*[!0-9]*) rm -f "$USB_LOCK" /tmp/usb_bind_in_progress 2>/dev/null || : ;;
+		*) kill -0 "$in_progress" 2>/dev/null && exit 0 || rm -f "$USB_LOCK" /tmp/usb_bind_in_progress 2>/dev/null || : ;;
 	esac
 fi
 
@@ -197,20 +254,38 @@ if [ "$udc_setting" = "a600000.dwc3" ] && [ "$usb_role" = "host" ]; then
 	exit 0
 fi
 
+# Skip redundant UDC detach/re-attach if the exact requested function & PID are already bound
+if [ "${FORCE_REBIND:-0}" != "1" ] && [ -n "$udc_setting" ] && [ -L "$SYMLINK_F1" ]; then
+	cur_f1="$(readlink "$SYMLINK_F1" 2>/dev/null || :)"
+	cur_pid="$(tr 'A-F' 'a-f' < "$G1/idProduct" 2>/dev/null || :)"
+	cur_bcd="$(tr 'A-F' 'a-f' < "$G1/bcdDevice" 2>/dev/null || :)"
+	want_pid_lc="$(printf '%s' "$pid" | tr 'A-F' 'a-f')"
+	if [ "$cur_pid" = "$want_pid_lc" ] && [ "$cur_bcd" = "0x0519" ]; then
+		case "$fuctions" in
+			rndis) case "$cur_f1" in *rndis.rndis*) enslave_usb_netdevs; exit 0 ;; esac ;;
+			ecm)   case "$cur_f1" in *ecm.ecm*)     enslave_usb_netdevs; exit 0 ;; esac ;;
+			ncm)   case "$cur_f1" in *ncm.0*)       enslave_usb_netdevs; exit 0 ;; esac ;;
+		esac
+	fi
+fi
+
 # Cap /tmp/usb.log at 64 KiB so long uptimes never bloat tmpfs
 if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 65536 ]; then
 	tail -c 32768 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv "${LOG_FILE}.tmp" "$LOG_FILE" 2>/dev/null || :
 fi
 
+echo "$$" > "$USB_LOCK"
 echo "$$" > /tmp/usb_bind_in_progress
-trap 'rm -f /tmp/usb_bind_in_progress' EXIT INT TERM
+trap 'rm -f "$USB_LOCK" /tmp/usb_bind_in_progress' EXIT INT TERM
 cd "$G1" || exit 1
 
-# Always cleanly detach UDC before mutating ConfigFS function symlinks
+# Quiesce & detach USB gadget netdevs from br-lan BEFORE unbinding UDC
+quiesce_usb_netdevs
 echo "" > UDC 2>/dev/null || :
-ucode -e 'sleep(120)' 2>/dev/null || sleep 1
+ucode -e 'sleep(150)' 2>/dev/null || sleep 1
 
 rm -f os_desc/c* configs/c*/f* 2>/dev/null || :
+rmdir configs/c.2/strings/* configs/c.3/strings/* 2>/dev/null || :
 rm -rf configs/c.2 configs/c.3 2>/dev/null || :
 
 if [ -n "$serial_num" ]; then
@@ -223,11 +298,11 @@ fi
 
 echo "$vid" > idVendor 2>/dev/null || :
 echo "$pid" > idProduct 2>/dev/null || :
+echo 0x0519 > bcdDevice 2>/dev/null || :
 echo "ZTE Mobile Broadband" > strings/0x409/product 2>/dev/null || :
 echo "ZTE,Incorporated" > strings/0x409/manufacturer 2>/dev/null || :
-echo 1 > os_desc/use 2>/dev/null || :
-echo 0x04 > os_desc/b_vendor_code 2>/dev/null || :
-echo MSFT100 > os_desc/qw_sign 2>/dev/null || :
+echo 0x80 > configs/c.1/bmAttributes 2>/dev/null || :
+echo 500 > configs/c.1/MaxPower 2>/dev/null || :
 
 if [ "${from_adb:-y}" = "n" ] && [ -x /etc/launch_adbd ]; then
 	pkill adbd 2>/dev/null || :
@@ -235,32 +310,73 @@ if [ "${from_adb:-y}" = "n" ] && [ -x /etc/launch_adbd ]; then
 	sleep 1
 fi
 
+link_os_desc=0
 i=1
 for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 	case "$element" in
 		*rndis*)
-			echo "${USB_DEV_PFX}:fd" > functions/rndis.rndis/dev_addr 2>/dev/null || :
-			echo "${USB_HOST_PFX}:fd" > functions/rndis.rndis/host_addr 2>/dev/null || :
-			echo 20 > functions/rndis.rndis/qmult 2>/dev/null || :
-			ln -s functions/rndis.rndis "configs/c.1/f$i" 2>/dev/null || :
-			echo 0x0 > bDeviceClass 2>/dev/null || :
-			;;
-		*ecm*|*ncm*)
-			if [ ! -f /data/openwrt-custom/state/usb_force_ecm ] && [ -d functions/ncm.0 ]; then
-				# High-speed CDC-NCM (16KB NTB multi-frame aggregation, 1.2-1.5+ Gbps on SuperSpeedPlus;
-				# natively supported in-kernel by macOS AppleUSBNCM, iOS, Linux, Android & Windows 10/11)
-				echo "${USB_DEV_PFX}:fc" > functions/ncm.0/dev_addr 2>/dev/null || :
-				echo "${USB_HOST_PFX}:fe" > functions/ncm.0/host_addr 2>/dev/null || :
-				echo 20 > functions/ncm.0/qmult 2>/dev/null || :
-				ln -s functions/ncm.0 "configs/c.1/f$i" 2>/dev/null || :
-				echo 0x0 > bDeviceClass 2>/dev/null || :
-			else
-				echo "${USB_DEV_PFX}:fe" > functions/ecm.ecm/dev_addr 2>/dev/null || :
-				echo "${USB_HOST_PFX}:fe" > functions/ecm.ecm/host_addr 2>/dev/null || :
-				echo 20 > functions/ecm.ecm/qmult 2>/dev/null || :
-				ln -s functions/ecm.ecm "configs/c.1/f$i" 2>/dev/null || :
-				echo 0x2 > bDeviceClass 2>/dev/null || :
+			rmdir functions/ncm.0 functions/ecm.ecm 2>/dev/null || :
+			_rif="$(cat functions/rndis.rndis/ifname 2>/dev/null || :)"
+			if [ -d functions/rndis.rndis ] && { [ "$(cat functions/rndis.rndis/qmult 2>/dev/null || :)" != "20" ] || { [ -n "$_rif" ] && [ ! -d "/sys/class/net/$_rif" ]; }; }; then
+				rmdir functions/rndis.rndis 2>/dev/null || :
 			fi
+			[ -d functions/rndis.rndis ] || mkdir -p functions/rndis.rndis 2>/dev/null || :
+			echo 0xef > bDeviceClass 2>/dev/null || :
+			echo 0x02 > bDeviceSubClass 2>/dev/null || :
+			echo 0x01 > bDeviceProtocol 2>/dev/null || :
+			echo "RNDIS" > configs/c.1/strings/0x409/configuration 2>/dev/null || :
+			echo 1 > os_desc/use 2>/dev/null || :
+			echo 0xcd > os_desc/b_vendor_code 2>/dev/null || :
+			echo MSFT100 > os_desc/qw_sign 2>/dev/null || :
+			echo ef > functions/rndis.rndis/class 2>/dev/null || :
+			echo 04 > functions/rndis.rndis/subclass 2>/dev/null || :
+			echo 01 > functions/rndis.rndis/protocol 2>/dev/null || :
+			echo "${USB_DEV_PFX}:fd" > functions/rndis.rndis/dev_addr 2>/dev/null || :
+			echo "${USB_HOST_UAA_PFX}:fd" > functions/rndis.rndis/host_addr 2>/dev/null || :
+			echo 20 > functions/rndis.rndis/qmult 2>/dev/null || :
+			echo RNDIS > functions/rndis.rndis/os_desc/interface.rndis/compatible_id 2>/dev/null || :
+			echo 5162001 > functions/rndis.rndis/os_desc/interface.rndis/sub_compatible_id 2>/dev/null || :
+			ln -s functions/rndis.rndis "configs/c.1/f$i" 2>/dev/null || :
+			link_os_desc=1
+			;;
+		*ncm*)
+			rmdir functions/ecm.ecm functions/rndis.rndis 2>/dev/null || :
+			_nif="$(cat functions/ncm.0/ifname 2>/dev/null || :)"
+			if [ -d functions/ncm.0 ] && { [ "$(cat functions/ncm.0/qmult 2>/dev/null || :)" != "32" ] || { [ -n "$_nif" ] && [ ! -d "/sys/class/net/$_nif" ]; }; }; then
+				rmdir functions/ncm.0 2>/dev/null || :
+			fi
+			[ -d functions/ncm.0 ] || mkdir -p functions/ncm.0 2>/dev/null || :
+			echo 0x00 > bDeviceClass 2>/dev/null || :
+			echo 0x00 > bDeviceSubClass 2>/dev/null || :
+			echo 0x00 > bDeviceProtocol 2>/dev/null || :
+			echo "CDC_NCM" > configs/c.1/strings/0x409/configuration 2>/dev/null || :
+			echo 1 > os_desc/use 2>/dev/null || :
+			echo 0xbc > os_desc/b_vendor_code 2>/dev/null || :
+			echo MSFT100 > os_desc/qw_sign 2>/dev/null || :
+			echo "${USB_DEV_PFX}:fc" > functions/ncm.0/dev_addr 2>/dev/null || :
+			echo "${USB_HOST_UAA_PFX}:fe" > functions/ncm.0/host_addr 2>/dev/null || :
+			echo 32 > functions/ncm.0/qmult 2>/dev/null || :
+			echo WINNCM > functions/ncm.0/os_desc/interface.ncm/compatible_id 2>/dev/null || :
+			echo "" > functions/ncm.0/os_desc/interface.ncm/sub_compatible_id 2>/dev/null || :
+			ln -s functions/ncm.0 "configs/c.1/f$i" 2>/dev/null || :
+			link_os_desc=1
+			;;
+		*ecm*)
+			rmdir functions/ncm.0 functions/rndis.rndis 2>/dev/null || :
+			_eif="$(cat functions/ecm.ecm/ifname 2>/dev/null || :)"
+			if [ -d functions/ecm.ecm ] && { [ "$(cat functions/ecm.ecm/qmult 2>/dev/null || :)" != "20" ] || { [ -n "$_eif" ] && [ ! -d "/sys/class/net/$_eif" ]; }; }; then
+				rmdir functions/ecm.ecm 2>/dev/null || :
+			fi
+			[ -d functions/ecm.ecm ] || mkdir -p functions/ecm.ecm 2>/dev/null || :
+			echo 0x02 > bDeviceClass 2>/dev/null || :
+			echo 0x00 > bDeviceSubClass 2>/dev/null || :
+			echo 0x00 > bDeviceProtocol 2>/dev/null || :
+			echo "CDC_ECM" > configs/c.1/strings/0x409/configuration 2>/dev/null || :
+			echo 0 > os_desc/use 2>/dev/null || :
+			echo "${USB_DEV_PFX}:fe" > functions/ecm.ecm/dev_addr 2>/dev/null || :
+			echo "${USB_HOST_UAA_PFX}:fe" > functions/ecm.ecm/host_addr 2>/dev/null || :
+			echo 20 > functions/ecm.ecm/qmult 2>/dev/null || :
+			ln -s functions/ecm.ecm "configs/c.1/f$i" 2>/dev/null || :
 			;;
 		*mass_storage*)
 			run_msconfig
@@ -291,6 +407,10 @@ for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 	i=$((i + 1))
 done
 
+if [ "$link_os_desc" = "1" ]; then
+	ln -s configs/c.1 os_desc 2>/dev/null || :
+fi
+
 tries=0
 while [ "$tries" -lt 10 ]; do
 	udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
@@ -302,9 +422,9 @@ while [ "$tries" -lt 10 ]; do
 	sleep 1
 done
 
-rm -f /tmp/usb_bind_in_progress
 ucode -e 'sleep(180)' 2>/dev/null || sleep 1
 enslave_usb_netdevs
+rm -f "$USB_LOCK" /tmp/usb_bind_in_progress
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] bound $vid:$pid ($fuctions) -> ${udcname:-none}" >> "$LOG_FILE" 2>/dev/null || :
 cd /

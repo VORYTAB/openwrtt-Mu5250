@@ -19,7 +19,7 @@
  *        - Holding Power (>= 1.2s) seamlessly transitions into the OpenWrt boot
  *          splash and signals launch-custom.sh to complete OpenWrt boot in ~8s!
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "gfx.h"

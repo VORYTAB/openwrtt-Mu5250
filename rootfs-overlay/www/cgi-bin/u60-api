@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // /www/cgi-bin/u60-api: Authenticated JSON RPC gateway for U60 Pro Mobile WebApp (/u60/)
 //                       Validates OpenWrt rpcd ubus sessions (supports both sysauth_u60 and LuCI sysauth_http!).
 

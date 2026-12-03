@@ -1,6 +1,6 @@
 /*
  * state.c - Non-blocking OpenWrt 25.12.6 Native Telemetry & Action Controller
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "state.h"
 #include "gfx.h"
@@ -1099,6 +1099,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         json_get(js, "sms_latest_time", s->sms_latest_time, sizeof(s->sms_latest_time));
         if (json_get(js, "bark_enabled", v, sizeof(v))) s->bark_enabled = !strcmp(v, "true");
         if (json_get(js, "bark_configured", v, sizeof(v))) s->bark_configured = !strcmp(v, "true");
+        json_get(js, "bark_channels", s->bark_channels, sizeof(s->bark_channels));
         json_get(js, "bark_group", s->bark_group, sizeof(s->bark_group));
         json_get(js, "bark_last_time", s->bark_last_time, sizeof(s->bark_last_time));
         if (json_get(js, "bark_last_ok", v, sizeof(v))) s->bark_last_ok = !strcmp(v, "true");
@@ -1218,6 +1219,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             s->usb_current_ma = (int)json_get_int(sec, "usb_current_ma", 0);
             if (json_get(sec, "usb_power_w", v, sizeof(v))) s->usb_power_w = atof(v);
             if (json_get(sec, "bat_power_w", v, sizeof(v))) s->bat_power_w = atof(v);
+            if (json_get(sec, "otg_power_w", v, sizeof(v))) s->otg_power_w = atof(v);
         }
 
         if (json_get(js, "wifi", sec, sizeof(sec))) {
@@ -2323,6 +2325,7 @@ void state_load_demo(u60_state_t *s)
     s->bark_configured = 1;
     s->bark_auto_read_sms = 1;
     s->bark_auto_read_mc = 1;
+    snprintf(s->bark_channels, sizeof(s->bark_channels), "企微+TG");
     snprintf(s->bark_group, sizeof(s->bark_group), "U60Pro");
     snprintf(s->bark_last_time, sizeof(s->bark_last_time), "18:45:12");
     s->bark_last_ok = 1;

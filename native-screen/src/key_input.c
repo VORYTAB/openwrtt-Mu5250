@@ -1,7 +1,7 @@
 /*
  * key_input.c - power-key reader via Linux evdev (clean-room).
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "key_input.h"
 

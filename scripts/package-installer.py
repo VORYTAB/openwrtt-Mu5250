@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Portable, zero-dependency packager for ZTE U60 Pro (MU5250) OpenWrt 25.12.6.
 Assembles `dist/u60pro-openwrt-25.12.6-universal.tar.gz` and `dist/u60-install.sh`
@@ -109,6 +109,8 @@ config device
 \tlist ports 'rndis0'
 \tlist ports 'usb0'
 \tlist ports 'usb1'
+\tlist ports 'usb2'
+\tlist ports 'usb3'
 \tlist ports 'ncm0'
 
 config interface 'lan'
@@ -160,10 +162,10 @@ REQUIRED_BINS = {
     "usr/libexec/u60-qmi-diag": BIN_DIR / "u60-qmi-diag",
     "usr/libexec/u60-voiced": BIN_DIR / "u60-voiced",
     "usr/bin/unshare": BIN_DIR / "unshare",
-    "usr/bin/dropbearconvert": BIN_DIR / "dropbearconvert",
 }
 
 OPTIONAL_BINS = {
+    "usr/bin/dropbearconvert": BIN_DIR / "dropbearconvert",
     "usr/bin/mihomo": BIN_DIR / "mihomo",
 }
 
@@ -354,7 +356,15 @@ def main():
                 else:
                     dst.addfile(mc)
 
-            extra_dirs = overlay_dirs | {"usr/libexec"}
+            extra_dirs = overlay_dirs | {
+                "usr/libexec",
+                "etc/hostapd",
+                "etc/mihomo",
+                "etc/openclash",
+                "etc/openclash/core",
+                "etc/openclash/config",
+                "etc/openclash/rules",
+            }
             for d in sorted(extra_dirs):
                 if d not in seen_rootfs_dirs:
                     add_dir(dst, f"rootfs/{d}")

@@ -326,12 +326,14 @@ const provider = {
 			if (!c || !c.mac) return;
 			const mac = String(c.mac).toLowerCase();
 			const existing = byMac.get(mac);
+			const wlbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-NCM');
+			const isDefUsbName = !c.hostname || c.hostname === 'USB 有线设备' || / 终端$/.test(c.hostname);
 			if (existing) {
 				if (c.wired) {
-					existing.wired_label = 'USB 有线';
+					existing.wired_label = wlbl;
 					existing.active = true;
 				}
-				if (!existing.hostname && c.hostname && c.hostname !== 'USB 有线设备')
+				if (!existing.hostname && !isDefUsbName)
 					existing.hostname = c.hostname;
 				if (!existing.ipaddr && c.ip)
 					existing.ipaddr = c.ip;
@@ -339,11 +341,11 @@ const provider = {
 				const entry = {
 					macaddr: mac,
 					ipaddr: c.ip || '',
-					hostname: (c.hostname && c.hostname !== 'USB 有线设备') ? c.hostname : '',
+					hostname: !isDefUsbName ? c.hostname : '',
 					expires: null,
 					lease: false,
 					active: true,
-					wired_label: c.wired ? 'USB 有线' : ''
+					wired_label: c.wired ? wlbl : ''
 				};
 				base.push(entry);
 				byMac.set(mac, entry);

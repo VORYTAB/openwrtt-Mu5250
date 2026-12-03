@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * u60-voiced.c - Native Snapdragon X75 (SDXPINN) VoNR/VoLTE/CS Voice Call Daemon,
  *                AudioReach QAHW DSP PCM Bridge, Standard SIP/RTP Registrar & UAS/UAC,

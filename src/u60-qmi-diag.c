@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * u60-qmi-diag.c - Native Qualcomm QMI/DIAG/QSH hardware bridge for ZTE U60 Pro (SDX75 / B31)
  *
@@ -933,6 +933,22 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
 /* -------------------- diag-router Lifecycle Helper -------------------- */
 #include <dirent.h>
 
+static bool is_proc_zombie(const char *pid_str) {
+    char spath[300];
+    snprintf(spath, sizeof(spath), "/proc/%s/stat", pid_str);
+    int fd = open(spath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char sbuf[256];
+    ssize_t n = read(fd, sbuf, sizeof(sbuf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    sbuf[n] = '\0';
+    char *rp = strrchr(sbuf, ')');
+    if (rp && rp[1] == ' ' && rp[2] == 'Z')
+        return true;
+    return false;
+}
+
 static bool is_diag_router_running(void) {
     DIR *dp = opendir("/proc");
     if (!dp) return false;
@@ -940,6 +956,7 @@ static bool is_diag_router_running(void) {
     bool found = false;
     while ((de = readdir(dp)) != NULL) {
         if (!isdigit((unsigned char)de->d_name[0])) continue;
+        if (is_proc_zombie(de->d_name)) continue;
         char cpath[300];
         snprintf(cpath, sizeof(cpath), "/proc/%s/cmdline", de->d_name);
         int fd = open(cpath, O_RDONLY | O_CLOEXEC);
@@ -959,6 +976,42 @@ static bool is_diag_router_running(void) {
     }
     closedir(dp);
     return found;
+}
+
+static bool is_diag_peer_active(void) {
+    if (access("/tmp/mbb_agm_server_ready", F_OK) == 0)
+        return true;
+    DIR *dp = opendir("/proc");
+    if (!dp) return false;
+    pid_t self = getpid();
+    struct dirent *de;
+    bool active = false;
+    while ((de = readdir(dp)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        if ((pid_t)atoi(de->d_name) == self) continue;
+        if (is_proc_zombie(de->d_name)) continue;
+        char cpath[300];
+        snprintf(cpath, sizeof(cpath), "/proc/%s/cmdline", de->d_name);
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[384];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == '\0') buf[i] = ' ';
+        }
+        buf[n] = '\0';
+        if (strstr(buf, "/agm_server") != NULL ||
+            strstr(buf, "/csd_server") != NULL ||
+            strstr(buf, "/u60-voiced") != NULL ||
+            strstr(buf, "/u60-qmi-diag") != NULL) {
+            active = true;
+            break;
+        }
+    }
+    closedir(dp);
+    return active;
 }
 
 static pid_t ensure_diag_router(bool *we_started) {
@@ -990,13 +1043,17 @@ static pid_t ensure_diag_router(bool *we_started) {
 }
 
 static void stop_diag_router_if_ours(bool we_started, pid_t pid) {
-    if (!we_started) return;
-    if (pid > 0) {
-        kill(pid, SIGTERM);
-        usleep(150000);
-        kill(pid, SIGKILL);
+    if (!we_started || pid <= 0) return;
+    /* NEVER kill diag-router if agm_server / csd_server / u60-voiced or another diag client is running,
+     * otherwise agm_server's libdiag.so.1 loses its UNIX socket and spins 1 CPU core (25% total CPU)! */
+    if (is_diag_peer_active()) {
         waitpid(pid, NULL, WNOHANG);
+        return;
     }
+    kill(pid, SIGTERM);
+    usleep(150000);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, WNOHANG);
 }
 
 /* -------------------- 6. IMEI Modification via DCI EFS -------------------- */

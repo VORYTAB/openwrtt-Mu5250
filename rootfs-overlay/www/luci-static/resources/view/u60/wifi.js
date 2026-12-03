@@ -140,11 +140,12 @@ return view.extend({
 				var rateStr = c.wired
 					? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + c.rate_mbps + ' Mbps'))
 					: (c.tx_mbps + ' / ' + c.rx_mbps + ' Mbps');
+				var usbLbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-NCM');
 				cliTbl.appendChild(E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, [ c.hostname || (c.wired ? 'USB 有线终端' : '无线终端') ]),
+					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, [ c.hostname || (c.wired ? (usbLbl + ' 终端') : '无线终端') ]),
 					E('td', { 'class': 'td' }, [ c.ip || '--' ]),
 					E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, [ c.mac || '--' ]),
-					E('td', { 'class': 'td' }, [ c.band + ' (' + c.iface + ')' ]),
+					E('td', { 'class': 'td' }, [ (c.wired ? usbLbl : c.band) + ' (' + c.iface + ')' ]),
 					E('td', { 'class': 'td' }, [ sigStr ]),
 					E('td', { 'class': 'td' }, [ rateStr ])
 				]));

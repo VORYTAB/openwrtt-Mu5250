@@ -4,7 +4,7 @@
  * On the U60Pro the panel backlight is /sys/class/leds/led:lcd/brightness
  * (0..max_brightness). Short-press the power key toggles it (screen on/off).
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60PRO_BACKLIGHT_H
 #define U60PRO_BACKLIGHT_H

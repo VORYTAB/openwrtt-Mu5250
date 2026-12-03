@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // u60-modemd: Unified Low-Overhead Telemetry & SMS Daemon for ZTE U60 Pro (SDX75 / B31)
 //             Atomically publishes /tmp/u60-state.json every 2 seconds for LuCI, iPhone WebApp & LCD UI.
 
@@ -798,6 +798,44 @@ function poll_modem_medium() {
 let prev_sms_sig = null;
 let prev_sms_cnt = 0;
 let prev_sms_time = '';
+let g_last_diag_check_s = 0;
+let g_missing_diag_strikes = 0;
+
+function ensure_agm_diag_healthy(now_s) {
+	if (now_s - g_last_diag_check_s < 6) return;
+	g_last_diag_check_s = now_s;
+	if (!fs.access('/proc/1/root/usr/bin/diag-router')) return;
+	let has_agm = fs.access('/tmp/mbb_agm_server_ready');
+	let has_diag = false;
+	for (let d in (fs.lsdir('/proc') || [])) {
+		if (!match(d, /^\d+$/)) continue;
+		let st = fs.readfile(`/proc/${d}/stat`);
+		if (st) {
+			let rp = rindex(st, ')');
+			if (rp >= 0 && substr(st, rp + 2, 1) == 'Z') continue;
+		}
+		let cmd = fs.readfile(`/proc/${d}/cmdline`);
+		if (!cmd || length(cmd) == 0) continue;
+		if (index(cmd, '/diag-router') >= 0) {
+			has_diag = true;
+			break;
+		}
+		if (!has_agm && index(cmd, '/agm_server') >= 0) {
+			has_agm = true;
+		}
+	}
+	if (has_agm && !has_diag) {
+		g_missing_diag_strikes++;
+		// Wait 2 consecutive checks (~6-12s) so procd's 1s respawn handles normal restarts without racing
+		if (g_missing_diag_strikes >= 2) {
+			g_missing_diag_strikes = 0;
+			system('logger -t u60-modemd "agm_server active without diag-router; respawning diag-router" >/dev/null 2>&1');
+			system('(/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
+		}
+	} else {
+		g_missing_diag_strikes = 0;
+	}
+}
 
 function poll_sms_summary() {
 	if (cached_slow.sim_state != 'ready') return;
@@ -860,7 +898,7 @@ function poll_sms_summary() {
 		             (total_cnt > 0 && cur_sig != prev_sms_sig && cached_slow.sms_latest_time >= prev_sms_time);
 		if (is_new) {
 			let bcfg = json(read_first(BARK_CFG, '{}') || '{}') || {};
-			let defer_to_bark = !!(bcfg.enabled && length(trim('' + (bcfg.device_key || ''))) > 0 &&
+			let defer_to_bark = !!(bcfg.enabled && is_push_cfg_ready(bcfg) &&
 			                       (bcfg.auto_read_sms || bcfg.auto_delete_pushed));
 			if (defer_to_bark) {
 				system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
@@ -1121,14 +1159,48 @@ function load_speedtest_cfg() {
 	return { selected: sel, nodes };
 }
 
+function push_cfg_channels(c) {
+	let chs = [];
+	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
+	if (bark_en && length(trim('' + (c.device_key || ''))) > 0) push(chs, 'bark');
+	if (c.wecom_enabled && length(trim('' + (c.wecom_webhook || ''))) > 0) push(chs, 'wecom');
+	if (c.tg_enabled && length(trim('' + (c.tg_bot_token || ''))) > 0 && length(trim('' + (c.tg_chat_id || ''))) > 0) push(chs, 'tg');
+	if (c.webhook_enabled && length(trim('' + (c.webhook_url || ''))) > 0) push(chs, 'webhook');
+	return chs;
+}
+
+function is_push_cfg_ready(c) {
+	return length(push_cfg_channels(c || {})) > 0;
+}
+
+function format_push_channels(chs) {
+	if (!chs || length(chs) == 0) return '未配置';
+	if (length(chs) == 1) {
+		if (chs[0] == 'bark') return 'Bark';
+		if (chs[0] == 'wecom') return '企业微信';
+		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'webhook') return 'Webhook';
+	}
+	let sn = [];
+	for (let x in chs) {
+		if (x == 'bark') push(sn, 'Bark');
+		else if (x == 'wecom') push(sn, '企微');
+		else if (x == 'tg') push(sn, 'TG');
+		else if (x == 'webhook') push(sn, 'Webhook');
+	}
+	return join('+', sn);
+}
+
 function load_bark_summary() {
 	let c = json(read_first(BARK_CFG, '{}') || '{}') || {};
 	let h = json(read_first(BARK_HIST, '') || read_first('/tmp/u60-bark-history.json', '[]') || '[]');
 	let last = (type(h) == 'array' && length(h) > 0) ? h[0] : null;
-	let has_key = length(trim('' + (c.device_key || ''))) > 0;
+	let chs = push_cfg_channels(c);
+	let has_ch = length(chs) > 0;
 	return {
-		enabled: !!(c.enabled && has_key),
-		configured: has_key,
+		enabled: !!(c.enabled && has_ch),
+		configured: has_ch,
+		channels: format_push_channels(chs),
 		server: c.server || 'https://api.day.app',
 		group: c.group || 'U60Pro短信',
 		auto_read_sms: !!c.auto_read_sms,
@@ -1246,6 +1318,8 @@ function read_proc_net_pkts(ifname) {
 	return null;
 }
 
+const USB_GADGET_NETDEVS = ['usb0', 'usb1', 'usb2', 'usb3', 'ecm0', 'rndis0', 'ncm0'];
+
 function is_gadget_usb(ifname) {
 	let lnk = fs.readlink(`/sys/class/net/${ifname}`);
 	if (!lnk) return false;
@@ -1253,7 +1327,19 @@ function is_gadget_usb(ifname) {
 }
 
 function is_gadget_usb0() {
-	return is_gadget_usb('usb0') || is_gadget_usb('usb1');
+	for (let u in ['usb0', 'usb1', 'usb2', 'usb3']) {
+		if (is_gadget_usb(u)) return true;
+	}
+	return false;
+}
+
+function is_usb_if_carrier_up(ifname, udc_st) {
+	if (!ifname || index(ifname, '(') >= 0 || index(ifname, ' ') >= 0) return false;
+	if (fs.access(`/sys/class/net/${ifname}/carrier`))
+		return read_num(`/sys/class/net/${ifname}/carrier`, 0) > 0;
+	if (udc_st != '' && udc_st != 'configured') return false;
+	let ltxt = sh(`ip link show dev ${ifname}`);
+	return !!match(ltxt, /[,<]LOWER_UP[,>]/) && !match(ltxt, /[,<]NO-CARRIER[,>]/);
 }
 
 let cached_wifi = null;
@@ -1262,8 +1348,33 @@ let g_last_saved_bat_pct = -1;
 let g_prev_udc_state = '';
 let g_usb_had_brport = {};
 let g_usb_dangling_ok = {};
+let g_usb_nocarrier_since = 0;
+let g_usb_unconf_since = 0;
+let g_usb_ecm_tried = false;
+let g_usb_rndis_tried = false;
+let g_usb_role_settle_s = 0;
+let g_usb_attach_since_s = 0;
+
+function is_usb_bind_locked() {
+	return fs.access('/dev/.u60-usb-bind.lock') || fs.access('/tmp/usb_bind_in_progress');
+}
+
+function is_usb_storage_peripheral() {
+	for (let p in [
+		'/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass',
+		'/sys/bus/usb/devices/2-1/2-1:1.0/bInterfaceClass'
+	]) {
+		if (lc(read_first(p, '')) == '08') {
+			let devdir = replace(p, /\/[^\/]+\/bInterfaceClass$/, '');
+			let vid = lc(read_first(`${devdir}/idVendor`, ''));
+			if (vid != '05ac' && vid != '19d2') return true;
+		}
+	}
+	return false;
+}
 
 function ensure_usb_lan_bridged() {
+	if (is_usb_bind_locked() || read_num(PB_ONLINE_SYSFS, 0) == 1) return;
 	if (fs.access('/sys/class/net/br-lan') && !is_iface_up('br-lan')) {
 		system('ip link set dev br-lan up >/dev/null 2>&1');
 	}
@@ -1274,18 +1385,35 @@ function ensure_usb_lan_bridged() {
 		rndis0: `${usb_pfx}:fd`,
 		ncm0:   `${usb_pfx}:fc`,
 		usb0:   `${usb_pfx}:fe`,
-		usb1:   `${usb_pfx}:fc`
+		usb1:   `${usb_pfx}:fc`,
+		usb2:   `${usb_pfx}:fa`,
+		usb3:   `${usb_pfx}:f9`
 	};
 	let w0_mac = lc(read_first('/sys/class/net/wlan0/address', ''));
 	let w2_mac = lc(read_first('/sys/class/net/wlan2/address', ''));
 	let has_ecm0 = netdev_present('ecm0');
 
-	for (let uif in ['usb0', 'usb1', 'ecm0', 'rndis0', 'ncm0']) {
+	// Strictly scope bridging & brport recovery to the single active ConfigFS f1 interface!
+	// Touching an unbound gadget's stale usbX causes -ENOENT on brport and infinite 5s UDC pulses.
+	let act_uif = read_first('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname', '');
+	let has_act = (act_uif != '' && index(act_uif, '(') < 0 && index(act_uif, ' ') < 0);
+	let target_ifs = has_act ? [act_uif] : USB_GADGET_NETDEVS;
+	if (has_act) {
+		for (let old_if in USB_GADGET_NETDEVS) {
+			if (old_if != act_uif) {
+				delete g_usb_had_brport[old_if];
+				delete g_usb_dangling_ok[old_if];
+			}
+		}
+	}
+
+	for (let uif in target_ifs) {
 		if (!netdev_present(uif)) {
+			delete g_usb_had_brport[uif];
 			delete g_usb_dangling_ok[uif];
 			continue;
 		}
-		if ((uif == 'usb0' || uif == 'usb1') && !is_gadget_usb(uif)) continue;
+		if (substr(uif, 0, 3) == 'usb' && !is_gadget_usb(uif)) continue;
 		let sysfs_ok = fs.access(`/sys/class/net/${uif}`);
 		let in_br = sysfs_ok ? fs.access(`/sys/class/net/${uif}/brport`)
 		                     : (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
@@ -1301,9 +1429,9 @@ function ensure_usb_lan_bridged() {
 			is_up = is_iface_up(uif);
 		} else {
 			let ltxt = sh(`ip link show dev ${uif}`);
-			let mm = match(ltxt, /link\/ether\s+([0-9a-fA-F:]{17})/);
+			let mm = match(ltxt, /link\/ether[ \t]+([0-9a-fA-F:]{17})/);
 			if (mm) cur_mac = lc(mm[1]);
-			is_up = !!match(ltxt, /<[^>]*\bUP\b/);
+			is_up = !!match(ltxt, /[,<]UP[,>]/);
 		}
 
 		let tgt_mac = (uif == 'usb0' && has_ecm0) ? `${usb_pfx}:fb` : (usb_mac_map[uif] || `${usb_pfx}:fe`);
@@ -1320,10 +1448,15 @@ function ensure_usb_lan_bridged() {
 			if (!in_br) {
 				lost_brport = !!g_usb_had_brport[uif];
 				system(`ip link set dev ${uif} master br-lan >/dev/null 2>&1`);
-				in_br = (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
+				in_br = sysfs_ok ? fs.access(`/sys/class/net/${uif}/brport`)
+				                 : (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
 			}
-			if (in_br)
+			if (in_br) {
 				g_usb_had_brport[uif] = true;
+				lost_brport = false;
+			} else {
+				delete g_usb_had_brport[uif];
+			}
 		}
 		if (!is_up) {
 			system(`ip link set dev ${uif} up >/dev/null 2>&1`);
@@ -1332,29 +1465,24 @@ function ensure_usb_lan_bridged() {
 		if (!sysfs_ok && in_br && is_up)
 			g_usb_dangling_ok[uif] = true;
 
-		// If netifd tore down br-lan & bounced an active CDC-NCM gadget interface, pulse UDC once
-		// so macOS AppleUSBNCMData re-negotiates SET_INTERFACE and never wedges DatagramOutputCount=0.
-		if (lost_brport && (uif == 'usb0' || uif == 'usb1' || uif == 'ncm0') &&
-		    !fs.access('/tmp/usb_bind_in_progress') &&
+		if (lost_brport && (time() - g_usb_rebind_last_s) >= 60 &&
+		    !is_usb_bind_locked() &&
 		    read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
+			g_usb_rebind_last_s = time();
 			delete g_usb_dangling_ok[uif];
-			system(`(echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${uif} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
+			system(`(echo $$ > /dev/.u60-usb-bind.lock; trap 'rm -f /dev/.u60-usb-bind.lock' EXIT; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${uif} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
 		}
 	}
 }
 
 function check_usb_in_pipe_stall(now_s) {
+	if (is_usb_bind_locked() || read_num(PB_ONLINE_SYSFS, 0) == 1) return;
 	let udc_st = read_first('/sys/class/udc/a600000.dwc3/state', '');
 	let act_if = '';
-	for (let uif in ['usb0', 'usb1', 'ecm0', 'rndis0', 'ncm0']) {
+	for (let uif in USB_GADGET_NETDEVS) {
 		if (!netdev_present(uif)) continue;
-		if ((uif == 'usb0' || uif == 'usb1') && !is_gadget_usb(uif)) continue;
-		if (fs.access(`/sys/class/net/${uif}`)) {
-			if (is_iface_up(uif) && read_num(`/sys/class/net/${uif}/carrier`, 0) > 0) {
-				act_if = uif;
-				break;
-			}
-		} else if (udc_st == 'configured' && fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null) {
+		if (substr(uif, 0, 3) == 'usb' && !is_gadget_usb(uif)) continue;
+		if (is_usb_if_carrier_up(uif, udc_st) && fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null) {
 			act_if = uif;
 			break;
 		}
@@ -1400,7 +1528,7 @@ function check_usb_in_pipe_stall(now_s) {
 			g_usb_stall_strikes = 0;
 			g_usb_heal_last_s = now_s;
 			system(`logger -t u60-usb-heal "Stalled USB IN pipe on ${act_if} (rx=${rx_p} tx=${tx_p}); pulsing UDC" >/dev/null 2>&1`);
-			system(`(echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${act_if} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
+			system(`(echo $$ > /dev/.u60-usb-bind.lock; trap 'rm -f /dev/.u60-usb-bind.lock' EXIT; ip link set dev ${act_if} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${act_if} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
 		}
 	} else if (g_usb_stall_strikes > 0) {
 		g_usb_stall_strikes--;
@@ -1425,30 +1553,42 @@ function manage_usb_typec_and_lan() {
 		g_usb_drswap_tries = 0;
 		g_usb_drswap_last_s = 0;
 		g_usb_dev_since_s = 0;
+		g_usb_ecm_tried = false;
+		g_usb_rndis_tried = false;
+		g_usb_nocarrier_since = 0;
+		g_usb_unconf_since = 0;
+		g_usb_role_settle_s = now_s;
 		g_usb_prev_mode = rev_mode;
 	}
 
 	let pb_cur = read_num(PB_ONLINE_SYSFS, 0);
 	if (rev_mode == 2) {
-		// Mode 2: 18W Fast-Charge PowerBank IC enabled (dedicated IC manages Type-C CC directly)
+		// Mode 2: 18W Fast-Charge PowerBank IC enabled (pause USB Gadget network & let SY6998 own Type-C CC)
 		g_has_usb_partner = true;
+		sync_usb_runtime_pm(false);
+		if (!is_usb_bind_locked() && read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
+			system('(echo $$ > /dev/.u60-usb-bind.lock; trap "rm -f /dev/.u60-usb-bind.lock" EXIT; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" down nomaster 2>/dev/null; done; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null) </dev/null >/dev/null 2>&1 &');
+		}
 		if (pb_cur != 1) fs.writefile(PB_ONLINE_SYSFS, '1\n');
-		ensure_usb_lan_bridged();
 		return;
 	}
 	if (pb_cur != 0) {
 		fs.writefile(PB_ONLINE_SYSFS, '0\n');
+		g_usb_role_settle_s = now_s;
+		return;
 	}
 
 	let p_role = read_first('/sys/class/typec/port0/power_role', '');
 	let d_role = read_first('/sys/class/typec/port0/data_role', '');
 	let udc_state = read_first('/sys/class/udc/a600000.dwc3/state', '');
 	let usb_uev = read_first('/sys/class/power_supply/usb/uevent', '');
+	let pb_att_s = lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'));
+	let pb_attached = (pb_att_s != '' && pb_att_s != 'unattached' && pb_att_s != '0');
 	let usb_on  = (read_num('/sys/class/power_supply/usb/online', 0) > 0) ||
 	              (read_num('/sys/class/power_supply/usb/voltage_now', 0) >= 4000000) ||
 	              (read_num('/sys/class/power/zte_power/event_charger_connected', 0) > 0) ||
 	              (read_num('/sys/class/power/zte_power/charger_zte/present_mbb', 0) > 0);
-	let is_otg  = (index(p_role, '[source]') >= 0) || (index(usb_uev, 'USB_OTG_MBB=1') >= 0);
+	let is_otg  = (index(p_role, '[source]') >= 0) || (index(usb_uev, 'USB_OTG_MBB=1') >= 0) || pb_attached;
 	let cc_att  = (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=1') >= 0) ||
 	              (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=2') >= 0) ||
 	              (read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0);
@@ -1470,7 +1610,13 @@ function manage_usb_typec_and_lan() {
 		g_prev_usb_partner = has_partner;
 	}
 
-	let ensure_lan_gadget_comp = function() {
+	let allow_diag = fs.access('/tmp/u60-allow-diag-usb') || fs.access('/proc/1/root/tmp/u60-allow-diag-usb');
+	if (!allow_diag && fs.access('/sys/class/android_usb/android0/usb_op')) {
+		if (read_first('/sys/class/android_usb/android0/usb_op', '2') != '2')
+			fs.writefile('/sys/class/android_usb/android0/usb_op', '2\n');
+	}
+
+	let ensure_lan_gadget_comp = function(partner_attached) {
 		let udcs = fs.lsdir('/sys/class/udc') || [];
 		let udc_name = (length(udcs) > 0) ? udcs[0] : '';
 		if (udc_name == '') return;
@@ -1486,20 +1632,38 @@ function manage_usb_typec_and_lan() {
 			}
 		}
 		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0') || netdev_present('ncm0');
-		let f1_tgt = (gbase != '') ? sh(`readlink ${gbase}/g1/configs/c.1/f1 2>/dev/null`) : '';
+		let f1_tgt = (gbase != '') ? (fs.readlink(`${gbase}/g1/configs/c.1/f1`) || '') : '';
+		let cur_bcd = (gbase != '') ? lc(read_first(`${gbase}/g1/bcdDevice`, '')) : '';
 		let force_ecm = fs.access('/data/openwrt-custom/state/usb_force_ecm');
 		let force_rndis = fs.access('/data/openwrt-custom/state/usb_force_rndis');
-		let allow_diag = fs.access('/tmp/u60-allow-diag-usb') || fs.access('/proc/1/root/tmp/u60-allow-diag-usb');
-		let want_ncm_upg = (!force_ecm && !force_rndis && !allow_diag &&
-		                    gbase != '' && fs.access(`${gbase}/g1/functions/ncm.0`) &&
-		                    index(f1_tgt, 'ncm') < 0);
-		let is_non_lan_usb = (!allow_diag &&
-		                      (f1_tgt == '' ||
-		                       (index(f1_tgt, 'ncm') < 0 && index(f1_tgt, 'ecm') < 0 &&
-		                        (!force_rndis || index(f1_tgt, 'rndis') < 0))));
-		let is_legacy_gsi = (index(f1_tgt, 'gsi.ecm') >= 0 || index(f1_tgt, 'gsi.rndis') >= 0 || want_ncm_upg || is_non_lan_usb);
+
+		let want_args = '0x19d2 0x1408 ncm';
+		let fn_ok = false;
+		if (allow_diag) {
+			fn_ok = (f1_tgt != '');
+		} else if (force_rndis) {
+			want_args = '0x19d2 0x1403 rndis';
+			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'rndis.rndis') >= 0);
+		} else if (force_ecm) {
+			want_args = '0x19d2 0x1405 ecm';
+			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ecm.ecm') >= 0);
+		} else if (!partner_attached) {
+			// Cable unplugged: reset to 1.2+ Gbps CDC-NCM (0x1408) so next plug-in starts at full speed
+			want_args = '0x19d2 0x1408 ncm';
+			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ncm.0') >= 0);
+		} else if (rev_mode == 1 || is_otg) {
+			// Active OTG / Mode 1 session: allow primary CDC-NCM or legacy Android CDC-ECM fallback
+			fn_ok = (cur_bcd == '0x0519') &&
+			        (index(f1_tgt, 'ncm.0') >= 0 || index(f1_tgt, 'ecm.ecm') >= 0);
+		} else {
+			// Active sink session (Mode 0): allow primary CDC-NCM or one-way ECM / Windows RNDIS fallback
+			fn_ok = (cur_bcd == '0x0519') &&
+			        (index(f1_tgt, 'ncm.0') >= 0 || index(f1_tgt, 'ecm.ecm') >= 0 || index(f1_tgt, 'rndis.rndis') >= 0);
+		}
+
+		let is_legacy_gsi = (index(f1_tgt, 'gsi.ecm') >= 0 || index(f1_tgt, 'gsi.rndis') >= 0 || !fn_ok);
 		if ((length(gadgets) > 0 && !any_bound) || (!has_net && gbase == '') || is_legacy_gsi) {
-			if (sh('pidof usb_switch u60-usb-switch.sh') == '') {
+			if (!is_usb_bind_locked() && sh('pidof usb_switch u60-usb-switch.sh') == '') {
 				g_usb_rebind_last_s = now_s;
 				let rebound = false;
 				if (!is_legacy_gsi && has_net && length(gadgets) > 0) {
@@ -1507,10 +1671,11 @@ function manage_usb_typec_and_lan() {
 					rebound = (read_first(`${gbase}/${gadgets[0]}/UDC`, '') != '');
 				}
 				if (!rebound) {
+					let env_pfx = is_legacy_gsi ? 'FORCE_REBIND=1 from_adb="y"' : 'from_adb="y"';
 					if (fs.access('/usr/libexec/u60-usb-switch.sh')) {
-						system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1405 ncm,mass_storage >/dev/null 2>&1');
+						system(`${env_pfx} /usr/libexec/u60-usb-switch.sh ${want_args} >/dev/null 2>&1`);
 					} else if (fs.access('/proc/1/root/sbin/usb/compositions/usb_switch')) {
-						system('chroot /proc/1/root /bin/sh -c \'from_adb="y" /sbin/usb/compositions/usb_switch 0x19d2 0x1405 ncm,mass_storage\' >/dev/null 2>&1');
+						system(`chroot /proc/1/root /bin/sh -c '${env_pfx} /sbin/usb/compositions/usb_switch ${want_args}' >/dev/null 2>&1`);
 					}
 				}
 			}
@@ -1528,12 +1693,23 @@ function manage_usb_typec_and_lan() {
 		g_usb_role_heal_last_s = 0;
 		g_usb_was_otg = false;
 		g_usb_stall_strikes = 0;
-		if ((now_s - g_usb_rebind_last_s) >= 12) {
+		g_usb_nocarrier_since = 0;
+		g_usb_unconf_since = 0;
+		g_usb_ecm_tried = false;
+		g_usb_rndis_tried = false;
+		g_usb_role_settle_s = 0;
+		g_usb_attach_since_s = 0;
+		if ((now_s - g_usb_rebind_last_s) >= 8) {
 			let ssusb_m = read_first('/sys/devices/platform/soc/a600000.ssusb/mode', '');
-			if (ssusb_m != 'host') ensure_lan_gadget_comp();
+			if (ssusb_m != 'host') ensure_lan_gadget_comp(false);
 		}
 		ensure_usb_lan_bridged();
 		return;
+	}
+
+	if (g_usb_attach_since_s <= 0) {
+		g_usb_attach_since_s = now_s;
+		g_usb_role_settle_s = now_s;
 	}
 
 	if (fs.access('/tmp/u60-oc-paused-sleep')) {
@@ -1549,49 +1725,65 @@ function manage_usb_typec_and_lan() {
 	}
 	g_usb_was_otg = is_otg;
 
-	let did_prswap_to_sink = false;
-	// 1. Enforce user-selected Power Role (PR_Swap):
-	//    rev_mode == 1 ("边充边 USB 上网"): swap [sink] -> source so U60 Pro charges the connected phone/tablet.
-	//    rev_mode == 0 ("关闭反向放电"):    swap [source] -> sink so U60 Pro does not drain into DRP devices.
-	if (rev_mode == 1 && index(p_role, '[sink]') >= 0) {
-		if (g_usb_prswap_tries < 4 && (now_s - g_usb_prswap_last_s) >= 3) {
-			g_usb_prswap_tries++;
-			g_usb_prswap_last_s = now_s;
-			fs.writefile('/sys/class/typec/port0/power_role', 'source\n');
-			p_role = read_first('/sys/class/typec/port0/power_role', '');
-			d_role = read_first('/sys/class/typec/port0/data_role', '');
-			is_otg = (index(p_role, '[source]') >= 0) || (index(usb_uev, 'USB_OTG_MBB=1') >= 0);
-		}
-	} else if (rev_mode == 0 && index(p_role, '[source]') >= 0) {
-		if (g_usb_prswap_tries < 3 && (now_s - g_usb_prswap_last_s) >= 3) {
-			g_usb_prswap_tries++;
-			g_usb_prswap_last_s = now_s;
-			did_prswap_to_sink = true;
-			fs.writefile('/sys/class/typec/port0/power_role', 'sink\n');
-			p_role = read_first('/sys/class/typec/port0/power_role', '');
-			d_role = read_first('/sys/class/typec/port0/data_role', '');
-			is_otg = (index(p_role, '[source]') >= 0);
-		}
-	}
-
-	let ucsi_partner = fs.access('/sys/class/typec/port0/port0-partner');
+	let ucsi_partner = fs.access('/sys/class/typec/port0/port0-partner') || fs.access('/sys/class/typec/port0-partner');
 	let ssusb_role = read_first('/sys/class/usb_role/a600000.ssusb-role-switch/role', '');
 	let ssusb_mode = read_first('/sys/devices/platform/soc/a600000.ssusb/mode', '');
-	let has_usb_host_dev = fs.access('/sys/bus/usb/devices/1-1') || fs.access('/sys/bus/usb/devices/2-1');
-	let is_host = ucsi_partner ? (index(d_role, '[host]') >= 0) : (ssusb_mode == 'host');
+	let d_is_host = (index(d_role, '[host]') >= 0);
+	let pd_ready = ((now_s - g_usb_attach_since_s) >= 2);
 
-	// 2. USB PD DR_Swap: on UCSI PD links, flip data_role=[host] -> 'device' when sourcing power (Mode 1)
-	//    or when sinking power from a DRP Mac/PC host without downstream xHCI peripherals.
-	if (ucsi_partner && is_host &&
-	    (is_otg || rev_mode == 1 || did_prswap_to_sink || (index(p_role, '[sink]') >= 0 && !has_usb_host_dev))) {
-		g_usb_dev_since_s = 0;
-		if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
-			g_usb_drswap_tries++;
-			g_usb_drswap_last_s = now_s;
-			fs.writefile('/sys/class/typec/port0/data_role', 'device\n');
-			d_role = read_first('/sys/class/typec/port0/data_role', '');
-			ssusb_role = read_first('/sys/class/usb_role/a600000.ssusb-role-switch/role', '');
-			ssusb_mode = read_first('/sys/devices/platform/soc/a600000.ssusb/mode', '');
+	// 1. Strictly Decoupled Power & Data Role Control obeying manual rev_mode (0 vs 1):
+	//    Wait >=2s after initial Type-C attach so initial PD Source_Capabilities/PS_RDY finishes
+	//    cleanly without TCPC-PD-ERR:pd_put_tcp_event failed0, and NEVER send PR_Swap + DR_Swap in one turn.
+	if (rev_mode == 1) {
+		// Mode 1 (供电 + 供网): Explicitly source VBUS + expose CDC-NCM Device to phone/tablet
+		if (pd_ready && !pb_attached && index(p_role, '[sink]') >= 0) {
+			if (g_usb_prswap_tries < 3 && (now_s - g_usb_prswap_last_s) >= 3) {
+				g_usb_prswap_tries++;
+				g_usb_prswap_last_s = now_s;
+				g_usb_role_settle_s = now_s;
+				fs.writefile('/sys/class/typec/port0/power_role', 'source\n');
+				ensure_usb_lan_bridged();
+				return;
+			}
+		}
+		if (pd_ready && d_is_host && !is_usb_storage_peripheral() && (now_s - g_usb_prswap_last_s) >= 2) {
+			g_usb_dev_since_s = 0;
+			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
+				g_usb_drswap_tries++;
+				g_usb_drswap_last_s = now_s;
+				g_usb_role_settle_s = now_s;
+				fs.writefile('/sys/class/typec/port0/data_role', 'device\n');
+				ensure_usb_lan_bridged();
+				return;
+			}
+		}
+	} else {
+		// Mode 0 (关闭对外供电 / 默认档):
+		//   1) If attached as [source], make at most ONE polite PR_Swap request to sink (so laptops supply VBUS);
+		//      NEVER flip back to source!
+		//   2) Whether the partner accepted sink (Mac/PC) OR rejected sink because it is a Try.SNK phone (iPhone),
+		//      still perform DR_Swap -> 'device' so phones get 1.2+ Gbps USB Ethernet on the VERY FIRST plug!
+		if (pd_ready && !pb_attached && index(p_role, '[source]') >= 0) {
+			if (g_usb_prswap_tries < 1 && (now_s - g_usb_prswap_last_s) >= 3) {
+				g_usb_prswap_tries++;
+				g_usb_prswap_last_s = now_s;
+				g_usb_role_settle_s = now_s;
+				fs.writefile('/sys/class/typec/port0/power_role', 'sink\n');
+				ensure_usb_lan_bridged();
+				return;
+			}
+		}
+		if (pd_ready && d_is_host && (now_s - g_usb_prswap_last_s) >= 2 &&
+		    ucsi_partner && !is_usb_storage_peripheral()) {
+			g_usb_dev_since_s = 0;
+			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
+				g_usb_drswap_tries++;
+				g_usb_drswap_last_s = now_s;
+				g_usb_role_settle_s = now_s;
+				fs.writefile('/sys/class/typec/port0/data_role', 'device\n');
+				ensure_usb_lan_bridged();
+				return;
+			}
 		}
 	}
 
@@ -1599,8 +1791,9 @@ function manage_usb_typec_and_lan() {
 	             (ssusb_mode == 'peripheral') ||
 	             (ssusb_role == 'device') ||
 	             udc_act;
+	let android_usb_st = read_first('/sys/class/android_usb/android0/state', '');
 
-	// 3. When in peripheral/device mode, heal wedged dwc3 role=none state and verify CDC-NCM Gadget UDC is bound.
+	// 2. When in peripheral/device mode, heal wedged dwc3 role=none state and verify LAN Gadget UDC is bound.
 	if (is_dev) {
 		if (g_usb_dev_since_s <= 0) g_usb_dev_since_s = now_s;
 		if (udc_state == 'configured') {
@@ -1620,15 +1813,70 @@ function manage_usb_typec_and_lan() {
 				if (fs.access('/sys/class/usb_role/a600000.ssusb-role-switch/role')) {
 					fs.writefile('/sys/class/usb_role/a600000.ssusb-role-switch/role', 'device\n');
 				}
-				system('(sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ]; then echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; fi; for i in usb0 usb1 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" master br-lan up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &');
+				system('(sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ] && [ ! -f /dev/.u60-usb-bind.lock ] && [ ! -f /tmp/usb_bind_in_progress ]; then echo $$ > /dev/.u60-usb-bind.lock; trap "rm -f /dev/.u60-usb-bind.lock" EXIT; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" down nomaster 2>/dev/null; done; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; fi; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" master br-lan up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &');
 			}
 		}
 		let settle_s = is_otg ? 0 : 2;
-		if ((now_s - g_usb_dev_since_s) >= settle_s && (now_s - g_usb_rebind_last_s) >= 8) {
-			ensure_lan_gadget_comp();
+		if (!pb_attached && (now_s - g_usb_dev_since_s) >= settle_s && (now_s - g_usb_rebind_last_s) >= 8) {
+			ensure_lan_gadget_comp(true);
+		}
+
+		// 3. One-Way Protocol Fallback (Default: 1.2+ Gbps CDC-NCM 0x1408):
+		//    - Configured on CDC-NCM with no carrier >=6s -> switch once to CDC-ECM (0x1405) for legacy Android
+		//    - Mode 0 sink PC host stays CONNECTED/addressed without SET_CONFIGURATION >=6s -> switch once to RNDIS (0x1403)
+		//    NEVER loops back during the session; resets to CDC-NCM on cable unplug.
+		if (!allow_diag && !pb_attached &&
+		    (now_s - g_usb_role_settle_s) >= 3 &&
+		    !is_usb_bind_locked() &&
+		    !fs.access('/data/openwrt-custom/state/usb_force_ecm') &&
+		    !fs.access('/data/openwrt-custom/state/usb_force_rndis') &&
+		    sh('pidof usb_switch u60-usb-switch.sh') == '') {
+			let cur_f1 = fs.readlink('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1') || '';
+			let cur_if = read_first('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname', '');
+			let f1_up  = is_usb_if_carrier_up(cur_if, udc_state);
+			if (f1_up) {
+				g_usb_nocarrier_since = 0;
+				g_usb_unconf_since = 0;
+			} else if (udc_state == 'configured') {
+				g_usb_unconf_since = 0;
+				if (g_usb_nocarrier_since <= 0) g_usb_nocarrier_since = now_s;
+				if ((now_s - g_usb_nocarrier_since) >= 6) {
+					g_usb_nocarrier_since = 0;
+					g_usb_rebind_last_s = now_s;
+					if (index(cur_f1, 'ncm.0') >= 0 && !g_usb_ecm_tried) {
+						g_usb_ecm_tried = true;
+						system('logger -t u60-usb-auto "CDC-NCM configured with no carrier for 6s; switching once to CDC-ECM for legacy Android" >/dev/null 2>&1');
+						system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1405 ecm >/dev/null 2>&1');
+					} else if (rev_mode == 0 && !is_otg && index(p_role, '[sink]') >= 0 &&
+					           !g_usb_rndis_tried && index(cur_f1, 'rndis.rndis') < 0) {
+						g_usb_rndis_tried = true;
+						system('logger -t u60-usb-auto "Sink host configured with no carrier for 6s; switching once to RNDIS for Windows" >/dev/null 2>&1');
+						system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1403 rndis >/dev/null 2>&1');
+					}
+				}
+			} else if (rev_mode == 0 && !is_otg && index(p_role, '[sink]') >= 0 &&
+			           (android_usb_st == 'CONNECTED' || udc_state == 'addressed')) {
+				g_usb_nocarrier_since = 0;
+				if (g_usb_unconf_since <= 0) g_usb_unconf_since = now_s;
+				if ((now_s - g_usb_unconf_since) >= 6 && !g_usb_rndis_tried && index(cur_f1, 'rndis.rndis') < 0) {
+					g_usb_unconf_since = 0;
+					g_usb_rebind_last_s = now_s;
+					g_usb_rndis_tried = true;
+					system('logger -t u60-usb-auto "Sink USB host stayed CONNECTED without SET_CONFIGURATION for 6s; switching once to RNDIS for Windows" >/dev/null 2>&1');
+					system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1403 rndis >/dev/null 2>&1');
+				}
+			} else {
+				g_usb_nocarrier_since = 0;
+				g_usb_unconf_since = 0;
+			}
+		} else {
+			g_usb_nocarrier_since = 0;
+			g_usb_unconf_since = 0;
 		}
 	} else {
 		g_usb_dev_since_s = 0;
+		g_usb_nocarrier_since = 0;
+		g_usb_unconf_since = 0;
 	}
 
 	ensure_usb_lan_bridged();
@@ -1750,9 +1998,15 @@ function build_full_state(ui_active) {
 	let usb_p_w  = usb_on ? (int((usb_v_mv * usb_i_ma) / 10000.0 + 0.5) / 100.0) : 0.0;
 
 	let rev_chg_mode = get_rev_chg_mode();
-	let pb_online  = read_num(PB_ONLINE_SYSFS, 0) > 0;
 	let pb_att_raw = lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'));
-	let pb_active  = pb_online && (pb_att_raw != '' && pb_att_raw != 'unattached' && pb_att_raw != '0');
+	let pb_active  = (pb_att_raw != '' && pb_att_raw != 'unattached' && pb_att_raw != '0');
+	let pb_dbg     = pb_active ? read_first('/sys/class/power/zte_power/powerbank_zte/debug', '') : '';
+	let pb_req_mv  = 0, pb_req_ma = 0;
+	let pm_req     = pb_dbg ? match(pb_dbg, /request power:\s*(\d+)mv\s+(\d+)ma/i) : null;
+	if (pm_req) {
+		pb_req_mv = int(pm_req[1]);
+		pb_req_ma = int(pm_req[2]);
+	}
 	let typec_role = read_first('/sys/class/typec/port0/power_role', '');
 	let otg_out    = (index(typec_role, '[source]') >= 0) ||
 	                 (index(read_first('/sys/class/power_supply/usb/uevent', ''), 'USB_OTG_MBB=1') >= 0) ||
@@ -1777,7 +2031,8 @@ function build_full_state(ui_active) {
 	let t_mdm   = int(read_num('/sys/class/thermal/thermal_zone24/temp', 38000) / 1000);
 
 	// Dynamic Sub-Millisecond Latency Profile when on external USB power (auto-reverts on battery/OTG):
-	// Disables 1.55ms Cortex-A55 rail-pc C4 sleep (keeps 1us ARM WFI) + disables 2-3ms PCIe L1.2 ASPM on WCN7851.
+	// Disables 1.55ms Cortex-A55 rail-pc C4 sleep (keeps 1us ARM WFI). Never mutate WCN7851 PCIe ASPM
+	// registers from userspace (cnss2 + wlan.ko manage L1ss safely with MHI wake; sysfs ASPM writes race DMA).
 	let want_low_lat = (usb_on && !otg_out && t_cpu < 68) ? 1 : 0;
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now' && want_low_lat != g_low_lat_state) {
 		g_low_lat_state = want_low_lat;
@@ -1793,14 +2048,6 @@ function build_full_state(ui_active) {
 		}
 		if (fs.access('/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq')) {
 			fs.writefile('/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq', want_low_lat ? '1324800\n' : '691200\n');
-		}
-		if (fs.access('/sys/module/pcie_aspm/parameters/policy')) {
-			fs.writefile('/sys/module/pcie_aspm/parameters/policy', want_low_lat ? 'performance\n' : 'powersupersave\n');
-		}
-		let aspm_v = want_low_lat ? '0\n' : '1\n';
-		for (let af in ['l0s_aspm', 'l1_aspm', 'l1_1_aspm', 'l1_2_aspm']) {
-			let ap = `/sys/bus/pci/devices/0000:01:00.0/link/${af}`;
-			if (fs.access(ap)) fs.writefile(ap, aspm_v);
 		}
 		let ddr_idle = want_low_lat ? '1600\n' : '762\n';
 		for (let de in (fs.lsdir('/sys/devices/system/cpu/bus_dcvs/DDR') || [])) {
@@ -1834,6 +2081,42 @@ function build_full_state(ui_active) {
 	}
 	let has_usb_any = g_has_usb_partner || usb_on || otg_out || (rev_chg_mode > 0);
 	let scr_is_on = fs.access('/tmp/u60-screen.awake');
+
+	// Calibrate net USB Type-C reverse-output wattage (otg_p_w):
+	// Battery fuel-gauge (bat_p_w = V_bat * I_bat) measures total cell drain = internal device load + DC-DC boost loss + VBUS output.
+	// Deduct live internal radio/screen consumption and apply boost converter efficiency (0.86 at 9V PD, 0.90 at 5V OTG)
+	// while keeping bat_p_w untouched for accurate battery remaining-time calculation.
+	let otg_p_w = 0.0;
+	if (otg_out) {
+		let self_w = scr_is_on ? 0.65 : 0.45;
+		let air_on = fs.access('/data/openwrt-custom/state/airplane-mode.enabled');
+		let dat_on = !fs.access('/data/openwrt-custom/state/mobile-data.disabled');
+		if (!air_on && cached_modem.registered) {
+			self_w += dat_on ? 0.65 : 0.30;
+			if (dat_on && length(cached_modem.carriers || []) >= 2) self_w += 0.15;
+			if ((rx_bps + tx_bps) > 5000000) self_w += 0.35;
+		}
+		if (!wifi_idle_sleeping) {
+			if (r2.active || r2.enabled) self_w += 0.35;
+			if (r5.active || r5.enabled) self_w += 0.55;
+			if (r6.active || r6.enabled) self_w += 0.65;
+		} else if (wj.repeater?.enabled) {
+			self_w += 0.45;
+		}
+		let net_in_w = bat_p_w - self_w;
+		if (net_in_w < 0.0) net_in_w = 0.0;
+		let is_hv_pd = (pb_req_mv >= 8000) || (pb_active && bat_p_w >= 12.0) || (bat_p_w >= 14.5);
+		let boost_eta = is_hv_pd ? 0.86 : 0.90;
+		otg_p_w = int((net_in_w * boost_eta) * 100.0 + 0.5) / 100.0;
+		if (pb_req_mv > 0 && pb_req_ma > 0) {
+			let pd_cap_w = ((pb_req_mv / 1000.0) * (pb_req_ma / 1000.0)) * 1.03;
+			if (pd_cap_w >= 1.0 && otg_p_w > pd_cap_w)
+				otg_p_w = int(pd_cap_w * 100.0 + 0.5) / 100.0;
+		}
+		if (pb_req_mv > 0) usb_v_mv = pb_req_mv;
+		else if (usb_v_mv < 4500) usb_v_mv = 5000;
+		p_w = otg_p_w;
+	}
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
 		if (wifi_idle_sleeping) {
 			fs.unlink('/tmp/u60-wifi-idle-since');
@@ -2090,6 +2373,7 @@ function build_full_state(ui_active) {
 		sms_latest_time: cached_slow.sms_latest_time,
 		bark_enabled: bark_sum.enabled,
 		bark_configured: bark_sum.configured,
+		bark_channels: bark_sum.channels,
 		bark_group: bark_sum.group,
 		bark_auto_read_sms: bark_sum.auto_read_sms,
 		bark_auto_read_mc: bark_sum.auto_read_missed_call,
@@ -2175,6 +2459,7 @@ function build_full_state(ui_active) {
 			usb_current_ma: usb_i_ma,
 			usb_power_w: usb_p_w,
 			bat_power_w: bat_p_w,
+			otg_power_w: otg_p_w,
 			power_w: p_w,
 			temp_bat_c: t_bat,
 			temp_cpu_c: t_cpu,
@@ -2228,7 +2513,7 @@ if (ARGV[0] == '--sms-now') {
 	prev_sms_sig = `${prev_sms_cnt}|${prev_sms_time}|${cur.sms_latest_sender || ''}`;
 	poll_sms_summary();
 	let bcfg_now = json(read_first(BARK_CFG, '{}') || '{}') || {};
-	let defer_bark_now = !!(bcfg_now.enabled && length(trim('' + (bcfg_now.device_key || ''))) > 0 &&
+	let defer_bark_now = !!(bcfg_now.enabled && is_push_cfg_ready(bcfg_now) &&
 	                        (bcfg_now.auto_read_sms || bcfg_now.auto_delete_pushed));
 	if (defer_bark_now) {
 		system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
@@ -2292,6 +2577,9 @@ let tick = 1;
 while (true) {
 	manage_usb_typec_and_lan();
 	let now_s = time();
+	if (g_autosleep_mode != 's2idle') {
+		ensure_agm_diag_healthy(now_s);
+	}
 	let scr_awake = fs.access('/tmp/u60-screen.awake');
 	let web_age = now_s - (int(read_first('/tmp/u60-web.active', '0')) || 0);
 	let ui_active = scr_awake || (web_age >= 0 && web_age < 35);
@@ -2342,5 +2630,7 @@ while (true) {
 			continue;
 		}
 	}
-	sleep(ui_active ? 2000 : (g_autosleep_mode == 's2idle' ? 1500 : 5000));
+	let usb_negotiating = g_has_usb_partner && g_usb_attach_since_s > 0 && (now_s - g_usb_attach_since_s) < 35 &&
+	                      read_first('/sys/class/udc/a600000.dwc3/state', '') != 'configured';
+	sleep((ui_active || usb_negotiating) ? 2000 : (g_autosleep_mode == 's2idle' ? 1500 : 5000));
 }

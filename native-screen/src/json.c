@@ -1,7 +1,7 @@
 /*
  * json.c - tiny read-only JSON value extractor. See json.h.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "json.h"
 #include <ctype.h>

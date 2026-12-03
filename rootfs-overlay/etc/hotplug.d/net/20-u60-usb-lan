@@ -4,10 +4,17 @@
 # including OTG reverse-charging (对外放电 + PD DR_Swap) hotplug events.
 
 case "$INTERFACE" in
-	ecm0|rndis0|ncm0|usb0|usb1)
+	ecm0|rndis0|ncm0|usb[0-9]*)
 		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			[ -f /dev/.u60-usb-bind.lock ] && exit 0
+			[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && exit 0
+			_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+			case "$_act_uif" in
+				""|*"("*|*" "*) ;;
+				*) [ "$INTERFACE" = "$_act_uif" ] || exit 0 ;;
+			esac
 			case "$INTERFACE" in
-				usb0|usb1)
+				usb*)
 					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
 					case "$devpath" in *xhci*) exit 0 ;; esac
 					;;
@@ -29,6 +36,8 @@ case "$INTERFACE" in
 					ecm0)      tmac="${USB_DEV_PFX}:fe" ;;
 					rndis0)    tmac="${USB_DEV_PFX}:fd" ;;
 					ncm0|usb1) tmac="${USB_DEV_PFX}:fc" ;;
+					usb2)      tmac="${USB_DEV_PFX}:fa" ;;
+					usb3)      tmac="${USB_DEV_PFX}:f9" ;;
 					*)
 						if [ -d /sys/class/net/ecm0 ] || [ -L /sys/class/net/ecm0 ]; then
 							tmac="${USB_DEV_PFX}:fb"

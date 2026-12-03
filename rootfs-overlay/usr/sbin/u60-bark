@@ -1,20 +1,23 @@
 #!/usr/bin/ucode
-// SPDX-License-Identifier: GPL-2.0-or-later
-// u60-bark: Automatic Incoming SMS -> iOS Bark Push Forwarder for ZTE U60 Pro (OpenWrt 25.12.6)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// u60-bark: Multi-Channel Incoming SMS & Call Push Forwarder for ZTE U60 Pro (OpenWrt 25.12.6)
+// Channels: Enterprise WeChat (WeCom), Telegram Bot (TG), Custom Webhook / DingTalk / Feishu (curl), & iOS Bark
 
 import * as fs from 'fs';
 
-const CFG_FILE   = '/data/openwrt-custom/state/bark.json';
-const SEEN_FILE  = '/data/openwrt-custom/state/bark-seen.json';
-const HIST_FILE  = '/data/openwrt-custom/state/bark-history.json';
+const CFG_FILE    = '/data/openwrt-custom/state/bark.json';
+const SEEN_FILE   = '/data/openwrt-custom/state/bark-seen.json';
+const HIST_FILE   = '/data/openwrt-custom/state/bark-history.json';
 const LEGACY_HIST = '/tmp/u60-bark-history.json';
-const IDX_CACHE  = '/tmp/u60-bark-idx.txt';
-const WAIT_FILE  = '/tmp/u60-bark-multipart-wait.json';
-const WOKEN_FILE = '/tmp/u60-bark-woken.json';
-const RETRY_FILE = '/tmp/u60-bark-retries.json';
-const DISM_FILE  = '/data/openwrt-custom/state/dismissed_notifs.dat';
-const VOICE_HIST = '/data/openwrt-custom/state/voice-history.json';
+const IDX_CACHE   = '/tmp/u60-bark-idx.txt';
+const WAIT_FILE   = '/tmp/u60-bark-multipart-wait.json';
+const WOKEN_FILE  = '/tmp/u60-bark-woken.json';
+const RETRY_FILE  = '/tmp/u60-bark-retries.json';
+const DISM_FILE   = '/data/openwrt-custom/state/dismissed_notifs.dat';
+const VOICE_HIST  = '/data/openwrt-custom/state/voice-history.json';
 const MC_INFLIGHT = '/tmp/.u60-bark-mc-inflight';
+
+let g_req_seq = 0;
 
 function safe_json(raw, fallback) {
 	if (type(raw) != 'string' || length(trim(raw)) == 0)
@@ -35,11 +38,146 @@ function sh(cmd) {
 	return trim(out);
 }
 
+function sq(v) {
+	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+}
+
+function urlencode(s) {
+	s = '' + (s ?? '');
+	let out = '';
+	let n = length(s);
+	for (let i = 0; i < n; i++) {
+		let b = ord(s, i);
+		if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) ||
+		    (b >= 0x61 && b <= 0x7A) || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E) {
+			out += substr(s, i, 1);
+		} else {
+			out += sprintf('%%%02X', b);
+		}
+	}
+	return out;
+}
+
+function json_str_escape(s) {
+	let q = sprintf('%J', '' + (s ?? ''));
+	if (length(q) >= 2 && substr(q, 0, 1) == '"' && substr(q, length(q) - 1, 1) == '"')
+		return substr(q, 1, length(q) - 2);
+	return '' + (s ?? '');
+}
+
+function html_escape(s) {
+	s = '' + (s ?? '');
+	s = replace(s, /&/g, '&amp;');
+	s = replace(s, /</g, '&lt;');
+	s = replace(s, />/g, '&gt;');
+	return s;
+}
+
+function parse_curl_snippet(raw) {
+	let s = trim('' + (raw || ''));
+	if (!match(s, /^curl[ \t\r\n]/i)) return null;
+	s = replace(s, /\\\r?\n/g, ' ');
+
+	// Tokenize shell single/double quoted arguments safely without executing shell
+	let toks = [];
+	let cur = '';
+	let in_sq = false, in_dq = false;
+	let n = length(s);
+	for (let i = 0; i < n; i++) {
+		let ch = substr(s, i, 1);
+		if (in_sq) {
+			if (ch == "'") in_sq = false;
+			else cur += ch;
+		} else if (in_dq) {
+			if (ch == '\\' && i + 1 < n) {
+				let nx = substr(s, i + 1, 1);
+				if (nx == '"' || nx == '\\' || nx == '$') { cur += nx; i++; }
+				else cur += ch;
+			} else if (ch == '"') {
+				in_dq = false;
+			} else {
+				cur += ch;
+			}
+		} else {
+			if (ch == "'") in_sq = true;
+			else if (ch == '"') in_dq = true;
+			else if (ch == '\\' && i + 1 < n) { cur += substr(s, i + 1, 1); i++; }
+			else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+				if (length(cur) > 0) { push(toks, cur); cur = ''; }
+			} else {
+				cur += ch;
+			}
+		}
+	}
+	if (length(cur) > 0) push(toks, cur);
+
+	let url = '';
+	let method = '';
+	let ctype = '';
+	let hdrs = [];
+	let data_parts = [];
+	let force_get = false;
+
+	for (let i = 1; i < length(toks); i++) {
+		let t = toks[i];
+		if ((t == '-X' || t == '--request') && i + 1 < length(toks)) {
+			method = uc(trim(toks[++i]));
+		} else if ((t == '-H' || t == '--header') && i + 1 < length(toks)) {
+			let hv = trim(toks[++i]);
+			let cm = match(hv, /^content-type\s*:\s*(.+)$/i);
+			if (cm) ctype = trim(cm[1]);
+			else if (length(hv) > 0) push(hdrs, hv);
+		} else if ((t == '-d' || t == '--data' || t == '--data-raw' || t == '--data-binary' || t == '--data-urlencode' || t == '--json') && i + 1 < length(toks)) {
+			if (t == '--json' && !ctype) ctype = 'application/json';
+			push(data_parts, toks[++i]);
+		} else if (t == '--url' && i + 1 < length(toks)) {
+			url = trim(toks[++i]);
+		} else if (t == '-G' || t == '--get') {
+			force_get = true;
+		} else if (match(t, /^https?:\/\//i) && !url) {
+			url = trim(t);
+		}
+	}
+
+	if (!url) return null;
+	let body = join('&', data_parts);
+	if (force_get && length(body) > 0) {
+		url += ((index(url, '?') >= 0) ? '&' : '?') + body;
+		body = '';
+		method = 'GET';
+	}
+	if (!method) method = (length(body) > 0) ? 'POST' : 'GET';
+	if (!ctype) {
+		let bt = trim(body);
+		if (substr(bt, 0, 1) == '{' || substr(bt, 0, 1) == '[') ctype = 'application/json';
+		else if (length(bt) > 0) ctype = 'application/x-www-form-urlencoded';
+		else ctype = 'application/json';
+	}
+	// If user pasted official sample curl (e.g. WeCom/Feishu/DingTalk "hello world") without template vars,
+	// clear static sample body so Smart Auto-Format injects live SMS/Call text automatically.
+	let has_tpl = !!match(body, /\{(text|body|title|content|code|sender|time|subtitle)\}/);
+	if (!has_tpl && match(url, /(qyapi\.weixin\.qq\.com|oapi\.dingtalk\.com|open\.feishu\.cn|open\.larksuite\.com|sctapi\.ftqq\.com|pushplus\.plus)/i)) {
+		body = '';
+	}
+	return {
+		url,
+		method: (method == 'GET') ? 'GET' : 'POST',
+		content_type: ctype,
+		headers: join('\n', hdrs),
+		body
+	};
+}
+
 function normalize_bark_inputs(server, key) {
 	server = trim('' + (server || ''));
 	key    = trim('' + (key || ''));
 
-	// Allow user to paste a full Bark URL like https://api.day.app/AbCdEfGh123456/ directly into key or server!
+	let parsed = parse_curl_snippet(key) || parse_curl_snippet(server);
+	if (parsed && parsed.url) {
+		key = parsed.url;
+	}
+
+	// Allow user to paste a full Bark URL like https://api.day.app/AbCdEfGh123456/ directly into key or server
 	let m = match(key, /^(https?:\/\/[^\/]+)\/+([^\/? \t\r\n]+)/);
 	if (m) {
 		server = m[1];
@@ -54,17 +192,147 @@ function normalize_bark_inputs(server, key) {
 	return { server, device_key: key };
 }
 
+function normalize_wecom_webhook(val) {
+	let s = trim('' + (val || ''));
+	if (!s) return '';
+	let parsed = parse_curl_snippet(s);
+	if (parsed && parsed.url) s = parsed.url;
+	let km = match(s, /[?&]key=([A-Za-z0-9_-]+)/);
+	if (km && index(s, 'qyapi.weixin.qq.com') >= 0) {
+		return `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${km[1]}`;
+	}
+	if (match(s, /^[A-Za-z0-9_-]{16,}$/)) {
+		return `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${s}`;
+	}
+	if (match(s, /^qyapi\.weixin\.qq\.com\//i)) {
+		s = 'https://' + s;
+	}
+	return match(s, /^https?:\/\//i) ? s : '';
+}
+
+function normalize_tg_inputs(api_base, token, chat_id) {
+	api_base = trim('' + (api_base || ''));
+	token    = trim('' + (token || ''));
+	chat_id  = trim('' + (chat_id || ''));
+
+	let parsed = parse_curl_snippet(token) || parse_curl_snippet(api_base);
+	if (parsed && parsed.url) {
+		token = parsed.url;
+		if (!chat_id && parsed.body) {
+			let cm = match(parsed.body, /chat_id["'=: \t]+(-?[0-9A-Za-z_@]+)/);
+			if (cm) chat_id = cm[1];
+		}
+	}
+
+	let um = match(token, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(\/[^?]*)?(\?(.*))?$/i);
+	if (!um && match(api_base, /\/bot[0-9]+:/i)) {
+		um = match(api_base, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(\/[^?]*)?(\?(.*))?$/i);
+	}
+	if (um) {
+		api_base = um[1];
+		token = um[2];
+		if (!chat_id && um[5]) {
+			let qm = match(um[5], /(^|&)chat_id=([^&]+)/);
+			if (qm) chat_id = qm[2];
+		}
+	}
+	if (match(token, /^bot[0-9]+:[A-Za-z0-9_-]+$/i)) {
+		token = substr(token, 3);
+	}
+	if (!api_base) api_base = 'https://api.telegram.org';
+	api_base = replace(api_base, /\/+$/, '');
+	if (!match(api_base, /^https?:\/\//i)) api_base = 'https://' + api_base;
+
+	return {
+		tg_api_base: api_base,
+		tg_bot_token: token,
+		tg_chat_id: chat_id
+	};
+}
+
+function normalize_webhook_inputs(url, method, ctype, headers, body) {
+	url     = trim('' + (url || ''));
+	method  = uc(trim('' + (method || 'POST')));
+	ctype   = trim('' + (ctype || 'application/json'));
+	headers = trim('' + (headers || ''));
+	body    = trim('' + (body || ''));
+
+	let parsed = parse_curl_snippet(url);
+	if (parsed) {
+		url = parsed.url;
+		method = parsed.method;
+		if (parsed.content_type) ctype = parsed.content_type;
+		if (!headers && parsed.headers) headers = parsed.headers;
+		if (!body && parsed.body) body = parsed.body;
+	} else if (match(body, /^curl[ \t\r\n]/i)) {
+		let pb = parse_curl_snippet(body);
+		if (pb) {
+			if (!url) url = pb.url;
+			method = pb.method;
+			if (pb.content_type) ctype = pb.content_type;
+			if (!headers && pb.headers) headers = pb.headers;
+			body = pb.body;
+		}
+	}
+
+	if (url && !match(url, /^https?:\/\//i)) {
+		if (match(url, /^[A-Za-z0-9_.-]+\.[A-Za-z]{2,}\//))
+			url = 'https://' + url;
+		else
+			url = '';
+	}
+	if (method != 'GET' && method != 'POST' && method != 'PUT') method = 'POST';
+	if (!ctype) ctype = 'application/json';
+	return {
+		webhook_url: url,
+		webhook_method: method,
+		webhook_content_type: ctype,
+		webhook_headers: headers,
+		webhook_body: body
+	};
+}
+
 function load_cfg() {
 	let raw = fs.readfile(CFG_FILE);
 	let j = raw ? safe_json(raw, {}) : {};
 	let nk = normalize_bark_inputs(j.server || 'https://api.day.app', j.device_key || '');
+	let wc = normalize_wecom_webhook(j.wecom_webhook || '');
+	let tg = normalize_tg_inputs(j.tg_api_base || 'https://api.telegram.org', j.tg_bot_token || '', j.tg_chat_id || '');
+	let wh = normalize_webhook_inputs(
+		j.webhook_url || '',
+		j.webhook_method || 'POST',
+		j.webhook_content_type || 'application/json',
+		j.webhook_headers || '',
+		j.webhook_body || ''
+	);
+
+	// 100% backward compatible: if bark_enabled was not stored yet, default true when device_key exists (or when no other channel exists)
+	let bark_en = (j.bark_enabled != null) ? !!j.bark_enabled : (length(nk.device_key) > 0 || (!j.wecom_enabled && !j.tg_enabled && !j.webhook_enabled));
+
 	return {
 		enabled: !!j.enabled,
+		bark_enabled: bark_en,
 		server: nk.server,
 		device_key: nk.device_key,
 		level: j.level || 'timeSensitive',
 		sound: j.sound || '',
 		group: j.group || 'U60Pro短信',
+
+		wecom_enabled: !!j.wecom_enabled,
+		wecom_webhook: wc,
+
+		tg_enabled: !!j.tg_enabled,
+		tg_bot_token: tg.tg_bot_token,
+		tg_chat_id: tg.tg_chat_id,
+		tg_api_base: tg.tg_api_base,
+
+		webhook_enabled: !!j.webhook_enabled,
+		webhook_url: wh.webhook_url,
+		webhook_method: wh.webhook_method,
+		webhook_content_type: wh.webhook_content_type,
+		webhook_headers: wh.webhook_headers,
+		webhook_body: wh.webhook_body,
+
 		auto_copy_code: (j.auto_copy_code !== false),
 		auto_delete_pushed: !!j.auto_delete_pushed,
 		auto_read_sms: !!j.auto_read_sms,
@@ -73,8 +341,75 @@ function load_cfg() {
 	};
 }
 
-function sq(v) {
-	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+function merge_cfg_update(prev, p) {
+	let nk = normalize_bark_inputs(p.server ?? prev.server, p.device_key ?? prev.device_key);
+	let wc = normalize_wecom_webhook(p.wecom_webhook ?? prev.wecom_webhook);
+	let tg = normalize_tg_inputs(p.tg_api_base ?? prev.tg_api_base, p.tg_bot_token ?? prev.tg_bot_token, p.tg_chat_id ?? prev.tg_chat_id);
+	let wh = normalize_webhook_inputs(
+		p.webhook_url ?? prev.webhook_url,
+		p.webhook_method ?? prev.webhook_method,
+		p.webhook_content_type ?? prev.webhook_content_type,
+		p.webhook_headers ?? prev.webhook_headers,
+		p.webhook_body ?? prev.webhook_body
+	);
+
+	return {
+		enabled: (p.enabled != null) ? !!p.enabled : prev.enabled,
+		bark_enabled: (p.bark_enabled != null) ? !!p.bark_enabled : prev.bark_enabled,
+		server: nk.server,
+		device_key: nk.device_key,
+		level: p.level || prev.level || 'timeSensitive',
+		sound: (p.sound != null) ? ('' + p.sound) : prev.sound,
+		group: (p.group != null && length(trim('' + p.group)) > 0) ? trim('' + p.group) : (prev.group || 'U60Pro短信'),
+
+		wecom_enabled: (p.wecom_enabled != null) ? !!p.wecom_enabled : prev.wecom_enabled,
+		wecom_webhook: wc,
+
+		tg_enabled: (p.tg_enabled != null) ? !!p.tg_enabled : prev.tg_enabled,
+		tg_bot_token: tg.tg_bot_token,
+		tg_chat_id: tg.tg_chat_id,
+		tg_api_base: tg.tg_api_base,
+
+		webhook_enabled: (p.webhook_enabled != null) ? !!p.webhook_enabled : prev.webhook_enabled,
+		webhook_url: wh.webhook_url,
+		webhook_method: wh.webhook_method,
+		webhook_content_type: wh.webhook_content_type,
+		webhook_headers: wh.webhook_headers,
+		webhook_body: wh.webhook_body,
+
+		auto_copy_code: (p.auto_copy_code != null) ? !!p.auto_copy_code : prev.auto_copy_code,
+		auto_delete_pushed: (p.auto_delete_pushed != null) ? !!p.auto_delete_pushed : prev.auto_delete_pushed,
+		auto_read_sms: (p.auto_read_sms != null) ? !!p.auto_read_sms : prev.auto_read_sms,
+		auto_read_missed_call: (p.auto_read_missed_call != null) ? !!p.auto_read_missed_call : prev.auto_read_missed_call,
+		include_device_tag: (p.include_device_tag != null) ? !!p.include_device_tag : prev.include_device_tag
+	};
+}
+
+function active_channel_list(cfg) {
+	let list = [];
+	if (cfg.bark_enabled && length(cfg.device_key) > 0) push(list, 'bark');
+	if (cfg.wecom_enabled && length(cfg.wecom_webhook) > 0) push(list, 'wecom');
+	if (cfg.tg_enabled && length(cfg.tg_bot_token) > 0 && length(cfg.tg_chat_id) > 0) push(list, 'tg');
+	if (cfg.webhook_enabled && length(cfg.webhook_url) > 0) push(list, 'webhook');
+	return list;
+}
+
+function channel_display_label(chs) {
+	if (!chs || length(chs) == 0) return '未配置';
+	if (length(chs) == 1) {
+		if (chs[0] == 'bark') return 'Bark';
+		if (chs[0] == 'wecom') return '企业微信';
+		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'webhook') return 'Webhook';
+	}
+	let short_names = [];
+	for (let c in chs) {
+		if (c == 'bark') push(short_names, 'Bark');
+		else if (c == 'wecom') push(short_names, '企微');
+		else if (c == 'tg') push(short_names, 'TG');
+		else if (c == 'webhook') push(short_names, 'Webhook');
+	}
+	return join('+', short_names);
 }
 
 function append_dismissed_keys(new_keys) {
@@ -163,7 +498,6 @@ function save_woken(woken) {
 }
 
 function save_seen(seen) {
-	// Keep at most 200 recent fingerprints so file stays tiny
 	let ks = keys(seen);
 	if (length(ks) > 200) {
 		sort(ks, (a, b) => (seen[b] || 0) - (seen[a] || 0));
@@ -202,6 +536,13 @@ function sanitize_utf8(s) {
 	return out;
 }
 
+function utf8_trunc(s, max_bytes) {
+	if (!s || length(s) <= max_bytes) return s || '';
+	let end = max_bytes;
+	while (end > 0 && (ord(s, end) & 0xC0) == 0x80) end--;
+	return substr(s, 0, end);
+}
+
 function load_hist() {
 	let raw = fs.readfile(HIST_FILE) || fs.readfile(LEGACY_HIST) || '[]';
 	let j = safe_json(raw, []);
@@ -211,6 +552,7 @@ function load_hist() {
 		if (type(it) != 'object') continue;
 		push(clean, {
 			...it,
+			channel: sanitize_utf8('' + (it.channel ?? '')),
 			sender: sanitize_utf8('' + (it.sender ?? '')),
 			preview: sanitize_utf8('' + (it.preview ?? '')),
 			detail: sanitize_utf8('' + (it.detail ?? ''))
@@ -235,23 +577,96 @@ function msg_fingerprint(m) {
 	return `${m.sender || ''}|${m.time || ''}|${length(txt)}|${head}`;
 }
 
-function send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts) {
-	if (!cfg.device_key) {
-		return { ok: false, error: '未填写 Bark Device Key' };
+function detect_local_proxy_url() {
+	if (length(sh('pidof mihomo clash clash_meta')) == 0)
+		return '';
+	let cfg_raw = fs.readfile('/etc/config/openclash') || '';
+	let pm = match(cfg_raw, /option\s+http_port\s+'(\d+)'/) || match(cfg_raw, /option\s+mixed_port\s+'(\d+)'/);
+	let port = pm ? int(pm[1]) : 7890;
+	if (port <= 0) port = 7890;
+	return `http://127.0.0.1:${port}`;
+}
+
+function exec_curl_req(method, url, headers_list, body_str, prefer_proxy) {
+	g_req_seq++;
+	let req_path = '';
+	let cmd_parts = [
+		'curl', '-sS', '-L', '--connect-timeout', '5', '-m', '10',
+		'-w', sq('\n__HTTP_CODE__:%{http_code}'),
+		'-X', sq(method || 'POST')
+	];
+	for (let h in (headers_list || [])) {
+		let th = replace(trim('' + h), /[\r\n]+/g, '');
+		if (length(th) > 0) {
+			push(cmd_parts, '-H');
+			push(cmd_parts, sq(th));
+		}
 	}
+	if (body_str != null && method != 'GET') {
+		req_path = `/tmp/.u60-push-req-${time()}-${g_req_seq}.dat`;
+		fs.writefile(req_path, '' + body_str);
+		push(cmd_parts, '--data-binary');
+		push(cmd_parts, sq('@' + req_path));
+	}
+	push(cmd_parts, sq(url));
+
+	let run_once = function(proxy_url) {
+		let full = proxy_url ? `${join(' ', slice(cmd_parts, 0, 1))} -x ${sq(proxy_url)} ${join(' ', slice(cmd_parts, 1))}` : join(' ', cmd_parts);
+		let raw = sh(full);
+		let http_code = 0;
+		let body_resp = '';
+		let marker = '__HTTP_CODE__:';
+		let pos = rindex(raw || '', marker);
+		if (pos >= 0) {
+			body_resp = trim(substr(raw, 0, pos));
+			http_code = int(trim(substr(raw, pos + length(marker))));
+		} else {
+			body_resp = trim(raw || '');
+		}
+		return { http_code, body: body_resp };
+	};
+
+	let prx = detect_local_proxy_url();
+	let r;
+	if (prefer_proxy && prx) {
+		r = run_once(prx);
+		if (r.http_code == 0) r = run_once('');
+	} else {
+		r = run_once('');
+		if (r.http_code == 0 && prx) r = run_once(prx);
+	}
+	if (req_path) fs.unlink(req_path);
+	return r;
+}
+
+function build_plain_message(title, subtitle, body, otp_code) {
+	let lines = [];
+	if (title) push(lines, title);
+	if (subtitle) push(lines, `🕒 ${subtitle}`);
+	if (otp_code && index(title || '', otp_code) < 0)
+		push(lines, `🔑 验证码：${otp_code}`);
+	if (body) {
+		if (length(lines) > 0) push(lines, '');
+		push(lines, body);
+	}
+	return join('\n', lines);
+}
+
+function send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts) {
+	if (!cfg.device_key)
+		return { ok: false, http_code: 0, message: '未填写 Bark Device Key' };
 
 	let keys_list = [];
 	for (let k in split(cfg.device_key, /[ \t\r\n,;]+/)) {
 		let tk = trim(k);
 		if (length(tk) > 0) push(keys_list, tk);
 	}
-	if (length(keys_list) == 0) {
-		return { ok: false, error: 'Bark Device Key 为空' };
-	}
+	if (length(keys_list) == 0)
+		return { ok: false, http_code: 0, message: 'Bark Device Key 为空' };
 
 	let opts = extra_opts || {};
 	let payload = {
-		title: title || '新短信通知',
+		title: title || '新消息通知',
 		body: body || '',
 		group: opts.group || cfg.group || 'U60Pro短信',
 		level: opts.level || cfg.level || 'timeSensitive',
@@ -268,39 +683,265 @@ function send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts) {
 		payload.autoCopy = 1;
 	}
 
-	let req_path = `/tmp/.u60-bark-req-${time()}.json`;
-	fs.writefile(req_path, sprintf('%J', payload));
-	let url = `${cfg.server}/push`;
-	let sq_url = "'" + replace(url, "'", "'\\''") + "'";
-	let raw = sh(`curl -sS --connect-timeout 4 -m 8 -w '\n__HTTP_CODE__:%{http_code}' -X POST ${sq_url} -H 'Content-Type: application/json; charset=utf-8' --data-binary @${req_path}`);
-	fs.unlink(req_path);
-
-	let http_code = 0;
-	let body_resp = '';
-	let marker = '__HTTP_CODE__:';
-	let pos = rindex(raw || '', marker);
-	if (pos >= 0) {
-		body_resp = trim(substr(raw, 0, pos));
-		http_code = int(trim(substr(raw, pos + length(marker))));
-	} else {
-		body_resp = trim(raw || '');
-	}
-	let rj = safe_json(body_resp, {});
+	let r = exec_curl_req(
+		'POST',
+		`${cfg.server}/push`,
+		[ 'Content-Type: application/json; charset=utf-8' ],
+		sprintf('%J', payload),
+		false
+	);
+	let rj = safe_json(r.body, {});
 	if (type(rj) != 'object') rj = {};
-	let ok = (http_code == 200 && (rj.code == 200 || rj.code == null));
+	let ok = (r.http_code == 200 && (rj.code == 200 || rj.code == null));
 	if (rj.code != null && rj.code != 200) ok = false;
 
-	let err_detail = rj.message;
-	if (!err_detail) {
-		if (ok) err_detail = 'pushed';
-		else if (http_code == 0) err_detail = '网络不可达或连接 Bark 服务器超时';
-		else err_detail = utf8_trunc(replace(body_resp, /[\r\n\t]+/g, ' '), 80) || `HTTP ${http_code}`;
+	let detail = rj.message;
+	if (!detail) {
+		if (ok) detail = 'pushed';
+		else if (r.http_code == 0) detail = '连接 Bark 服务器超时';
+		else detail = utf8_trunc(replace(r.body, /[\r\n\t]+/g, ' '), 80) || `HTTP ${r.http_code}`;
+	}
+	return { ok, http_code: r.http_code, message: detail };
+}
+
+function send_wecom_push(cfg, title, subtitle, body, otp_code) {
+	if (!cfg.wecom_webhook)
+		return { ok: false, http_code: 0, message: '未填写企业微信 Webhook 地址' };
+
+	// Use `text` msgtype so messages display natively in both 企业微信 App and 个人微信插件
+	let content = build_plain_message(title, subtitle, body, otp_code);
+	let payload = {
+		msgtype: 'text',
+		text: { content }
+	};
+	let r = exec_curl_req(
+		'POST',
+		cfg.wecom_webhook,
+		[ 'Content-Type: application/json; charset=utf-8' ],
+		sprintf('%J', payload),
+		false
+	);
+	let rj = safe_json(r.body, {});
+	if (type(rj) != 'object') rj = {};
+	let ok = (r.http_code == 200 && (rj.errcode == 0 || rj.errcode == null));
+	if (rj.errcode != null && rj.errcode != 0) ok = false;
+	let detail = ok ? 'pushed' : (rj.errmsg || (r.http_code == 0 ? '连接企业微信接口超时' : `HTTP ${r.http_code}`));
+	return { ok, http_code: r.http_code, message: detail };
+}
+
+function send_tg_push(cfg, title, subtitle, body, otp_code) {
+	if (!cfg.tg_bot_token || !cfg.tg_chat_id)
+		return { ok: false, http_code: 0, message: '未填写完整的 Telegram Bot Token 或 Chat ID' };
+
+	let chat_ids = [];
+	for (let cid in split(cfg.tg_chat_id, /[ \t\r\n,;]+/)) {
+		let tc = trim(cid);
+		if (length(tc) > 0) push(chat_ids, tc);
+	}
+	if (length(chat_ids) == 0)
+		return { ok: false, http_code: 0, message: 'Telegram Chat ID 为空' };
+
+	let html_lines = [];
+	if (title) push(html_lines, `<b>${html_escape(title)}</b>`);
+	if (subtitle) push(html_lines, `🕒 ${html_escape(subtitle)}`);
+	if (otp_code && cfg.auto_copy_code)
+		push(html_lines, `📋 验证码（点击复制）：<code>${html_escape(otp_code)}</code>`);
+	if (body) {
+		if (length(html_lines) > 0) push(html_lines, '');
+		push(html_lines, html_escape(body));
+	}
+	let html_text = join('\n', html_lines);
+	let api_base = cfg.tg_api_base || 'https://api.telegram.org';
+	let is_official_tg = (index(lc(api_base), 'api.telegram.org') >= 0);
+	let url = `${api_base}/bot${cfg.tg_bot_token}/sendMessage`;
+
+	let any_ok = false;
+	let last_code = 0;
+	let last_msg = '';
+	for (let cid in chat_ids) {
+		let payload = {
+			chat_id: cid,
+			text: html_text,
+			parse_mode: 'HTML',
+			disable_web_page_preview: true
+		};
+		let r = exec_curl_req(
+			'POST',
+			url,
+			[ 'Content-Type: application/json; charset=utf-8' ],
+			sprintf('%J', payload),
+			is_official_tg
+		);
+		last_code = r.http_code;
+		let rj = safe_json(r.body, {});
+		if (type(rj) != 'object') rj = {};
+		if (r.http_code == 200 && rj.ok === true) {
+			any_ok = true;
+			last_msg = 'pushed';
+		} else {
+			last_msg = rj.description || (r.http_code == 0 ? '连接 Telegram API 超时（请检查代理或反代域名）' : `HTTP ${r.http_code}`);
+		}
+	}
+	return { ok: any_ok, http_code: last_code, message: last_msg };
+}
+
+function apply_tpl_vars(tpl, vars, mode) {
+	let out = '' + (tpl || '');
+	for (let k in keys(vars)) {
+		let raw_v = '' + (vars[k] ?? '');
+		let enc_v = raw_v;
+		if (mode == 'url') enc_v = urlencode(raw_v);
+		else if (mode == 'json') enc_v = json_str_escape(raw_v);
+		out = replace(out, `{${k}}`, enc_v);
+	}
+	return out;
+}
+
+function send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts) {
+	if (!cfg.webhook_url)
+		return { ok: false, http_code: 0, message: '未填写自定义 Webhook URL' };
+
+	let opts = extra_opts || {};
+	let full_text = build_plain_message(title, subtitle, body, otp_code);
+	let vars = {
+		title: title || '新消息通知',
+		subtitle: subtitle || '',
+		sub: subtitle || '',
+		body: body || '',
+		text: full_text,
+		content: full_text,
+		message: full_text,
+		code: otp_code || '',
+		sender: opts.sender || '',
+		time: opts.msg_time || subtitle || '',
+		group: opts.group || cfg.group || 'U60Pro短信'
+	};
+
+	let url = apply_tpl_vars(cfg.webhook_url, vars, 'url');
+	let method = uc(cfg.webhook_method || 'POST');
+	let ctype = cfg.webhook_content_type || 'application/json';
+	let hdrs = [];
+	if (cfg.webhook_headers) {
+		for (let ln in split(replace(cfg.webhook_headers, /\r/g, ''), '\n')) {
+			let hl = trim(ln);
+			if (length(hl) > 0 && index(hl, ':') > 0) push(hdrs, hl);
+		}
+	}
+
+	let req_body = null;
+	if (method != 'GET') {
+		push(hdrs, `Content-Type: ${ctype}; charset=utf-8`);
+		let tpl = trim(cfg.webhook_body || '');
+		if (length(tpl) > 0) {
+			let is_json = (index(lc(ctype), 'json') >= 0) || substr(tpl, 0, 1) == '{' || substr(tpl, 0, 1) == '[';
+			let is_form = (index(lc(ctype), 'form-urlencoded') >= 0);
+			req_body = apply_tpl_vars(tpl, vars, is_json ? 'json' : (is_form ? 'url' : 'raw'));
+		} else {
+			// Smart auto-detection for popular webhook providers when body template is left blank
+			let ulc = lc(url);
+			if (index(ulc, 'qyapi.weixin.qq.com') >= 0 || index(ulc, 'oapi.dingtalk.com') >= 0) {
+				req_body = sprintf('%J', { msgtype: 'text', text: { content: full_text } });
+			} else if (index(ulc, 'open.feishu.cn') >= 0 || index(ulc, 'open.larksuite.com') >= 0) {
+				req_body = sprintf('%J', { msg_type: 'text', content: { text: full_text } });
+			} else if (index(ulc, 'sctapi.ftqq.com') >= 0) {
+				req_body = sprintf('%J', { title: vars.title, desp: (subtitle ? (subtitle + '\n\n') : '') + (body || '') });
+			} else if (index(ulc, 'pushplus.plus') >= 0) {
+				req_body = sprintf('%J', { title: vars.title, content: full_text, template: 'txt' });
+			} else if (index(lc(ctype), 'text/plain') >= 0) {
+				req_body = full_text;
+			} else if (index(lc(ctype), 'form-urlencoded') >= 0) {
+				req_body = `title=${urlencode(vars.title)}&text=${urlencode(full_text)}&body=${urlencode(vars.body)}&code=${urlencode(vars.code)}`;
+			} else {
+				req_body = sprintf('%J', {
+					title: vars.title,
+					subtitle: vars.subtitle,
+					body: vars.body,
+					text: full_text,
+					content: full_text,
+					code: vars.code,
+					sender: vars.sender,
+					time: vars.time,
+					group: vars.group
+				});
+			}
+		}
+	}
+
+	let r = exec_curl_req(method, url, hdrs, req_body, false);
+	let rj = safe_json(r.body, null);
+	let ok = (r.http_code >= 200 && r.http_code < 300);
+	let detail = 'pushed';
+	if (type(rj) == 'object') {
+		if (rj.errcode != null && rj.errcode != 0) {
+			ok = false;
+			detail = rj.errmsg || `errcode ${rj.errcode}`;
+		} else if (rj.StatusCode != null && rj.StatusCode != 0) {
+			ok = false;
+			detail = rj.StatusMessage || `StatusCode ${rj.StatusCode}`;
+		} else if (rj.code != null && rj.code != 0 && rj.code != 200) {
+			ok = false;
+			detail = rj.msg || rj.message || `code ${rj.code}`;
+		} else if (rj.ok === false) {
+			ok = false;
+			detail = rj.description || rj.error || 'ok=false';
+		}
+	}
+	if (!ok && detail == 'pushed') {
+		if (r.http_code == 0) detail = '连接 Webhook 服务器超时';
+		else detail = utf8_trunc(replace(r.body, /[\r\n\t]+/g, ' '), 80) || `HTTP ${r.http_code}`;
+	}
+	return { ok, http_code: r.http_code, message: detail };
+}
+
+function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts) {
+	let chs = active_channel_list(cfg);
+	if (length(chs) == 0) {
+		return {
+			ok: false,
+			http_code: 0,
+			channel: '未配置',
+			message: '未启用或未填写任何推送通道（企业微信 / Telegram / Webhook / Bark）',
+			results: {}
+		};
+	}
+
+	let results = {};
+	let any_ok = false;
+	let last_code = 0;
+	let msg_parts = [];
+
+	for (let ch in chs) {
+		let r;
+		let cname;
+		if (ch == 'wecom') {
+			cname = '企微';
+			r = send_wecom_push(cfg, title, subtitle, body, otp_code);
+		} else if (ch == 'tg') {
+			cname = 'TG';
+			r = send_tg_push(cfg, title, subtitle, body, otp_code);
+		} else if (ch == 'webhook') {
+			cname = 'Webhook';
+			r = send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts);
+		} else {
+			cname = 'Bark';
+			r = send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts);
+		}
+		results[ch] = r;
+		if (r.http_code > 0) last_code = r.http_code;
+		if (r.ok) {
+			any_ok = true;
+			push(msg_parts, length(chs) > 1 ? `${cname}:OK` : 'pushed');
+		} else {
+			push(msg_parts, length(chs) > 1 ? `${cname}:${r.message}` : r.message);
+		}
 	}
 
 	return {
-		ok,
-		http_code,
-		message: err_detail
+		ok: any_ok,
+		http_code: last_code || (any_ok ? 200 : 0),
+		channel: channel_display_label(chs),
+		message: join(' · ', msg_parts),
+		results
 	};
 }
 
@@ -329,13 +970,6 @@ function seed_existing_as_seen() {
 	fs.writefile(IDX_CACHE, get_wms_index_sig());
 }
 
-function utf8_trunc(s, max_bytes) {
-	if (!s || length(s) <= max_bytes) return s || '';
-	let end = max_bytes;
-	while (end > 0 && (ord(s, end) & 0xC0) == 0x80) end--;
-	return substr(s, 0, end);
-}
-
 function push_sms_item(cfg, m, record_hist) {
 	let sender = m.sender || '未知号码';
 	let code   = m.code || '';
@@ -345,11 +979,15 @@ function push_sms_item(cfg, m, record_hist) {
 	else if (m.time) sub = m.time;
 	else if (cfg.include_device_tag) sub = 'ZTE U60 Pro';
 
-	let res = send_bark_push(cfg, title, sub, m.text || '(空内容)', code);
+	let res = send_all_pushes(cfg, title, sub, m.text || '(空内容)', code, {
+		sender,
+		msg_time: m.time || ''
+	});
 	if (record_hist !== false) {
 		let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
 		push_hist_entry({
 			push_time: now_str,
+			channel: res.channel || '',
 			sender,
 			sms_time: m.time || '',
 			code,
@@ -365,9 +1003,13 @@ function push_sms_item(cfg, m, record_hist) {
 let cmd = ARGV[0] || 'status';
 
 if (cmd == 'status') {
+	let cfg = load_cfg();
+	let chs = active_channel_list(cfg);
 	print(sprintf('%J\n', {
 		ok: true,
-		config: load_cfg(),
+		config: cfg,
+		active_channels: chs,
+		channel_label: channel_display_label(chs),
 		history: load_hist()
 	}));
 } else if (cmd == 'set') {
@@ -378,56 +1020,55 @@ if (cmd == 'status') {
 		exit(1);
 	}
 	let prev = load_cfg();
-	let nk = normalize_bark_inputs(p.server ?? prev.server, p.device_key ?? prev.device_key);
-	let next = {
-		enabled: (p.enabled != null) ? !!p.enabled : prev.enabled,
-		server: nk.server,
-		device_key: nk.device_key,
-		level: p.level || prev.level || 'timeSensitive',
-		sound: (p.sound != null) ? ('' + p.sound) : prev.sound,
-		group: (p.group != null && length(trim('' + p.group)) > 0) ? trim('' + p.group) : 'U60Pro短信',
-		auto_copy_code: (p.auto_copy_code != null) ? !!p.auto_copy_code : prev.auto_copy_code,
-		auto_delete_pushed: (p.auto_delete_pushed != null) ? !!p.auto_delete_pushed : prev.auto_delete_pushed,
-		auto_read_sms: (p.auto_read_sms != null) ? !!p.auto_read_sms : prev.auto_read_sms,
-		auto_read_missed_call: (p.auto_read_missed_call != null) ? !!p.auto_read_missed_call : prev.auto_read_missed_call,
-		include_device_tag: (p.include_device_tag != null) ? !!p.include_device_tag : prev.include_device_tag
-	};
+	let next = merge_cfg_update(prev, p);
 	save_cfg(next);
 
-	// When newly enabled (or first time), archive existing old inbox SMS so we only push new incoming SMS
 	if (next.enabled && (!prev.enabled || !fs.access(SEEN_FILE)) && !p.push_existing) {
 		seed_existing_as_seen();
 	}
 
-	print(sprintf('%J\n', { ok: true, config: next, history: load_hist() }));
+	let chs = active_channel_list(next);
+	print(sprintf('%J\n', {
+		ok: true,
+		config: next,
+		active_channels: chs,
+		channel_label: channel_display_label(chs),
+		history: load_hist()
+	}));
 } else if (cmd == 'test') {
 	let cfg = load_cfg();
+	let only_ch = '';
 	if (ARGV[1]) {
 		let ov = safe_json(ARGV[1], null);
 		if (type(ov) == 'object') {
-			let nk = normalize_bark_inputs(ov.server ?? cfg.server, ov.device_key ?? cfg.device_key);
-			cfg.server = nk.server;
-			cfg.device_key = nk.device_key;
-			if (ov.level) cfg.level = ov.level;
-			if (ov.sound != null) cfg.sound = ov.sound;
-			if (ov.group) cfg.group = ov.group;
-			if (ov.auto_copy_code != null) cfg.auto_copy_code = !!ov.auto_copy_code;
+			cfg = merge_cfg_update(cfg, ov);
+			if (ov.test_channel) only_ch = '' + ov.test_channel;
 		}
 	}
+	if (only_ch) {
+		cfg.bark_enabled    = (only_ch == 'bark');
+		cfg.wecom_enabled   = (only_ch == 'wecom');
+		cfg.tg_enabled      = (only_ch == 'tg');
+		cfg.webhook_enabled = (only_ch == 'webhook');
+	}
+	let chs = active_channel_list(cfg);
+	let ch_lbl = channel_display_label(chs);
 	let now_s = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
-	let res = send_bark_push(
+	let res = send_all_pushes(
 		cfg,
 		'🔑 验证码 849206 · U60 Pro 测试',
-		`${now_s} · 短信自动转发就绪`,
-		'【U60 Pro】Bark 短信收件实时通知测试成功！收到新短信将自动秒推至手机，验证码自动提取复制。示例验证码：849206',
-		'849206'
+		`${now_s} · 多通道消息转发就绪`,
+		`【U60 Pro】消息推送（${ch_lbl}）测试成功！收到新短信、来电或留言时将自动实时推送。示例验证码：849206`,
+		'849206',
+		{ sender: '系统测试', msg_time: now_s }
 	);
 	push_hist_entry({
 		push_time: now_s,
+		channel: res.channel || ch_lbl,
 		sender: '系统测试',
 		sms_time: now_s,
 		code: '849206',
-		preview: 'Bark 短信收件实时通知测试',
+		preview: `${ch_lbl} 消息实时推送测试`,
 		ok: res.ok,
 		http_code: res.http_code,
 		detail: res.message
@@ -452,7 +1093,8 @@ if (cmd == 'status') {
 } else if (cmd == 'push-call') {
 	let kind = ARGV[1] || 'incoming';
 	let cfg = load_cfg();
-	if (!cfg.enabled || !cfg.device_key) {
+	let chs = active_channel_list(cfg);
+	if (!cfg.enabled || length(chs) == 0) {
 		if (kind == 'missed') fs.unlink(MC_INFLIGHT);
 		print('{"ok":false,"skipped":true}\n');
 		exit(0);
@@ -466,26 +1108,27 @@ if (cmd == 'status') {
 	if (kind == 'voicemail') {
 		title = `📼 语音信箱新留言 · ${num}`;
 		body  = `收到来自 ${num} 的语音留言${dur_s > 0 ? `（时长 ${dur_s} 秒）` : ''}，可在 Web 语音信箱在线收听或下载。`;
-		opts  = { group: 'U60Pro通话', level: 'timeSensitive' };
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive', sender: num, msg_time: call_ts || now_s };
 		preview_txt = `[语音留言] ${num}${dur_s > 0 ? ` (${dur_s}s)` : ''}`;
 	} else if (kind == 'missed') {
 		title = `📵 未接来电 · ${num}`;
 		body  = `来自 ${num} 的未接来电，可在 Web 控制台或机身通话记录查看并回拨。`;
-		opts  = { group: 'U60Pro通话', level: 'timeSensitive' };
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive', sender: num, msg_time: call_ts || now_s };
 		preview_txt = `[未接来电] ${num}`;
 	} else {
 		title = `📞 来电提醒 · ${num}`;
 		body  = `ZTE U60 Pro 正在振铃，可通过 SIP 话机、Web 控制台或机身小屏接听/挂断。`;
-		opts  = { group: 'U60Pro通话', level: 'timeSensitive', call: '1' };
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive', call: '1', sender: num, msg_time: now_s };
 		preview_txt = `[来电振铃] ${num}`;
 	}
-	let res = send_bark_push(cfg, title, sub, body, '', opts);
+	let res = send_all_pushes(cfg, title, sub, body, '', opts);
 	if (kind == 'missed' && res.ok && cfg.auto_read_missed_call) {
 		mark_missed_call_read_local(num, call_ts);
 	}
 	if (kind == 'missed') fs.unlink(MC_INFLIGHT);
 	push_hist_entry({
 		push_time: now_s,
+		channel: res.channel || '',
 		sender: num,
 		sms_time: call_ts || now_s,
 		code: '',
@@ -497,7 +1140,8 @@ if (cmd == 'status') {
 	print(sprintf('%J\n', res));
 } else if (cmd == 'check') {
 	let cfg = load_cfg();
-	if (!cfg.enabled || !cfg.device_key) {
+	let chs = active_channel_list(cfg);
+	if (!cfg.enabled || length(chs) == 0) {
 		exit(0);
 	}
 
@@ -531,7 +1175,7 @@ if (cmd == 'status') {
 	let pushed_cnt = 0;
 	const BACKOFF_SEC = [ 12, 30, 60, 150, 300 ];
 
-	// Process oldest-to-newest so chronological order on iPhone is natural
+	// Process oldest-to-newest so chronological order on phone/IM is natural
 	for (let i = length(msgs) - 1; i >= 0; i--) {
 		let m = msgs[i];
 		// If multipart long SMS is still missing segments, wait up to 12 seconds BEFORE waking screen or pushing
@@ -558,10 +1202,10 @@ if (cmd == 'status') {
 		let r = push_sms_item(cfg, m, rt.tries == 0);
 		if (r.ok) {
 			if (rt.tries > 0) {
-				// Record final successful retry in history as well
 				let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
 				push_hist_entry({
 					push_time: now_str,
+					channel: r.channel || '',
 					sender: m.sender || '未知号码',
 					sms_time: m.time || '',
 					code: m.code || '',
@@ -601,7 +1245,6 @@ if (cmd == 'status') {
 			}
 			let ntries = int(rt.tries || 0) + 1;
 			if (ntries >= 6) {
-				// Give up after 6 attempts (~9 min offline) so offline SIMs do not spin curl forever
 				seen[fp] = now;
 				seen_dirty = true;
 			} else {
@@ -622,7 +1265,6 @@ if (cmd == 'status') {
 		fs.writefile(IDX_CACHE, cur_idx_sig);
 	}
 	if (pushed_cnt > 0) {
-		// Trigger immediate slow refresh in u60-modemd so screen & LuCI reflect latest SMS
 		fs.writefile('/tmp/.u60-force-slow', '1');
 	}
 	print(sprintf('%J\n', { ok: true, pushed: pushed_cnt }));

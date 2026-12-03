@@ -86,6 +86,13 @@ if [ "${container:-}" = "u60" ] || { [ -f /etc/openwrt_release ] && grep -q '25\
 	[ -d /proc/1/root/etc ] || die "检测到处于容器环境但无法访问 /proc/1/root。"
 	IN_CUSTOM_OPENWRT=1
 	HOST_ROOT="/proc/1/root"
+	# 在运行中的 OpenWrt 容器内在线升级时，切到备用版本槽位避免覆盖/删除当前挂载中的 `/` 根目录 inode
+	_cur_ver="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+	if [ "$_cur_ver" = "$CUSTOM_BASE/versions/${VER_NAME}-b" ] || [ / -ef "$CUSTOM_BASE/versions/${VER_NAME}-b" ] 2>/dev/null; then
+		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}"
+	else
+		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}-b"
+	fi
 fi
 
 STOCK_LOADER="${HOST_ROOT}/lib/ld-musl-aarch64.so.1"
@@ -377,8 +384,10 @@ chmod 0755 "$CUSTOM_BASE/bin/u60-bootctl" "$CUSTOM_BASE/bin/unshare" \
 [ -f "$CUSTOM_BASE/bin/libu60_stock_hook.so" ] && chmod 0755 "$CUSTOM_BASE/bin/libu60_stock_hook.so"
 
 # 实测内核 Mount Namespace 支持
-"$CUSTOM_BASE/bin/unshare" --mount --propagation private -- /bin/true 2>/dev/null || \
-	die "当前内核挂载命名空间自检失败 (unshare CLONE_NEWNS)。"
+UNSHARE_ERR=""
+if ! UNSHARE_ERR="$("$CUSTOM_BASE/bin/unshare" --mount --propagation private -- /bin/sh -c : 2>&1)"; then
+	die "当前内核挂载命名空间自检失败 (unshare CLONE_NEWNS${UNSHARE_ERR:+: $UNSHARE_ERR})。"
+fi
 
 NEW_ROOT="$STAGE_DIR/rootfs"
 
@@ -552,15 +561,27 @@ cp -pf "$NEW_ROOT/etc/dropbear/dropbear_ed25519_host_key" "$STATE_DIR/dropbear_e
 chmod 0600 "$STATE_DIR/dropbear_ed25519_host_key"
 
 # 原子切换 rootfs 版本目录
+_prev=""
 if [ -L "$CUSTOM_BASE/current" ]; then
 	_prev="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
 	[ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && echo "$_prev" > "$STATE_DIR/previous_rootfs"
 fi
 rm -rf "${VER_DIR}.old"
-[ -d "$VER_DIR" ] && mv "$VER_DIR" "${VER_DIR}.old"
+if [ -d "$VER_DIR" ] && ! { [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$VER_DIR" ] 2>/dev/null; }; then
+	mv "$VER_DIR" "${VER_DIR}.old"
+fi
 mv "$NEW_ROOT" "$VER_DIR"
 ln -sfn "$VER_DIR" "$CUSTOM_BASE/current"
 rm -rf "${VER_DIR}.old" "$STAGE_DIR"
+if [ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && [ -d "$_prev" ]; then
+	if [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$_prev" ] 2>/dev/null; then
+		echo "$_prev" > "$STATE_DIR/cleanup_old_rootfs"
+	else
+		case "$_prev" in
+			"$CUSTOM_BASE/versions/"*) rm -rf "$_prev" ;;
+		esac
+	fi
+fi
 
 # ==============================================================================
 # [5/6] 自动备份并解锁本机基带 5G VoNR / VoLTE 通话能力

@@ -5,7 +5,7 @@
  * power-key long-press menu (TUFormShutDownPopup) without modifying any Stock
  * binary or /zteoverlay file on flash.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

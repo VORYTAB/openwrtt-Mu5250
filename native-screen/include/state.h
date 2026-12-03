@@ -1,6 +1,6 @@
 /*
  * state.h - Non-blocking OpenWrt 25.12.6 Native Telemetry & Action Controller for U60 Pro Screen UI
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60_NATIVE_STATE_H
 #define U60_NATIVE_STATE_H
@@ -56,7 +56,7 @@ typedef struct {
     char hostname[32];
     char ip[20];
     char mac[20];
-    char band[12];
+    char band[24];
     int  wired;
     int  signal_dbm;
     int  tx_mbps;
@@ -185,6 +185,7 @@ typedef struct {
     int  usb_current_ma;
     double usb_power_w;
     double bat_power_w;
+    double otg_power_w;
     double power_w;
     int  bat_cap_mah;
     int  bat_health_pct;
@@ -308,6 +309,7 @@ typedef struct {
     int       bark_configured;
     int       bark_auto_read_sms;
     int       bark_auto_read_mc;
+    char      bark_channels[32];
     char      bark_group[32];
     char      bark_last_time[24];
     int       bark_last_ok;

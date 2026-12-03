@@ -5,7 +5,7 @@
  * ABS events, and exposes a single-touch (x, y, pressed) state scaled to the
  * display resolution for the GUI layer to poll.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60PRO_TOUCH_INPUT_H
 #define U60PRO_TOUCH_INPUT_H

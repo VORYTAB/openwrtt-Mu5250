@@ -158,19 +158,11 @@ tune_runtime() {
 				[ -w "$c/state1/disable" ] && { echo 1 > "$c/state1/disable"; } 2>/dev/null || :
 				[ -w "$c/state2/disable" ] && { echo 1 > "$c/state2/disable"; } 2>/dev/null || :
 			done
-			[ -w /sys/module/pcie_aspm/parameters/policy ] && { echo performance > /sys/module/pcie_aspm/parameters/policy; } 2>/dev/null || :
-			for af in /sys/bus/pci/devices/0000:01:00.0/link/*aspm*; do
-				[ -w "$af" ] && { echo 0 > "$af"; } 2>/dev/null || :
-			done
 		else
 			{ echo 691200 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq; } 2>/dev/null || :
 			for c in /sys/devices/system/cpu/cpu[0-3]/cpuidle; do
 				[ -w "$c/state1/disable" ] && { echo 0 > "$c/state1/disable"; } 2>/dev/null || :
 				[ -w "$c/state2/disable" ] && { echo 0 > "$c/state2/disable"; } 2>/dev/null || :
-			done
-			[ -w /sys/module/pcie_aspm/parameters/policy ] && { echo powersupersave > /sys/module/pcie_aspm/parameters/policy; } 2>/dev/null || :
-			for af in /sys/bus/pci/devices/0000:01:00.0/link/*aspm*; do
-				[ -w "$af" ] && { echo 1 > "$af"; } 2>/dev/null || :
 			done
 		fi
 		[ -w /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us ] && \
@@ -219,7 +211,7 @@ tune_runtime() {
 	for wdev in wlan0 wlan2; do
 		[ -d "/sys/class/net/$wdev" ] && ip link set dev "$wdev" txqueuelen 1000 2>/dev/null || :
 	done
-	for udev in usb0 usb1 ncm0 ecm0 rndis0; do
+	for udev in usb0 usb1 usb2 usb3 ncm0 ecm0 rndis0; do
 		{ [ -d "/sys/class/net/$udev" ] || [ -L "/sys/class/net/$udev" ]; } && ip link set dev "$udev" txqueuelen 2000 2>/dev/null || :
 	done
 	# Shrink 5G WAN txqueuelen (1000 -> 256) to prevent weak-signal uplink bufferbloat from stalling TCP ACKs
@@ -237,7 +229,7 @@ tune_runtime() {
 		TC_CMD="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/tc"
 	fi
 	if [ -n "$TC_CMD" ]; then
-		for qdev in usb0 usb1 ncm0 ecm0 rndis0; do
+		for qdev in usb0 usb1 usb2 usb3 ncm0 ecm0 rndis0; do
 			{ [ -d "/sys/class/net/$qdev" ] || [ -L "/sys/class/net/$qdev" ]; } && $TC_CMD qdisc replace dev "$qdev" root fq_codel target 5ms interval 50ms 2>/dev/null || :
 		done
 		if [ -d /sys/class/net/rmnet_data0 ]; then
@@ -263,13 +255,13 @@ tune_runtime() {
 		[ -d "$rxq" ] || continue
 		echo 0 > "$rxq/rps_cpus" 2>/dev/null || :
 	done
-	for dev in wlan0 wlan2 rmnet_data0 rmnet_ipa0 usb0 usb1 ecm0 rndis0 ncm0; do
+	for dev in wlan0 wlan2 rmnet_data0 rmnet_ipa0 usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
 		[ -d "/sys/class/net/$dev/queues" ] || continue
 		rps_mask="e"
 		case "$dev" in
 			rmnet_ipa0) rps_mask="8" ;; # Qualcomm sdxpinn pnd_rps_mask=8 (CPU3 dedicated stage-1 QMAPv5 deaggregation)
 			rmnet_data0) rps_mask="6" ;; # Qualcomm sdxpinn vnd_rps_mask=6 (CPU1+CPU2 dedicated stage-2 L3/L4/NAT/TPROXY)
-			usb0|usb1|ecm0|rndis0|ncm0) rps_mask="d" ;; # CPU0+CPU2+CPU3 while CPU1 is dedicated to irq/149-dwc3
+			usb*|ecm0|rndis0|ncm0) rps_mask="d" ;; # CPU0+CPU2+CPU3 while CPU1 is dedicated to irq/149-dwc3
 		esac
 		for rxq in /sys/class/net/$dev/queues/rx-*; do
 			[ -d "$rxq" ] || continue
@@ -279,13 +271,23 @@ tune_runtime() {
 		tqi=0
 		for txq in /sys/class/net/$dev/queues/tx-*; do
 			[ -f "$txq/xps_cpus" ] || continue
-			case $((tqi % 4)) in
-				0) xmask=1 ;;
-				1) xmask=2 ;;
-				2) xmask=4 ;;
-				*) xmask=8 ;;
+			case "$dev" in
+				rmnet_ipa0|rmnet_data0)
+					# CRITICAL: ipa3_wwan_select_queue() uses skb->queue_mapping directly and ONLY tx-0
+					# has a configured IPA consumer pipe; setting XPS on tx-1..tx-N causes pipe 2 errors
+					# and NETDEV WATCHDOG transmit queue 1 timeouts!
+					echo 0 > "$txq/xps_cpus" 2>/dev/null || :
+					;;
+				*)
+					case $((tqi % 4)) in
+						0) xmask=1 ;;
+						1) xmask=2 ;;
+						2) xmask=4 ;;
+						*) xmask=8 ;;
+					esac
+					echo "$xmask" > "$txq/xps_cpus" 2>/dev/null || :
+					;;
 			esac
-			echo "$xmask" > "$txq/xps_cpus" 2>/dev/null || :
 			tqi=$((tqi + 1))
 		done
 	done

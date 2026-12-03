@@ -2695,11 +2695,11 @@ return view.extend({
 						]),
 						E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;cursor:pointer;' }, [
 							E('input', { 'id': 'u60-vc-bark-in', 'type': 'checkbox', 'checked': v.bark_incoming ? '' : null }),
-							'来电振铃推送至 Bark'
+							'来电振铃实时消息推送'
 						]),
 						E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;cursor:pointer;' }, [
 							E('input', { 'id': 'u60-vc-bark-miss', 'type': 'checkbox', 'checked': (v.bark_missed !== false) ? '' : null }),
-							'未接来电与语音信箱新留言推送至 Bark'
+							'未接来电与语音信箱新留言实时消息推送'
 						])
 					]),
 					E('button', {

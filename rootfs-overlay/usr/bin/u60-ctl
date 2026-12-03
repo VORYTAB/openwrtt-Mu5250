@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // u60-ctl: Unified Control & Query CLI for ZTE U60 Pro (Modem, Neighbors, Lock, IMEI, SMS, AT, Wi-Fi 7, OpenClash, Screen)
 
 import * as fs from 'fs';
@@ -1734,20 +1734,8 @@ if (cmd == 'status') {
 	}
 
 	fs.writefile('/tmp/u60-rev-chg.mode', `${m}\n`);
-	if (m == 2) {
-		// 18W Dedicated Fast-Charge PowerBank IC (pure charging, USB data paused)
-		fs.writefile('/sys/class/power/zte_power/powerbank_zte/online_mbb', '1\n');
-	} else if (m == 1) {
-		// OTG Reverse Charge + Wired USB Ethernet (power_role=source + data_role=device)
-		let was_pb = int(trim(fs.readfile('/sys/class/power/zte_power/powerbank_zte/online_mbb') || '0')) > 0;
-		if (was_pb) fs.writefile('/sys/class/power/zte_power/powerbank_zte/online_mbb', '0\n');
-		system(`(${was_pb ? 'sleep 1; ' : ''}grep -q '\\[sink\\]' /sys/class/typec/port0/power_role 2>/dev/null && echo source > /sys/class/typec/port0/power_role 2>/dev/null; sleep 1; grep -q '\\[host\\]' /sys/class/typec/port0/data_role 2>/dev/null && echo device > /sys/class/typec/port0/data_role 2>/dev/null; sleep 1; [ -d /sys/kernel/config/usb_gadget/g1 ] && [ -z "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null)" ] && [ -d /sys/class/udc/a600000.dwc3 ] && echo a600000.dwc3 > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; for u in usb0 usb1 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$u" ] || [ -L "/sys/class/net/$u" ]; } && ip link set dev "$u" master br-lan 2>/dev/null && ip link set dev "$u" up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &`);
-	} else {
-		// Disable Reverse Discharge (sink + USB Ethernet peripheral)
-		let was_pb = int(trim(fs.readfile('/sys/class/power/zte_power/powerbank_zte/online_mbb') || '0')) > 0;
-		if (was_pb) fs.writefile('/sys/class/power/zte_power/powerbank_zte/online_mbb', '0\n');
-		system(`(${was_pb ? 'sleep 1; ' : ''}grep -q '\\[source\\]' /sys/class/typec/port0/power_role 2>/dev/null && echo sink > /sys/class/typec/port0/power_role 2>/dev/null; sleep 1; grep -q '\\[host\\]' /sys/class/typec/port0/data_role 2>/dev/null && echo device > /sys/class/typec/port0/data_role 2>/dev/null; [ -d /sys/kernel/config/usb_gadget/g1 ] && [ -z "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null)" ] && [ -d /sys/class/udc/a600000.dwc3 ] && echo a600000.dwc3 > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; for u in usb0 usb1 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$u" ] || [ -L "/sys/class/net/$u" ]; } && ip link set dev "$u" master br-lan 2>/dev/null && ip link set dev "$u" up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &`);
-	}
+	// Delegate all Type-C PR_Swap/DR_Swap, SY6998 online_mbb & UDC transitions exclusively
+	// to u60-modemd's single-owner state machine so CLI calls never race with daemon ticks.
 	print(sprintf('%J\n', { ok: true, rev_chg_mode: m }));
 } else if (cmd == 'charge-suspend') {
 	let en = (ARGV[1] == '1' || ARGV[1] == 'true');

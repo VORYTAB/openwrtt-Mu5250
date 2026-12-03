@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * u60-nsmount.c - Bind-mounts a file inside PID 1's mount namespace from within
  *                 the OpenWrt private mount namespace (e.g. RAM-only bind-mount

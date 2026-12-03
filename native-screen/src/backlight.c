@@ -1,7 +1,7 @@
 /*
  * backlight.c - LCD backlight control via /sys/class/leds.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "backlight.h"
 

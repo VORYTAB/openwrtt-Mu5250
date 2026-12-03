@@ -1,6 +1,6 @@
 /*
  * gfx.h - Pure Native 2D Anti-Aliased RGB565 Vector, Frosted-Glass & FreeType Engine (320x480)
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60_NATIVE_GFX_H
 #define U60_NATIVE_GFX_H

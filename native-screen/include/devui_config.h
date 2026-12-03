@@ -5,7 +5,7 @@
  * only fallbacks / tunables. Override them with -D flags from the Makefile if
  * you port this to a different device.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60PRO_DEVUI_CONFIG_H
 #define U60PRO_DEVUI_CONFIG_H

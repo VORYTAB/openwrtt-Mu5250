@@ -4,7 +4,7 @@
  * Auto-probes /dev/input/event* for the device that reports KEY_POWER (the
  * U60Pro power button = pmic_pwrkey on event0) and reports short/long presses.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60PRO_KEY_INPUT_H
 #define U60PRO_KEY_INPUT_H

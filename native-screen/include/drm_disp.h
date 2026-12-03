@@ -5,7 +5,7 @@
  * allocates a single dumb framebuffer mapped into userspace, and pushes
  * updates to command-mode panels via DIRTYFB.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef U60PRO_DRM_DISP_H
 #define U60PRO_DRM_DISP_H

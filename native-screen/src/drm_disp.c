@@ -5,7 +5,7 @@
  * vendor library, no libdrm. Hardware ids (connector/crtc/mode) are discovered
  * by walking DRM resources; hard-coded fallbacks are used only if that fails.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "drm_disp.h"
 #include "drm_uapi.h"

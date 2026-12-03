@@ -13,6 +13,16 @@ start_service() {
 	tz_val="$(cat /etc/TZ 2>/dev/null || echo CST-8)"
 	[ -n "$tz_val" ] || tz_val="CST-8"
 
+	# Supervise diag-router under procd with 1s infinite respawn so agm_server's libdiag socket
+	# never stays disconnected (which otherwise spins 1 Cortex-A55 core at 25% total CPU).
+	if [ -x /proc/1/root/usr/bin/diag-router ]; then
+		/usr/libexec/u60-voice-env.sh cleanup-stray-diag >/dev/null 2>&1 || :
+		procd_open_instance diag_router
+		procd_set_param command "$LOADER" --library-path "$LIBPATH" /proc/1/root/usr/bin/diag-router
+		procd_set_param respawn 3600 1 0
+		procd_close_instance
+	fi
+
 	procd_open_instance u60_voiced
 	procd_set_param env TZ="$tz_val"
 	procd_set_param command "$LOADER" --library-path "$LIBPATH" /usr/libexec/u60-voiced
