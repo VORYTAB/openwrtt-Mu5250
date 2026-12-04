@@ -17,8 +17,102 @@ restore_5g_dns() {
 	fi
 }
 
+remove_repeater_nat66() {
+	for _h in $(nft -a list chain inet fw4 srcnat 2>/dev/null | awk '/u60-repeater-nat66/ {print $NF}'); do
+		nft delete rule inet fw4 srcnat handle "$_h" 2>/dev/null || :
+	done
+}
+
+ensure_repeater_nat66() {
+	if nft list chain inet fw4 srcnat >/dev/null 2>&1; then
+		if ! nft list chain inet fw4 srcnat 2>/dev/null | grep -q "u60-repeater-nat66"; then
+			nft "insert rule inet fw4 srcnat position 0 meta nfproto ipv6 oifname \"$IFACE\" counter masquerade comment \"u60-repeater-nat66\"" 2>/dev/null || :
+		fi
+	fi
+}
+
+suppress_cellular_ipv6_for_repeater() {
+	# 1. Remove 5G cellular IPv6 default route so neither router/OpenClash nor LAN clients leak IPv6 over rmnet_data0
+	ip -6 route del default dev rmnet_data0 2>/dev/null || :
+
+	# 2. Withdraw 3GPP /64 global SLAAC prefix from br-lan (keep ULA fd*/fc* intact)
+	_old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
+	if [ -n "$_old_pfx" ]; then
+		ip -6 route del "$_old_pfx" dev br-lan 2>/dev/null || :
+		ip -6 route del unreachable "$_old_pfx" dev lo 2>/dev/null || :
+		uci -q delete network.lan.ip6prefix || :
+		uci commit network 2>/dev/null || :
+	fi
+	ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r _a6; do
+		case "$_a6" in
+			fd*|fc*) ;;
+			*) ip -6 addr del "$_a6" dev br-lan 2>/dev/null || : ;;
+		esac
+	done
+
+	# 3. Support upstream Wi-Fi IPv6 (SLAAC + RA + NAT66) if hotspot provides IPv6; else disable LAN RA default route
+	sysctl -qw "net.ipv6.conf.${IFACE}.disable_ipv6=0" "net.ipv6.conf.${IFACE}.accept_ra=2" 2>/dev/null || :
+	_up_v6="$(ip -6 -o addr show dev "$IFACE" scope global 2>/dev/null | awk 'NR==1{print $4}')"
+	if [ -z "$_up_v6" ]; then
+		# Give upstream AP up to 1s after DHCPv4 bound to finish IPv6 Router Advertisement if dual-stack
+		usleep 800000 2>/dev/null || sleep 1
+		_up_v6="$(ip -6 -o addr show dev "$IFACE" scope global 2>/dev/null | awk 'NR==1{print $4}')"
+	fi
+	_up_v6_gw="$(ip -6 route show default dev "$IFACE" 2>/dev/null | awk '/via/{print $3; exit}')"
+	if [ -n "$_up_v6" ] && [ -n "$_up_v6_gw" ]; then
+		ip -6 route replace default via "$_up_v6_gw" dev "$IFACE" metric "${METRIC:-5}" 2>/dev/null || :
+		ensure_repeater_nat66
+		if [ "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" != "1" ]; then
+			uci set dhcp.lan.ra_default='1' 2>/dev/null || :
+			uci commit dhcp 2>/dev/null || :
+		fi
+	else
+		remove_repeater_nat66
+		if [ -n "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" ]; then
+			uci -q delete dhcp.lan.ra_default || :
+			uci commit dhcp 2>/dev/null || :
+		fi
+	fi
+	/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+}
+
+restore_cellular_ipv6_after_repeater() {
+	remove_repeater_nat66
+	ip -6 route del default dev "$IFACE" 2>/dev/null || :
+	ip -6 addr flush dev "$IFACE" scope global 2>/dev/null || :
+	if [ -n "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" ]; then
+		uci -q delete dhcp.lan.ra_default || :
+		uci commit dhcp 2>/dev/null || :
+	fi
+	if [ -f /tmp/run/u60-5g.env ] && grep -q '^READY=1$' /tmp/run/u60-5g.env 2>/dev/null; then
+		(
+			# shellcheck disable=SC1091
+			. /tmp/run/u60-5g.env
+			if [ -n "${IPV6_ADDR:-}" ] && [ -d /sys/class/net/rmnet_data0 ]; then
+				_pfx64="$(printf '%s\n' "$IPV6_ADDR" | awk -F: '{printf "%s:%s:%s:%s", $1, $2, $3, $4}')"
+				ip -6 addr replace "${IPV6_ADDR}/128" dev rmnet_data0 2>/dev/null || :
+				if [ -n "${IPV6_GW:-}" ]; then
+					ip -6 route replace "${IPV6_GW}/128" dev rmnet_data0 2>/dev/null || :
+					ip -6 route replace default via "$IPV6_GW" dev rmnet_data0 metric 20 2>/dev/null || :
+				else
+					ip -6 route replace default dev rmnet_data0 metric 20 2>/dev/null || :
+				fi
+				if [ -n "$_pfx64" ] && [ -d /sys/class/net/br-lan ]; then
+					uci set network.lan.ip6prefix="${_pfx64}::/64" 2>/dev/null || :
+					uci commit network 2>/dev/null || :
+					ip -6 addr replace "${_pfx64}::1/64" dev br-lan 2>/dev/null || :
+					ip -6 route replace "${_pfx64}::/64" dev br-lan metric 256 2>/dev/null || :
+				fi
+			fi
+		)
+	fi
+	/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+}
+
 case "${1:-}" in
 	deconfig)
+		_was_active=0
+		grep -q '"active":true' "$STATE_JSON" 2>/dev/null && _was_active=1
 		ip -4 route del default dev "$IFACE" 2>/dev/null || :
 		ip -4 addr flush dev "$IFACE" 2>/dev/null || :
 		restore_5g_dns
@@ -26,6 +120,9 @@ case "${1:-}" in
 {"active":false,"iface":"$IFACE","ip":"","gw":"","dns":"","subnet_conflict":false}
 EOF
 		mv "${STATE_JSON}.tmp" "$STATE_JSON"
+		if [ "$_was_active" = "1" ] || [ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null || echo 0)" != "1" ]; then
+			restore_cellular_ipv6_after_repeater
+		fi
 		echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
 		[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh >/dev/null 2>&1 || :
 		;;
@@ -97,10 +194,11 @@ EOF
 				for ns in $DNS_LIST; do
 					echo "nameserver $ns"
 				done
-				[ -f "$RESOLV_5G_BAK" ] && grep '^nameserver ' "$RESOLV_5G_BAK" 2>/dev/null || :
 			} > "${RESOLV_AUTO}.tmp"
 			mv "${RESOLV_AUTO}.tmp" "$RESOLV_AUTO"
 		fi
+
+		suppress_cellular_ipv6_for_repeater
 
 		TS="$(date +%s 2>/dev/null || echo 0)"
 		cat > "${STATE_JSON}.tmp" <<EOF
@@ -109,7 +207,7 @@ EOF
 		mv "${STATE_JSON}.tmp" "$STATE_JSON"
 		echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
 		[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh >/dev/null 2>&1 || :
-		logger -t u60-repeater "Connected $IFACE ip=$ip gw=$GW_FIRST metric=$METRIC" 2>/dev/null || :
+		logger -t u60-repeater "Connected $IFACE ip=$ip gw=$GW_FIRST metric=$METRIC (cellular IPv6 suppressed)" 2>/dev/null || :
 		;;
 esac
 

@@ -68,6 +68,7 @@ enum {
     SUB_SMS_DETAIL = 17,
     SUB_VOICE_LOG  = 18,
     SUB_NETMODE    = 19,
+    SUB_NETCTL     = 20,
 };
 
 enum {
@@ -130,6 +131,7 @@ enum {
     ACT_SMS_TOGGLE_READ,
     ACT_CHG_SUSPEND,
     ACT_MOB_RECONNECT,
+    ACT_SIM_SET,
     ACT_LOCK_TOGGLE,
     ACT_UNIT_TOGGLE,
     ACT_COVER_TOGGLE,
@@ -180,6 +182,7 @@ static const int LTE_BAND_LIST[] = { 1, 3, 5, 7, 8, 20, 28, 34, 38, 39, 40, 41 }
 static volatile sig_atomic_t g_quit = 0;
 static volatile sig_atomic_t g_wake_sig = 0;
 static volatile sig_atomic_t g_deepsleep_sig = 0;
+static int g_in_deep_sleep = 0;
 static int g_wake_pipe[2] = { -1, -1 };
 static uint32_t g_screen_wake_ms = 0;
 
@@ -230,6 +233,7 @@ static void set_touch_hw_suspend(int suspend, int dt2w)
 
 static void set_screen_power_vote(int on)
 {
+    g_in_deep_sleep = 0;
     if (on) {
         unlink("/tmp/u60-screen.deep");
         sysfs_write_fast("/sys/power/wake_lock", "u60_screen_on\n");
@@ -245,10 +249,16 @@ static void set_screen_power_vote(int on)
 
 static void enter_deep_sleep_hw(drm_disp_t *disp, int dt2w)
 {
-    if (disp && disp->crtc_active) {
-        set_touch_hw_suspend(1, dt2w);
-        drm_disp_suspend(disp);
-    }
+    (void)disp;
+    (void)dt2w;
+    /* Keep QPIC DRM CRTC on its blanked black frame rather than calling SETCRTC(0)
+     * from userspace: stock ZTE's kernel qpic_display_suspend() & sitronix pm_suspend()
+     * power down QPIC clocks & touch hardware natively inside dpm_suspend() during s2idle
+     * without double-unpreparing clocks (clk_core_unprepare WARN_ON). Setting g_in_deep_sleep=1
+     * also guarantees DT2W stays strictly ignored even across brief background IPA/QMI wakeups. */
+    g_in_deep_sleep = 1;
+    sysfs_write_fast(SITRONIX_STMT, "0\n");
+    sysfs_write_fast(SITRONIX_TS_DIR "/gesture", "0\n");
     FILE *fp = fopen("/tmp/u60-screen.deep", "w");
     if (fp) { fputs("1\n", fp); fclose(fp); }
 }
@@ -3203,23 +3213,41 @@ static void draw_page_network(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
         draw_five_bars(g, 298, 127, sq_bars, sq_col);
     }
 
-    /* Row 2: 3 Quick Action Cards (邻区监测 | 频段锁定 | 重新拨号, y=150, h=58) */
+    /* Row 2: 3 Quick Action Cards (邻区监测 | 频段锁定 | 网络控制, y=150, h=58) */
     int locked_any = (s->nr_locked || s->lte_locked || is_bands_custom_locked(s));
     int band_busy  = ms_before(now_ms, s->band_pend_until);
+    int sim_busy   = ms_before(now_ms, s->sim_pend_until);
     int rec_busy   = ms_before(now_ms, s->reconn_pend_until);
-    const char *a_t[3] = { "邻区监测", "频段锁定", "重新拨号" };
+    int ctl_busy   = sim_busy || rec_busy || ms_before(now_ms, s->data_pend_until) || ms_before(now_ms, s->air_pend_until);
+    const char *ctl_sub;
+    if (sim_busy) {
+        ctl_sub = "切卡中...";
+    } else if (rec_busy) {
+        ctl_sub = "重拨中...";
+    } else if (s->airplane_mode) {
+        ctl_sub = "飞行模式";
+    } else if (!s->data_enabled) {
+        ctl_sub = "数据已关";
+    } else if (s->has_internal_sim) {
+        int is_int = !strcmp(s->current_sim, "internal");
+        ctl_sub = is_int ? (s->registered ? "内置卡在线" : "内置卡待机")
+                         : (s->registered ? "外插卡在线" : "外插卡待机");
+    } else {
+        ctl_sub = s->registered ? "数据在线" : "搜索网络";
+    }
+    const char *a_t[3] = { "邻区监测", "频段锁定", "网络控制" };
     const char *a_s[3] = {
         "周边小区",
         band_busy ? "配置中..." : (locked_any ? "已锁频段" : "默认全频"),
-        rec_busy ? "重连中..." : "重连网络"
+        ctl_sub
     };
-    int a_act[3] = { ACT_OPEN_SUB, ACT_OPEN_SUB, ACT_MOB_RECONNECT };
-    int a_prm[3] = { SUB_NBR, SUB_BANDLOCK, 0 };
+    int a_act[3] = { ACT_OPEN_SUB, ACT_OPEN_SUB, ACT_OPEN_SUB };
+    int a_prm[3] = { SUB_NBR, SUB_BANDLOCK, SUB_NETCTL };
 
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        int busy = (i == 1 && band_busy) || (i == 2 && rec_busy);
+        int busy = (i == 1 && band_busy) || (i == 2 && ctl_busy);
         gfx_glass_card(g, cx, 150, cw, 58, 14, (i == 1 && locked_any) || busy);
         gfx_text_vcenter(g, FONT_UI, 14, cx + 11, 169, a_t[i], th->txt_main, 255, ALIGN_LEFT);
         if (busy) {
@@ -4195,6 +4223,156 @@ static int draw_sub_netmode(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *
     return y + 202;
 }
 
+static int draw_sub_netctl(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96], fit[96];
+    int y = 70;
+    int sim_busy  = ms_before(now_ms, s->sim_pend_until);
+    int data_on   = (s->data_enabled && !s->airplane_mode);
+    int data_busy = ms_before(now_ms, s->data_pend_until);
+    int rec_busy  = ms_before(now_ms, s->reconn_pend_until);
+    int air_busy  = ms_before(now_ms, s->air_pend_until);
+    int has_v4    = (s->wan_ipv4[0] && strcmp(s->wan_ipv4, "--") != 0);
+    int has_v6    = (s->wan_ipv6[0] && strcmp(s->wan_ipv6, "--") != 0);
+
+    /* 0. Live Cellular Session Overview Banner (h=64) */
+    gfx_glass_card(g, 10, y, 300, 64, 16, s->wan_up && data_on);
+    gfx_col_t b_col = s->airplane_mode ? RGB(245, 158, 11) :
+                      (!s->data_enabled ? RGB(71, 85, 105) :
+                      (s->wan_up ? RGB(16, 185, 129) : RGB(59, 130, 246)));
+    gfx_icon_badge(g, 22, y + 15, 34, b_col, s->airplane_mode ? ICON_AIRPLANE : ICON_DATA);
+
+    const char *st_pill = "搜索中";
+    gfx_col_t   st_pcol = th->warn;
+    if (sim_busy) {
+        snprintf(buf, sizeof(buf), "正在切换数据卡...");
+        st_pill = "切换中"; st_pcol = RGB(96, 165, 250);
+    } else if (s->airplane_mode) {
+        snprintf(buf, sizeof(buf), "飞行模式已开启");
+        st_pill = "射频关闭"; st_pcol = RGB(245, 158, 11);
+    } else if (!s->registered && (!strcmp(s->sim_state, "absent") || !s->iccid[0])) {
+        snprintf(buf, sizeof(buf), "未检测到可用 SIM 卡");
+        st_pill = "无卡"; st_pcol = th->bad;
+    } else if (!s->data_enabled) {
+        snprintf(buf, sizeof(buf), "%s · %s", clean_carrier(s), norm_rat_label(s));
+        st_pill = "数据暂停"; st_pcol = th->txt_muted;
+    } else if (s->registered) {
+        snprintf(buf, sizeof(buf), "%s · %s", clean_carrier(s), norm_rat_label(s));
+        st_pill = s->wan_up ? "已连接" : "拨号中";
+        st_pcol = s->wan_up ? th->ok : RGB(96, 165, 250);
+    } else {
+        snprintf(buf, sizeof(buf), "正在搜索蜂窝网络...");
+    }
+
+    int pw = gfx_text_width(FONT_UI, 10, st_pill) + 18;
+    gfx_round_rect(g, 298 - pw, y + 12, pw, 18, 9, st_pcol, 42, st_pcol, 70);
+    gfx_text_vcenter(g, FONT_UI, 10, 298 - pw / 2, y + 21, st_pill, st_pcol, 255, ALIGN_CENTER);
+
+    utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 14, 224 - pw);
+    gfx_text_vcenter(g, FONT_UI, 14, 66, y + 21, fit, th->txt_main, 255, ALIGN_LEFT);
+
+    if (s->airplane_mode) {
+        snprintf(buf, sizeof(buf), "蜂窝射频已关闭 · Wi-Fi 正常供电运行");
+    } else if (has_v4) {
+        if (s->has_internal_sim) {
+            snprintf(buf, sizeof(buf), "%s · %s%s",
+                     !strcmp(s->current_sim, "internal") ? "内置卡" : "外插卡",
+                     s->wan_ipv4, has_v6 ? " · 双栈" : "");
+        } else {
+            snprintf(buf, sizeof(buf), "WAN %s%s", s->wan_ipv4, has_v6 ? " · IPv4/IPv6 双栈" : "");
+        }
+    } else if (!s->data_enabled) {
+        snprintf(buf, sizeof(buf), "开启下方「移动数据」即可恢复联网");
+    } else {
+        snprintf(buf, sizeof(buf), s->dnn[0] ? "APN %s · 等待分配网络地址" : "管理蜂窝数据连接、重拨与射频状态", s->dnn);
+    }
+    utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 232);
+    gfx_text_vcenter(g, FONT_UI, 11, 66, y + 44, fit, th->txt_muted, 240, ALIGN_LEFT);
+    y += 72;
+
+    /* 1. Conditional Dual-SIM Slot Selector (Strictly shown ONLY when built-in SIM is present!) */
+    if (s->has_internal_sim) {
+        int is_int = (!strcmp(s->current_sim, "internal"));
+        gfx_glass_card(g, 10, y, 300, 94, 16, sim_busy);
+        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 20, "数据卡切换", th->txt_main, 255, ALIGN_LEFT);
+        if (sim_busy) {
+            gfx_spinner(g, 290.0f, (float)(y + 20), 4.8f, 1.5f, now_ms, RGB(96, 165, 250));
+            gfx_text_vcenter(g, FONT_UI, 11, 278, y + 20, "正在切卡重拨...", RGB(118, 182, 255), 245, ALIGN_RIGHT);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 11, 298, y + 20, "切换后自动重连", th->txt_muted, 230, ALIGN_RIGHT);
+        }
+
+        for (int i = 0; i < 2; i++) {
+            int bx = (i == 0) ? 20 : 166;
+            int bw = 134;
+            int act = (i == 0) ? !is_int : is_int;
+            int avail = (i == 0) ? s->has_external_sim : s->has_internal_sim;
+            gfx_col_t fc = act ? RGB(37, 99, 235) : RGB(255, 255, 255);
+            gfx_col_t bc = act ? RGB(96, 165, 250) : RGB(255, 255, 255);
+            gfx_round_rect(g, bx, y + 36, bw, 46, 12, fc, act ? 232 : 22, bc, act ? 95 : 32);
+
+            const char *t_lbl = (i == 0) ? "外插实体卡" : "内置贴片卡";
+            const char *s_lbl = !avail ? "未插实体卡" : (act ? "当前使用" : "点击切换");
+            gfx_text_vcenter(g, FONT_UI, 13, bx + bw / 2, y + 51, t_lbl,
+                             act ? RGB(255, 255, 255) : (avail ? th->txt_main : th->txt_muted), 255, ALIGN_CENTER);
+            gfx_text_vcenter(g, FONT_UI, 10, bx + bw / 2, y + 69, s_lbl,
+                             act ? RGB(219, 234, 254) : th->txt_muted, 240, ALIGN_CENTER);
+            gfx_hit_add(g, bx - 2, y + 34, bw + 4, 50, ACT_SIM_SET, i + 1);
+        }
+        y += 102;
+    }
+
+    /* 2. Mobile Data Switch Card (h=62) */
+    gfx_glass_card(g, 10, y, 300, 62, 16, data_on);
+    gfx_icon_badge(g, 22, y + 15, 32, data_on ? RGB(37, 99, 235) : RGB(71, 85, 105), ICON_DATA);
+    gfx_text_vcenter(g, FONT_UI, 15, 64, y + 21, "移动数据", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 64, y + 42,
+                     s->airplane_mode ? "飞行模式下不可用" :
+                     (data_busy ? "正在切换数据连接..." :
+                     (data_on ? "允许通过蜂窝网络拨号上网" : "蜂窝数据连接已暂停")),
+                     data_busy ? RGB(118, 182, 255) : th->txt_muted, 240, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 20, 40, 22, data_on, data_busy, now_ms);
+    gfx_hit_add(g, 10, y, 300, 62, ACT_DATA_TOGGLE, 0);
+    y += 70;
+
+    /* 3. Redial / Reconnect Session Card (h=62) */
+    gfx_glass_card(g, 10, y, 300, 62, 16, rec_busy);
+    gfx_icon_badge(g, 22, y + 15, 32,
+                   s->airplane_mode ? RGB(71, 85, 105) : RGB(16, 185, 129), ICON_REPEATER);
+    gfx_text_vcenter(g, FONT_UI, 15, 64, y + 21, "重新拨号", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 64, y + 42,
+                     s->airplane_mode ? "请先关闭飞行模式" :
+                     (rec_busy ? "正在断开并重建 5G/4G 会话..." : "重连基带数据并刷新运营商 IP"),
+                     rec_busy ? RGB(118, 182, 255) : th->txt_muted, 240, ALIGN_LEFT);
+    if (rec_busy) {
+        gfx_round_rect(g, 228, y + 17, 68, 28, 14, RGB(59, 130, 246), 55, RGB(96, 165, 250), 90);
+        gfx_spinner(g, 244.0f, (float)(y + 31), 5.2f, 1.6f, now_ms, RGB(96, 165, 250));
+        gfx_text_vcenter(g, FONT_UI, 11, 273, y + 31, "重连", RGB(147, 197, 253), 255, ALIGN_CENTER);
+    } else {
+        gfx_col_t rbtn_c = s->airplane_mode ? RGB(100, 116, 139) : RGB(16, 185, 129);
+        gfx_round_rect(g, 228, y + 17, 68, 28, 14, rbtn_c, s->airplane_mode ? 32 : 215, RGB(255, 255, 255), 36);
+        gfx_text_vcenter(g, FONT_UI, 11, 262, y + 31, "立即重拨",
+                         s->airplane_mode ? th->txt_muted : RGB(255, 255, 255), 255, ALIGN_CENTER);
+    }
+    gfx_hit_add(g, 10, y, 300, 62, ACT_MOB_RECONNECT, 0);
+    y += 70;
+
+    /* 4. Airplane Mode Switch Card (h=62) */
+    gfx_glass_card(g, 10, y, 300, 62, 16, s->airplane_mode);
+    gfx_icon_badge(g, 22, y + 15, 32,
+                   s->airplane_mode ? RGB(245, 158, 11) : RGB(71, 85, 105), ICON_AIRPLANE);
+    gfx_text_vcenter(g, FONT_UI, 15, 64, y + 21, "飞行模式", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 64, y + 42,
+                     air_busy ? "正在切换基带射频状态..." :
+                     (s->airplane_mode ? "蜂窝射频已关闭 · Wi-Fi 保持可用" : "关闭全部 5G/4G 射频收发以省电"),
+                     air_busy ? RGB(251, 191, 36) : th->txt_muted, 240, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 20, 40, 22, s->airplane_mode, air_busy, now_ms);
+    gfx_hit_add(g, 10, y, 300, 62, ACT_AIRPLANE_TOGGLE, 0);
+    y += 70;
+
+    return y + 8;
+}
+
 static int draw_sub_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
     char buf[96];
@@ -5049,6 +5227,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NBR:       title = "邻区信号监测"; break;
     case SUB_BANDLOCK:  title = "频段锁定"; break;
     case SUB_NETMODE:   title = "网络制式"; break;
+    case SUB_NETCTL:    title = "网络控制"; break;
     case SUB_OPENCLASH: title = "OpenClash"; rtag = "测延迟"; ract = ACT_OC_TEST; break;
     case SUB_WIFI_CFG:  title = "功率与国家地区"; break;
     case SUB_BATTERY:   title = "电池与供电管理"; break;
@@ -5098,6 +5277,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NBR:       end_y = draw_sub_nbr(g, s, nv, now_ms, th); break;
     case SUB_BANDLOCK:  end_y = draw_sub_bandlock(g, s, nv, now_ms, th); break;
     case SUB_NETMODE:   end_y = draw_sub_netmode(g, s, nv, now_ms, th); break;
+    case SUB_NETCTL:    end_y = draw_sub_netctl(g, s, now_ms, th); break;
     case SUB_OPENCLASH: end_y = draw_sub_openclash(g, s, now_ms, th); break;
     case SUB_WIFI_CFG:  end_y = draw_sub_wifi_cfg(g, s, now_ms, th); break;
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
@@ -6205,6 +6385,33 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         state_act_mobile_reconnect(s, now_ms);
         show_toast(nv, "正在重连蜂窝数据网络...", now_ms);
         break;
+    case ACT_SIM_SET: {
+        if (s->airplane_mode) {
+            show_toast(nv, "请先关闭飞行模式再切换数据卡", now_ms);
+            break;
+        }
+        if (ms_before(now_ms, s->sim_pend_until)) {
+            show_toast(nv, "正在切换数据卡，请稍候...", now_ms);
+            break;
+        }
+        const char *want = (param == 2) ? "internal" : "external";
+        if (param == 1 && !s->has_external_sim) {
+            show_toast(nv, "卡槽未检测到外插实体卡", now_ms);
+            break;
+        }
+        if (param == 2 && !s->has_internal_sim) {
+            show_toast(nv, "本机未检测到内置贴片卡", now_ms);
+            break;
+        }
+        int cur_is_int = (!strcmp(s->current_sim, "internal"));
+        if ((param == 2 && cur_is_int) || (param == 1 && !cur_is_int)) {
+            show_toast(nv, param == 2 ? "当前已在使用内置贴片卡" : "当前已在使用外插实体卡", now_ms);
+            break;
+        }
+        state_act_sim_switch(s, want, now_ms);
+        show_toast(nv, param == 2 ? "正在切换至内置卡并自动重拨..." : "正在切换至外插卡并自动重拨...", now_ms);
+        break;
+    }
     case ACT_COVER_TOGGLE:
         s->cover_enabled = !s->cover_enabled;
         state_save_prefs(s);
@@ -6443,7 +6650,7 @@ static void wake_screen_now(gfx_ctx_t *g, drm_disp_t *disp, ui_nav_t *nv, u60_st
                             int for_pwr_sheet, int wake_wifi)
 {
     int was_off = !(*screen_on);
-    int was_deep = (was_off && disp && !disp->crtc_active);
+    int was_deep = (was_off && ((disp && !disp->crtc_active) || g_in_deep_sleep));
     *screen_on = 1;
     *last_input_ms = now_ms;
     if (was_deep)
@@ -6689,8 +6896,8 @@ int main(int argc, char **argv)
     int usb_plug_wake_ev = 0;
 
     drm_disp_t disp;
-    if (drm_disp_init(&disp) != 0) {
-        fprintf(stderr, "u60-screen-ui: drm_disp_init failed\n");
+    if (drm_disp_open_alloc(&disp) != 0) {
+        fprintf(stderr, "u60-screen-ui: drm_disp_open_alloc failed\n");
         if (uev_fd >= 0) close(uev_fd);
         if (wms_fd >= 0) close(wms_fd);
         if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
@@ -6706,10 +6913,42 @@ int main(int argc, char **argv)
 
     backlight_init();
     set_touch_hw_suspend(0, st.dt2w);
-    backlight_set(st.brightness);
     set_screen_power_vote(1);
     g_screen_wake_ms = mono_ms();
     if (!g_screen_wake_ms) g_screen_wake_ms = 1u;
+
+    /* Pre-render first Home/Cover frame into disp.fb BEFORE SETCRTC:
+     * - When disp.was_active == 1 (live handoff from u60-bootsplash via DROP_MASTER),
+     *   SETCRTC flips QPIC directly from bootsplash fb -> Home fb in 1 TE VSYNC without
+     *   cutting vdd_vreg/avdd_vreg or re-running ili9341_on() (0 snow, 0 black flash!).
+     * - When disp.was_active == 0 (cold panel bringup), mask backlight=0 until GRAM DMA
+     *   settles for 2 VSYNC frames (35ms) so uninitialized SRAM snow is never visible! */
+    render_frame(&g, &nv, &st, 0, mono_ms());
+    gfx_stage_fb(&g, &disp);
+    if (!disp.was_active)
+        backlight_off();
+    if (drm_disp_activate(&disp) != 0) {
+        fprintf(stderr, "u60-screen-ui: drm_disp_activate failed\n");
+        drm_disp_close(&disp);
+        if (uev_fd >= 0) close(uev_fd);
+        if (wms_fd >= 0) close(wms_fd);
+        if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
+        if (g_wake_pipe[1] >= 0) close(g_wake_pipe[1]);
+        gfx_fonts_close();
+        return 1;
+    }
+    if (!disp.was_active) {
+        drm_disp_dirty(&disp, 0, 0, disp.width - 1, disp.height - 1);
+        usleep(35000);
+    }
+    backlight_set(st.brightness);
+    {
+        FILE *rfp = fopen("/dev/.u60-screen-ready", "w");
+        if (rfp) {
+            fputs("1\n", rfp);
+            fclose(rfp);
+        }
+    }
 
     int screen_on = 1;
     int passive_wake = 0;
@@ -7046,6 +7285,14 @@ int main(int argc, char **argv)
             touch_input_read(&touch, &tx, &ty, &pressed);
 
             if (!screen_on) {
+                if (g_in_deep_sleep) {
+                    /* In Stage 2 Deep Sleep (>=10min idle), ignore touch/DT2W even if s2idle
+                     * briefly resumed on a background 5G packet; wake strictly via Power Key! */
+                    last_sleep_down_ms = 0;
+                    sleep_was_pressed = 0;
+                    touch_input_clear_taps(&touch);
+                    continue;
+                }
                 if (touch_input_take_swu_wake(&touch)) {
                     if (st.dt2w) {
                         last_sleep_down_ms = 0;

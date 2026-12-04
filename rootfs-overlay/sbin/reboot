@@ -1,6 +1,11 @@
 #!/bin/sh
 # Safe hardware reboot wrapper for OpenWrt 25.12.6 subreaper userspace on ZTE U60 Pro (B31).
-# Supports `reboot -d <sec>` for non-blocking LuCI / SSH reboot RPCs, stops WDS 5G cleanly, syncs ext4, and triggers kernel reboot.
+# Symmetrically holds dummy_vote_for_reboot wakelock (matching Qualcomm proxy_vote.init), enforces single-entry
+# anti-crash lock + download_mode=0, stops QMI pollers & WDS 5G cleanly, syncs ext4, and triggers kernel reboot.
+
+echo off > /sys/power/autosleep 2>/dev/null || :
+echo "dummy_vote_for_reboot" > /sys/power/wake_lock 2>/dev/null || :
+echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
 
 if [ "${1:-}" = "-d" ]; then
 	shift
@@ -10,7 +15,13 @@ if [ "${1:-}" = "-d" ]; then
 	exit 0
 fi
 
+# Single-entry anti-crash lock so duplicate UI/RPC/CLI reboot calls never race QMI teardown or kernel sys_reboot
+mkdir /tmp/.u60-shutdown.lock 2>/dev/null || exit 0
+
 rm -f /data/openwrt-custom/state/poweroff_charger_once 2>/dev/null || :
+# Quiesce background QMI/Diag pollers before tearing down WDS PDU session to prevent MPSS QRTR shutdown races
+/etc/init.d/u60-modemd stop >/dev/null 2>&1 || :
+pkill -TERM -f '[u]60-qmi-diag' >/dev/null 2>&1 || :
 sync
 /etc/init.d/u60-5g stop >/dev/null 2>&1 || :
 sync

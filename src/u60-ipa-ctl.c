@@ -12,6 +12,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/ethtool.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <stdbool.h>
@@ -21,7 +23,34 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+/* Qualcomm datarmnet RTNetlink ABI (verified against owrt/src/datarmnet & librmnetctl.c) */
+#define RMNET_NL_IFLA_NUM_TX_QUEUES         31
+#define RMNET_NL_NUM_TX_QUEUES              31
+#define RMNET_IFLA_MUX_ID                   1
+#define RMNET_IFLA_FLAGS                    2
+#define RMNET_IFLA_UL_AGG_PARAMS            4
+
+/* 0x01 (DEAGG) | 0x10 (COALESCE) | 0x20 (IN_CKSUMV5) | 0x40 (EG_CKSUMV5) | 0x80000000 (UL_AGG) */
+#define RMNET_SDXPINN_VND_FLAGS             0x80000071U
+#define RMNET_UL_AGG_BYTE_COUNT             8192U
+#define RMNET_UL_AGG_PKT_COUNT              20U
+#define RMNET_UL_AGG_TIME_NS                3000000U
+#define RMNET_UL_AGG_PAGE_RECYCLE           1U
+
+struct rmnet_ifla_flags_msg {
+    uint32_t flags;
+    uint32_t mask;
+};
+
+struct rmnet_ul_agg_params_msg {
+    uint16_t byte_count;
+    uint8_t  packet_count;
+    uint8_t  features;
+    uint32_t time_limit;
+};
 
 #define RMNET_IOCTL_EXTENDED                0x000089FD
 #define RMNET_IOCTL_EXTENDED_V2             0x000089FE
@@ -294,15 +323,168 @@ static int set_netdev_features(int fd, const char *ifname,
     return rc;
 }
 
+#define NLMSG_TAIL_PTR(nlh) \
+    ((struct rtattr *)(((char *)(nlh)) + NLMSG_ALIGN((nlh)->nlmsg_len)))
+
+static int rtnl_add_attr(struct nlmsghdr *nlh, size_t maxlen, uint16_t type,
+                         const void *data, size_t alen)
+{
+    size_t len = RTA_LENGTH(alen);
+    if (NLMSG_ALIGN(nlh->nlmsg_len) + RTA_ALIGN(len) > maxlen)
+        return -1;
+    struct rtattr *rta = NLMSG_TAIL_PTR(nlh);
+    rta->rta_type = type;
+    rta->rta_len = (unsigned short)len;
+    if (alen > 0 && data)
+        memcpy(RTA_DATA(rta), data, alen);
+    nlh->nlmsg_len = NLMSG_ALIGN(nlh->nlmsg_len) + RTA_ALIGN(len);
+    return 0;
+}
+
+static struct rtattr *rtnl_nest_start(struct nlmsghdr *nlh, size_t maxlen, uint16_t type)
+{
+    struct rtattr *nest = NLMSG_TAIL_PTR(nlh);
+    if (rtnl_add_attr(nlh, maxlen, type, NULL, 0) < 0)
+        return NULL;
+    return nest;
+}
+
+static void rtnl_nest_end(struct nlmsghdr *nlh, struct rtattr *nest)
+{
+    nest->rta_len = (unsigned short)((char *)NLMSG_TAIL_PTR(nlh) - (char *)nest);
+}
+
+static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
+                                 const char *vnd_name, bool allow_create)
+{
+    unsigned int real_idx = if_nametoindex(real_dev);
+    if (real_idx == 0)
+        return -ENODEV;
+
+    unsigned int vnd_idx = if_nametoindex(vnd_name);
+    if (vnd_idx == 0 && !allow_create)
+        return 0;
+
+    int nlfd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nlfd < 0)
+        return -errno;
+
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    (void)setsockopt(nlfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_nl local_sa;
+    memset(&local_sa, 0, sizeof(local_sa));
+    local_sa.nl_family = AF_NETLINK;
+    if (bind(nlfd, (struct sockaddr *)&local_sa, sizeof(local_sa)) < 0) {
+        int err = -errno;
+        close(nlfd);
+        return err;
+    }
+
+    struct {
+        struct nlmsghdr  nlh;
+        struct ifinfomsg ifm;
+        char             buf[512];
+    } req;
+    memset(&req, 0, sizeof(req));
+
+    bool creating = (vnd_idx == 0);
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    req.nlh.nlmsg_type = RTM_NEWLINK;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+                          (creating ? (NLM_F_CREATE | NLM_F_EXCL) : 0);
+    req.nlh.nlmsg_seq = 1;
+    req.ifm.ifi_family = AF_UNSPEC;
+    req.ifm.ifi_index = creating ? 0 : (int)vnd_idx;
+
+    if (creating) {
+        uint32_t txqs = RMNET_NL_NUM_TX_QUEUES;
+        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_NL_IFLA_NUM_TX_QUEUES, &txqs, sizeof(txqs)) < 0)
+            goto nla_err;
+    }
+
+    uint32_t link_idx = real_idx;
+    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_LINK, &link_idx, sizeof(link_idx)) < 0)
+        goto nla_err;
+    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_IFNAME, vnd_name, strlen(vnd_name) + 1) < 0)
+        goto nla_err;
+
+    struct rtattr *linkinfo = rtnl_nest_start(&req.nlh, sizeof(req), IFLA_LINKINFO);
+    if (!linkinfo)
+        goto nla_err;
+    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_INFO_KIND, "rmnet", 6) < 0)
+        goto nla_err;
+
+    struct rtattr *infodata = rtnl_nest_start(&req.nlh, sizeof(req), IFLA_INFO_DATA);
+    if (!infodata)
+        goto nla_err;
+
+    if (creating) {
+        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_MUX_ID, &mux_id, sizeof(mux_id)) < 0)
+            goto nla_err;
+    }
+
+    struct rmnet_ifla_flags_msg fmsg = {
+        .flags = RMNET_SDXPINN_VND_FLAGS,
+        .mask  = 0xFFFFFFFFU,
+    };
+    if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_FLAGS, &fmsg, sizeof(fmsg)) < 0)
+        goto nla_err;
+
+    struct rmnet_ul_agg_params_msg agg = {
+        .byte_count   = RMNET_UL_AGG_BYTE_COUNT,
+        .packet_count = RMNET_UL_AGG_PKT_COUNT,
+        .features     = RMNET_UL_AGG_PAGE_RECYCLE,
+        .time_limit   = RMNET_UL_AGG_TIME_NS,
+    };
+    if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_UL_AGG_PARAMS, &agg, sizeof(agg)) < 0)
+        goto nla_err;
+
+    rtnl_nest_end(&req.nlh, infodata);
+    rtnl_nest_end(&req.nlh, linkinfo);
+
+    struct sockaddr_nl kern_sa;
+    memset(&kern_sa, 0, sizeof(kern_sa));
+    kern_sa.nl_family = AF_NETLINK;
+
+    if (sendto(nlfd, &req, req.nlh.nlmsg_len, 0,
+               (struct sockaddr *)&kern_sa, sizeof(kern_sa)) < 0) {
+        int err = -errno;
+        close(nlfd);
+        return err;
+    }
+
+    char rbuf[512];
+    ssize_t rlen = recv(nlfd, rbuf, sizeof(rbuf), 0);
+    close(nlfd);
+    if (rlen < (ssize_t)NLMSG_HDRLEN)
+        return -EIO;
+
+    struct nlmsghdr *rnh = (struct nlmsghdr *)rbuf;
+    if (rnh->nlmsg_type == NLMSG_ERROR &&
+        rlen >= (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+        struct nlmsgerr *nlerr = (struct nlmsgerr *)NLMSG_DATA(rnh);
+        return nlerr->error; /* 0 == ACK success, negative errno on failure */
+    }
+    return 0;
+
+nla_err:
+    close(nlfd);
+    return -EMSGSIZE;
+}
+
 static int cmd_offload(int fd)
 {
     /*
      * Aligns with Qualcomm SDX75 (<listitem name="sdxpinn">) netmgrd offload pipeline:
+     *   - Ensure existing rmnet_data0 has QMAPv5 UL aggregation (0x80000071 + 8KB page-recycle)
      *   - Enable IPAv5.5 MAPv5 hardware RX/TX checksums + scatter-gather so Linux unlocks GSO
      *   - Enable IPAv5.5 hardware RSC/RSB TCP+UDP coalescing (rx-gro-hw) + software GRO
      *   - Enable Linux 5.15 QUIC/HTTP3 UDP GRO forwarding across WAN, Wi-Fi 7, and USB NCM
      *   - Keep hardware TSO/USO disabled on rmnet since sdxpinn uses ulso_en=0 + kernel GSO
      */
+    (void)ensure_rmnet_vnd_rtnl("rmnet_ipa0", 1, "rmnet_data0", false);
+
     static const char *const rmnet_en[] = {
         "rx-checksum",
         "tx-checksum-ipv4",
@@ -345,7 +527,23 @@ static int cmd_offload(int fd)
 
 static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vchan)
 {
-    /* Vote IPA clock active during pipe configuration (matches netmgrd) */
+    /*
+     * 1. CRITICAL ORDERING (owrt/src/dataipa/.../rmnet_ipa.c:2841):
+     *    Enable NETIF_F_GRO_HW on rmnet_ipa0 BEFORE RMNET_IOCTL_SET_INGRESS_DATA_FORMAT_V2
+     *    so IPAv5.5 sets up the hardware IPA_CLIENT_APPS_WAN_COAL_CONS coalescing pipe!
+     */
+    (void)cmd_offload(fd);
+
+    /*
+     * 2. Native RTNetlink rmnet VND creation + QMAPv5 UL aggregation (0x80000071, 8KB/20pkts/3ms/page-recycle)
+     *    Eliminates Stock /usr/bin/rmnetcli + librmnetctl.so dependency completely.
+     */
+    int nl_rc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
+    if (nl_rc < 0 && nl_rc != -EEXIST && nl_rc != -EBUSY) {
+        fprintf(stderr, "ensure_rmnet_vnd_rtnl(%s -> %s): %s\n", ifname, vchan, strerror(-nl_rc));
+    }
+
+    /* 3. Vote IPA clock active during pipe configuration (matches netmgrd) */
     struct rmnet_ioctl_extended_s ext;
     memset(&ext, 0, sizeof(ext));
     ext.extended_ioctl = RMNET_IOCTL_SET_SLEEP_STATE;
@@ -421,12 +619,12 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
         return 1;
     }
 
-    /* Register mux channel in IPA WAN driver */
+    /* Register mux channel in IPA WAN driver (ignore EEXIST/EBUSY on warm re-init) */
     memset(&ext, 0, sizeof(ext));
     ext.extended_ioctl = RMNET_IOCTL_ADD_MUX_CHANNEL;
     ext.u.rmnet_mux_val.mux_id = mux_id;
     snprintf(ext.u.rmnet_mux_val.vchannel_name, IFNAMSIZ, "%s", vchan);
-    if (do_ext_ioctl(fd, ifname, &ext) != 0) {
+    if (do_ext_ioctl(fd, ifname, &ext) != 0 && errno != EEXIST && errno != EBUSY && errno != EPERM) {
         perror("RMNET_IOCTL_ADD_MUX_CHANNEL");
         return 1;
     }
@@ -444,6 +642,7 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     ext.u.data = 1;
     (void)do_ext_ioctl(fd, ifname, &ext);
 
+    /* Apply netdev features onto newly created rmnet_data0 as well */
     (void)cmd_offload(fd);
 
     printf("ipa_init_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
@@ -453,8 +652,8 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s offload\n",
-                argv[0], argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s offload\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -474,6 +673,12 @@ int main(int argc, char **argv)
         uint32_t mux_id = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 0) : 1;
         const char *vchan = (argc >= 5) ? argv[4] : "rmnet_data0";
         rc = cmd_init(fd, ifname, mux_id, vchan);
+    } else if (strcmp(sub, "vnd") == 0) {
+        uint32_t mux_id = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 0) : 1;
+        const char *vchan = (argc >= 5) ? argv[4] : "rmnet_data0";
+        int nrc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
+        (void)cmd_offload(fd);
+        rc = (nrc < 0 && nrc != -EEXIST && nrc != -EBUSY) ? 1 : 0;
     } else if (strcmp(sub, "offload") == 0) {
         rc = cmd_offload(fd);
     } else {

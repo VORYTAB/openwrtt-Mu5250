@@ -103,7 +103,9 @@ return baseclass.extend({
 			[ 'Wi-Fi 7 无线网络', (wifiBadges.length ? wifiBadges.join(' + ') : '未启用') + ' · 国家码 ' + (wf.country_code || 'US') + ' · 接入终端 ' + ((wf.clients || []).length) + ' 台' ],
 			[ 'OpenClash 透明代理', (prx.running ? '运行中 (' + (prx.mode || 'rule').toUpperCase() + ' 模式)' : '未运行') + ' · 面板端口 :' + (prx.cn_port || 9999) ],
 			[ '电源 · 功耗 · 温度', (p.battery_pct != null ? p.battery_pct + '%' : '--') +
-				' (' + pModeStr + ' · ' + (p.voltage_mv || 0) + ' mV / ' + (p.power_w || 0) + ' W) · ' +
+				' (' + pModeStr + ' · ' + (p.voltage_mv || 0) + ' mV / ' + (p.power_w || 0) + ' W' +
+				(p.soh_pct != null ? ' · 健康度 ' + p.soh_pct + '%' : '') +
+				(p.cycle_count != null ? ' / 循环 ' + p.cycle_count + ' 次' : '') + ') · ' +
 				'CPU ' + (p.temp_cpu_c || '--') + ' °C / 基带 ' + (p.temp_mdm_c || '--') + ' °C / 电池 ' + (p.temp_bat_c || '--') + ' °C' ]
 		];
 

@@ -17,6 +17,7 @@
 				"/data/openwrt-custom/state/themes/index.json": [ "read" ],
 				"/data/openwrt-custom/state/dashboard.json": [ "read" ],
 				"/usr/bin/u60-ctl": [ "exec" ],
+				"/usr/sbin/u60-sim": [ "exec" ],
 				"/usr/libexec/u60-voiced": [ "exec" ],
 				"/usr/sbin/u60-wifi-mgr": [ "exec" ],
 				"/usr/sbin/u60-bark": [ "exec" ]
@@ -37,6 +38,7 @@
 				"/tmp/.u60-theme-req.json": [ "write" ],
 				"/tmp/.u60-theme-wp.ppm": [ "write" ],
 				"/usr/bin/u60-ctl": [ "exec" ],
+				"/usr/sbin/u60-sim": [ "exec" ],
 				"/usr/libexec/u60-voiced": [ "exec" ],
 				"/usr/sbin/u60-wifi-mgr": [ "exec" ],
 				"/usr/sbin/u60-bark": [ "exec" ]

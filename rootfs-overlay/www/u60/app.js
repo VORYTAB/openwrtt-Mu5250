@@ -1148,7 +1148,27 @@
       const initPci = cl.nr_locked ? cl.nr_pci : (cl.lte_locked ? cl.lte_pci : (m.pci ?? ''));
       const defScs = cl.nr_locked ? Number(cl.nr_scs || 30) : ((Number(initArfcn) >= 100000 && Number(initArfcn) < 460000) ? 15 : 30);
 
-      main.innerHTML = segHtml + `
+      const hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
+      const hasExtSim = (m.has_external_sim != null) ? !!m.has_external_sim : (st.has_external_sim !== false);
+      const curSim = m.current_sim || st.current_sim || 'external';
+      const dualSimCardHtml = hasIntSim ? `
+        <section class="card">
+          <div class="row-between" style="margin-bottom:10px;">
+            <h3 class="sec-title" style="margin:0;">双卡数据切换</h3>
+            <span class="muted" style="font-size:11.5px;">切换后自动重拨生效</span>
+          </div>
+          <div class="grid-2">
+            <button class="${curSim !== 'internal' ? 'btn-primary' : 'btn-soft'} sim-slot-btn" data-slot="external" ${!hasExtSim ? 'disabled style="opacity:0.55;"' : ''}>
+              外插实体卡${!hasExtSim ? ' (未插卡)' : (curSim !== 'internal' ? ' · 当前' : '')}
+            </button>
+            <button class="${curSim === 'internal' ? 'btn-primary' : 'btn-soft'} sim-slot-btn" data-slot="internal">
+              内置贴片卡${curSim === 'internal' ? ' · 当前' : ''}
+            </button>
+          </div>
+        </section>
+      ` : '';
+
+      main.innerHTML = segHtml + dualSimCardHtml + `
         <section class="card">
           <div class="row-between" style="margin-bottom:10px;">
             <h3 class="sec-title" style="margin:0;">首选网络制式</h3>
@@ -1215,6 +1235,23 @@
 
       document.querySelectorAll('.band-chip').forEach(ch => {
         ch.onclick = () => ch.classList.toggle('on');
+      });
+      document.querySelectorAll('.sim-slot-btn').forEach(b => {
+        b.onclick = async () => {
+          const slot = b.dataset.slot;
+          if (!slot || slot === curSim) return;
+          if (st.airplane_mode) return toast('请先关闭飞行模式再切换数据卡');
+          const lbl = (slot === 'internal') ? '内置贴片卡' : '外插实体卡';
+          if (!confirm(`确认切换数据卡至「${lbl}」？蜂窝网络将短暂重连。`)) return;
+          toast(`正在切换至${lbl}并自动重拨...`);
+          const r = await api('set_sim', { slot });
+          if (r && r.ok) {
+            toast(`已切换至${lbl}，正在等待网络注册...`);
+            setTimeout(async () => { await pollStatus(true); renderCell(); }, 3200);
+          } else {
+            toast('切换失败: ' + ((r && r.error) || '未知错误'));
+          }
+        };
       });
       document.querySelectorAll('.mode-btn').forEach(b => {
         b.onclick = async () => {
@@ -2776,6 +2813,10 @@
             : (rcm === 1
                 ? '为外部设备供电，同时提供 USB 有线网络共享'
                 : '仅受电并提供 USB 有线网络，不对外供电')}
+        </div>
+        <div class="row-between" style="margin-bottom:10px;">
+          <span>电池健康度 / 循环次数</span>
+          <b style="font-size:13px;">${p.soh_pct ?? 100}% · ${p.cycle_count ?? 0} 次</b>
         </div>
         <div class="row-between">
           <span>旁路直供</span>

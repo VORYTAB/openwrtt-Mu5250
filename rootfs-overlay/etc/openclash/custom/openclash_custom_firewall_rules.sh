@@ -255,7 +255,14 @@ if nft list chain inet fw4 openclash_mangle_output_v6 >/dev/null 2>&1; then
    fi
 fi
 
-# 7. Auto-sync GLOBAL selector on OpenClash startup so Global mode works immediately even from Zashboard/LuCI
+# 7. Flush Qualcomm SFE fastpath connection cache cleanly (syncs stats to nf_conntrack with 0 TCP resets)
+#    so mode transitions (direct <-> rule <-> global) immediately honor updated mangle TPROXY rules!
+if [ -d /sys/module/shortcut_fe_cm ] && [ -x /proc/1/root/sbin/rmmod ] && [ -f /proc/1/root/lib/modules/shortcut_fe/shortcut-fe-cm.ko ]; then
+   chroot /proc/1/root /sbin/rmmod shortcut_fe_cm >/dev/null 2>&1 && \
+      chroot /proc/1/root /sbin/insmod /lib/modules/shortcut_fe/shortcut-fe-cm.ko >/dev/null 2>&1 || true
+fi
+
+# 8. Auto-sync GLOBAL selector on OpenClash startup so Global mode works immediately even from Zashboard/LuCI
 if [ "$NO_SYNC" != "--no-sync" ] && [ -x /usr/bin/u60-ctl ]; then
    (/usr/bin/u60-ctl oc-sync-global >/dev/null 2>&1) &
 fi

@@ -18,7 +18,14 @@ done
 ip link set dev "$IFACE" down 2>/dev/null || :
 ip link set dev "$IFACE" nomaster 2>/dev/null || :
 ip -4 addr flush dev "$IFACE" 2>/dev/null || :
+ip -6 addr flush dev "$IFACE" scope global 2>/dev/null || :
+ip -6 route flush dev "$IFACE" 2>/dev/null || :
 iw dev "$IFACE" set type managed 2>/dev/null || :
+# Accept upstream IPv6 Router Advertisements (SLAAC + default route) on STA wlan0 even when forwarding=1
+sysctl -qw "net.ipv6.conf.${IFACE}.disable_ipv6=0" \
+           "net.ipv6.conf.${IFACE}.accept_ra=2" \
+           "net.ipv6.conf.${IFACE}.accept_ra_defrtr=1" \
+           "net.ipv6.conf.${IFACE}.accept_ra_pinfo=1" 2>/dev/null || :
 sleep 1
 ip link set dev "$IFACE" up 2>/dev/null || :
 

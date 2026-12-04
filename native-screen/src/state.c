@@ -284,6 +284,10 @@ void state_init(u60_state_t *s)
     snprintf(s->operator_zh, sizeof(s->operator_zh), "中国移动");
     snprintf(s->operator_short, sizeof(s->operator_short), "移动");
     snprintf(s->sim_state, sizeof(s->sim_state), "ready");
+    snprintf(s->sim_session, sizeof(s->sim_session), "external");
+    snprintf(s->current_sim, sizeof(s->current_sim), "external");
+    s->has_external_sim = 1;
+    s->has_internal_sim = 0;
     snprintf(s->rat, sizeof(s->rat), "5G SA");
     snprintf(s->band, sizeof(s->band), "n28");
     snprintf(s->mode_pref, sizeof(s->mode_pref), "auto");
@@ -369,6 +373,7 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->st_sel_pend_until)) return 1;
     if (ms_before(now_ms, s->traf_pend_until)) return 1;
     if (ms_before(now_ms, s->cell_lock_pend_until)) return 1;
+    if (ms_before(now_ms, s->sim_pend_until)) return 1;
     if (ms_before(now_ms, s->mdm_pend_until)) return 1;
     if (ms_before(now_ms, s->band_pend_until)) return 1;
     if (ms_before(now_ms, s->plmn_reg_pend_until)) return 1;
@@ -870,6 +875,27 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         json_get(js, "spn", s->spn, sizeof(s->spn));
         json_get(js, "plmn_name", s->plmn_name, sizeof(s->plmn_name));
         json_get(js, "sim_state", s->sim_state, sizeof(s->sim_state));
+        json_get(js, "sim_session", s->sim_session, sizeof(s->sim_session));
+        if (json_get(js, "has_external_sim", v, sizeof(v)))
+            s->has_external_sim = (!strcmp(v, "true") || !strcmp(v, "1"));
+        if (json_get(js, "has_internal_sim", v, sizeof(v)))
+            s->has_internal_sim = (!strcmp(v, "true") || !strcmp(v, "1"));
+        {
+            char live_cs[16] = "";
+            json_get(js, "current_sim", live_cs, sizeof(live_cs));
+            if (ms_before(now_ms, s->sim_pend_until)) {
+                if ((now_ms - s->sim_cmd_ms) >= 2200 && live_cs[0] && !strcmp(live_cs, s->sim_pend_slot)) {
+                    s->sim_pend_until = 0;
+                    snprintf(s->current_sim, sizeof(s->current_sim), "%s", live_cs);
+                } else if (s->sim_pend_slot[0]) {
+                    snprintf(s->current_sim, sizeof(s->current_sim), "%s", s->sim_pend_slot);
+                }
+            } else {
+                s->sim_pend_until = 0;
+                if (live_cs[0])
+                    snprintf(s->current_sim, sizeof(s->current_sim), "%s", live_cs);
+            }
+        }
         if (json_get(js, "roaming", v, sizeof(v))) s->roaming = !strcmp(v, "true");
         json_get(js, "rat", s->rat, sizeof(s->rat));
         json_get(js, "band", s->band, sizeof(s->band));
@@ -1217,6 +1243,10 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             s->current_ma     = (int)json_get_int(sec, "current_ma", 0);
             s->usb_voltage_mv = (int)json_get_int(sec, "usb_voltage_mv", 0);
             s->usb_current_ma = (int)json_get_int(sec, "usb_current_ma", 0);
+            int j_soh = (int)json_get_int(sec, "soh_pct", -1);
+            if (j_soh > 0 && j_soh <= 100) s->bat_health_pct = j_soh;
+            int j_cyc = (int)json_get_int(sec, "cycle_count", -1);
+            if (j_cyc >= 0) s->bat_cycles = j_cyc;
             if (json_get(sec, "usb_power_w", v, sizeof(v))) s->usb_power_w = atof(v);
             if (json_get(sec, "bat_power_w", v, sizeof(v))) s->bat_power_w = atof(v);
             if (json_get(sec, "otg_power_w", v, sizeof(v))) s->otg_power_w = atof(v);
@@ -1337,19 +1367,33 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         }
     }
 
-    /* Extra battery health & cycle count from kernel sysfs */
-    long cf = read_sysfs_long("/sys/class/power_supply/battery/charge_full", 0);
-    long cd = read_sysfs_long("/sys/class/power_supply/battery/charge_full_design", 0);
-    if (cf >= 5000000)
-        s->bat_cap_mah = (int)(cf / 1000);
-    else if (cd >= 5000000)
-        s->bat_cap_mah = (int)(cd / 1000);
-    if (cf > 0 && cd > 0) {
-        int hp = (int)((cf * 100) / cd);
-        if (hp > 100) hp = 100;
-        s->bat_health_pct = hp;
+    /* Extra battery health (SOH) & real ZTE cycle count:
+     * Seed once from sysfs at startup; subsequent updates arrive via /tmp/u60-state.json (every 10 min)
+     * so zte_battery_show_charging_cycles_record() never spams KERN_INFO into dmesg on 1s UI ticks! */
+    static int s_bat_meta_seeded = 0;
+    if (!s_bat_meta_seeded) {
+        s_bat_meta_seeded = 1;
+        long cf = read_sysfs_long("/sys/class/power_supply/battery/charge_full", 0);
+        long cd = read_sysfs_long("/sys/class/power_supply/battery/charge_full_design", 0);
+        if (cf >= 5000000)
+            s->bat_cap_mah = (int)(cf / 1000);
+        else if (cd >= 5000000)
+            s->bat_cap_mah = (int)(cd / 1000);
+        long qcom_soh = read_sysfs_long("/sys/class/qcom-battery/soh", -1);
+        if (qcom_soh > 0 && qcom_soh <= 100) {
+            s->bat_health_pct = (int)qcom_soh;
+        } else if (cf > 0 && cd > 0) {
+            int hp = (int)((cf * 100) / cd);
+            if (hp > 100) hp = 100;
+            if (hp < 1) hp = 1;
+            s->bat_health_pct = hp;
+        }
+        long zte_cyc = read_sysfs_long("/sys/class/power/zte_power/battery_zte/charging_cycles_record", -1);
+        if (zte_cyc >= 0)
+            s->bat_cycles = (int)zte_cyc;
+        else
+            s->bat_cycles = (int)read_sysfs_long("/sys/class/power_supply/battery/cycle_count", 0);
     }
-    s->bat_cycles  = (int)read_sysfs_long("/sys/class/power_supply/battery/cycle_count", 0);
     s->chg_suspend = (read_sysfs_long("/sys/class/power_supply/battery/charge_control_limit", 0) > 0);
 #ifdef __linux__
     {
@@ -2080,6 +2124,24 @@ void state_act_mobile_reconnect(u60_state_t *s, uint32_t now_ms)
     s->data_cmd_ms = now_ms;
     s->reconn_pend_until = ms_deadline(now_ms, 6500);
     run_bg("rm -f /data/openwrt-custom/state/mobile-data.disabled; /etc/init.d/u60-5g restart");
+}
+
+void state_act_sim_switch(u60_state_t *s, const char *slot, uint32_t now_ms)
+{
+    if (!s || !slot) return;
+    const char *tgt = (!strcmp(slot, "internal")) ? "internal" : "external";
+    snprintf(s->sim_pend_slot, sizeof(s->sim_pend_slot), "%s", tgt);
+    snprintf(s->current_sim, sizeof(s->current_sim), "%s", tgt);
+    s->sim_cmd_ms = now_ms;
+    s->sim_pend_until = ms_deadline(now_ms, 9500);
+    s->rx_bps = 0;
+    s->tx_bps = 0;
+    s->wan_ipv4[0] = '\0';
+    s->wan_ipv6[0] = '\0';
+    s->wan_up = 0;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl set-sim %s", tgt);
+    run_bg(cmd);
 }
 
 void state_act_speedtest_toggle(u60_state_t *s, uint32_t now_ms)

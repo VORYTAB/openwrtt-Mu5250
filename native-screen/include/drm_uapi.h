@@ -31,6 +31,8 @@
 #endif
 
 #define DRM_IOCTL_BASE 'd'
+#define DRM_IO(nr) \
+    DRM_IOC(0U, DRM_IOCTL_BASE, nr, 0U)
 #define DRM_IOWR(nr, type) \
     DRM_IOC(DRM_IOC_DIR_READ | DRM_IOC_DIR_WRITE, DRM_IOCTL_BASE, nr, sizeof(type))
 
@@ -148,6 +150,8 @@ struct drm_mode_fb_dirty_cmd {
     uint64_t clips_ptr;
 };
 
+#define DRM_IOCTL_SET_MASTER        DRM_IO(0x1e)
+#define DRM_IOCTL_DROP_MASTER       DRM_IO(0x1f)
 #define DRM_IOCTL_MODE_GETRESOURCES DRM_IOWR(0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETCRTC      DRM_IOWR(0xA1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC      DRM_IOWR(0xA2, struct drm_mode_crtc)

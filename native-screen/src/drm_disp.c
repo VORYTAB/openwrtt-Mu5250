@@ -152,7 +152,7 @@ static void fill_fallback_mode(struct drm_mode_modeinfo *m, int w, int h)
     snprintf(m->name, sizeof(m->name), "%dx%d", w, h);
 }
 
-int drm_disp_init(drm_disp_t *d)
+int drm_disp_open_alloc(drm_disp_t *d)
 {
     memset(d, 0, sizeof(*d));
 
@@ -161,6 +161,7 @@ int drm_disp_init(drm_disp_t *d)
         fprintf(stderr, "drm: open %s failed: %s\n", DEVUI_DRM_CARD, strerror(errno));
         return -1;
     }
+    (void)xioctl(d->fd, DRM_IOCTL_SET_MASTER, NULL);
 
     struct drm_mode_modeinfo mode;
     uint32_t connector_id = 0, crtc_id = 0;
@@ -176,12 +177,21 @@ int drm_disp_init(drm_disp_t *d)
                 connector_id, crtc_id, mode.hdisplay, mode.vdisplay);
     }
 
+    struct drm_mode_crtc cur_crtc;
+    memset(&cur_crtc, 0, sizeof(cur_crtc));
+    cur_crtc.crtc_id = crtc_id;
+    if (xioctl(d->fd, DRM_IOCTL_MODE_GETCRTC, &cur_crtc) == 0 &&
+        cur_crtc.mode_valid && cur_crtc.fb_id != 0) {
+        d->was_active = 1;
+    }
+
     d->connector_id = connector_id;
     d->crtc_id      = crtc_id;
     d->width        = mode.hdisplay;
     d->height       = mode.vdisplay;
     d->mode         = mode;
     d->crtc_active  = 0;
+    d->fb_epoch     = 1;
 
     /* Allocate a 16bpp (RGB565) dumb buffer. */
     struct drm_mode_create_dumb dumb;
@@ -227,29 +237,67 @@ int drm_disp_init(drm_disp_t *d)
     }
     d->fb = (uint16_t *)addr;
     memset(d->fb, 0, dumb.size);
-
-    /* Scan out our framebuffer on the chosen crtc + connector. */
-    struct drm_mode_crtc set;
-    memset(&set, 0, sizeof(set));
-    uint32_t conn = connector_id;
-    set.set_connectors_ptr = (uint64_t)(uintptr_t)&conn;
-    set.count_connectors   = 1;
-    set.crtc_id            = crtc_id;
-    set.fb_id              = d->fb_id;
-    set.mode_valid         = 1;
-    set.mode               = mode;
-    if (xioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) {
-        fprintf(stderr, "drm: SETCRTC failed: %s\n", strerror(errno));
-        goto fail;
-    }
-    d->crtc_active = 1;
-
-    drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
     return 0;
 
 fail:
     drm_disp_close(d);
     return -1;
+}
+
+int drm_disp_activate(drm_disp_t *d)
+{
+    if (!d || d->fd < 0 || !d->fb)
+        return -1;
+
+    struct drm_mode_crtc set;
+    uint32_t conn = d->connector_id;
+    int rc = -1;
+
+    /* Retry briefly if previous owner (u60-bootsplash) is in the middle of DROP_MASTER */
+    for (int tries = 0; tries < 15; tries++) {
+        (void)xioctl(d->fd, DRM_IOCTL_SET_MASTER, NULL);
+        memset(&set, 0, sizeof(set));
+        set.set_connectors_ptr = (uint64_t)(uintptr_t)&conn;
+        set.count_connectors   = 1;
+        set.crtc_id            = d->crtc_id;
+        set.fb_id              = d->fb_id;
+        set.mode_valid         = 1;
+        set.mode               = d->mode;
+        if (xioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0) {
+            rc = 0;
+            break;
+        }
+        if (errno != EACCES && errno != EBUSY)
+            break;
+        usleep(25000);
+    }
+    if (rc < 0) {
+        fprintf(stderr, "drm: SETCRTC failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    d->crtc_active = 1;
+    d->fb_epoch++;
+    if (d->fb_epoch == 0) d->fb_epoch = 1;
+    drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+    return 0;
+}
+
+void drm_disp_drop_master(drm_disp_t *d)
+{
+    if (d && d->fd >= 0)
+        (void)xioctl(d->fd, DRM_IOCTL_DROP_MASTER, NULL);
+}
+
+int drm_disp_init(drm_disp_t *d)
+{
+    if (drm_disp_open_alloc(d) != 0)
+        return -1;
+    if (drm_disp_activate(d) != 0) {
+        drm_disp_close(d);
+        return -1;
+    }
+    return 0;
 }
 
 void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2)
@@ -283,6 +331,8 @@ void drm_disp_blank(drm_disp_t *d)
     if (!d || !d->fb || !d->map_size)
         return;
     memset(d->fb, 0, (size_t)d->map_size);
+    d->fb_epoch++;
+    if (d->fb_epoch == 0) d->fb_epoch = 1;
     drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
 }
 
@@ -295,6 +345,8 @@ void drm_disp_suspend(drm_disp_t *d)
         if (d->crtc_active)
             drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
     }
+    d->fb_epoch++;
+    if (d->fb_epoch == 0) d->fb_epoch = 1;
     if (d->crtc_active) {
         struct drm_mode_crtc off;
         memset(&off, 0, sizeof(off));
@@ -319,6 +371,8 @@ void drm_disp_resume(drm_disp_t *d)
     set.mode               = d->mode;
     if (xioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0) {
         d->crtc_active = 1;
+        d->fb_epoch++;
+        if (d->fb_epoch == 0) d->fb_epoch = 1;
         drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
     }
 }

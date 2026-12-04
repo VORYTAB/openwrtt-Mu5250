@@ -30,7 +30,7 @@
 	},
 
 	"admin/modem/locks": {
-		"title": "网络制式与频段",
+		"title": "双卡网络与频段",
 		"order": 3,
 		"action": {
 			"type": "view",

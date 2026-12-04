@@ -649,6 +649,27 @@ if (cmd == 'status') {
 		spawn_detached('/usr/libexec/u60-nbr-sweep.sh', '/tmp/u60-nbr-sweep.log');
 	}
 	print('{"ok":true,"sweeping":true}\n');
+} else if (cmd == 'set-sim') {
+	let slot = lc(trim('' + (ARGV[1] || '')));
+	if (slot != 'external' && slot != 'internal') {
+		print('{"ok":false,"error":"invalid_sim_slot"}\n');
+		exit(1);
+	}
+	if (fs.access('/data/openwrt-custom/state/airplane-mode.enabled')) {
+		print('{"ok":false,"error":"请先关闭飞行模式再切换 SIM 卡"}\n');
+		exit(1);
+	}
+	let out = sh(`/usr/sbin/u60-sim set '${slot}'`);
+	if (out != slot) {
+		print(sprintf('%J\n', { ok: false, slot, error: '目标 SIM 卡未在位或基带拒绝切换' }));
+		exit(1);
+	}
+	fs.mkdir('/data/openwrt-custom/state');
+	fs.writefile('/data/openwrt-custom/state/sim-pref.tmp', slot + '\n');
+	fs.rename('/data/openwrt-custom/state/sim-pref.tmp', '/data/openwrt-custom/state/sim-pref');
+	trigger_slow_refresh();
+	spawn_detached(`sleep 1; echo 1 > /tmp/.u60-force-slow`, '/tmp/u60-sim-switch.log');
+	print(sprintf('%J\n', { ok: true, slot }));
 } else if (cmd == 'set-mode') {
 	let m = replace(ARGV[1] || '5g_4g', /[^a-z0-9_]/g, '');
 	let ls = read_lock_state();

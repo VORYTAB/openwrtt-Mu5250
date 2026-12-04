@@ -2,17 +2,50 @@
 'require view';
 'require dom';
 'require fs';
+'require poll';
 'require ui';
 
 var LTE_BANDS = [ 1, 3, 5, 7, 8, 20, 28, 34, 38, 39, 40, 41 ];
 var NR_BANDS  = [ 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 ];
+
+/* Use <div> / <span> instead of <button> or <h3> on custom cards & pills
+ * so Argon Theme's global `button { height: ... }` and `.cbi-map h3` rules never clip or distort layout. */
+var LOCKS_CSS = [
+	'.u60-lk-body { display:flex; flex-direction:column; gap:16px; }',
+	'.u60-lk-hero { padding:18px 22px; border-radius:14px; background:linear-gradient(135deg, rgba(79,70,229,0.13), rgba(14,165,233,0.10)); border:1px solid rgba(99,102,241,0.26); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
+	'.u60-lk-sec { margin:0 !important; padding:20px 22px !important; border-radius:14px !important; display:flex; flex-direction:column; gap:14px; }',
+	'.u60-lk-sec-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-bottom:10px; border-bottom:1px solid rgba(148,163,184,0.18); }',
+	'.u60-lk-sec-title { font-size:16px; font-weight:700; line-height:1.35; display:flex; align-items:center; gap:8px; }',
+	'.u60-lk-sub { margin:0; font-size:12.5px; opacity:0.72; line-height:1.5; }',
+	'.u60-sim-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(250px, 1fr)); gap:12px; }',
+	'.u60-sim-card { box-sizing:border-box; padding:14px 18px; border-radius:12px; border:1.5px solid rgba(148,163,184,0.28); background:rgba(148,163,184,0.05); cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:12px; transition:all 0.18s ease; user-select:none; }',
+	'.u60-sim-card:hover { border-color:rgba(59,130,246,0.65); transform:translateY(-1px); }',
+	'.u60-sim-card.is-active { border-color:#3b82f6; background:linear-gradient(135deg, rgba(59,130,246,0.16), rgba(14,165,233,0.08)); box-shadow:0 4px 14px rgba(37,99,235,0.12); }',
+	'.u60-sim-card.is-disabled { opacity:0.52; cursor:not-allowed; pointer-events:none; }',
+	'.u60-mode-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }',
+	'.u60-mode-card { box-sizing:border-box; padding:14px 16px; border-radius:12px; border:1.5px solid rgba(148,163,184,0.26); background:rgba(148,163,184,0.05); cursor:pointer; display:flex; flex-direction:column; justify-content:space-between; gap:6px; min-height:74px; transition:all 0.18s ease; user-select:none; }',
+	'.u60-mode-card:hover { border-color:rgba(59,130,246,0.6); background:rgba(59,130,246,0.06); transform:translateY(-1px); }',
+	'.u60-mode-card.is-active { border-color:#3b82f6; background:linear-gradient(135deg, rgba(59,130,246,0.16), rgba(37,99,235,0.07)); box-shadow:0 4px 12px rgba(37,99,235,0.12); }',
+	'.u60-band-group { display:flex; flex-wrap:wrap; gap:8px; }',
+	'.u60-band-pill { box-sizing:border-box; display:inline-flex; align-items:center; gap:6px; padding:6px 14px; border-radius:999px; border:1.5px solid rgba(148,163,184,0.38); background:rgba(148,163,184,0.06); font-size:13px; font-weight:700; line-height:1.3; cursor:pointer; user-select:none; opacity:0.65; transition:all 0.15s ease; }',
+	'.u60-band-pill:hover { opacity:0.95; border-color:#3b82f6; }',
+	'.u60-band-pill.is-on { opacity:1; border-color:#2563eb; background:#2563eb; color:#ffffff !important; box-shadow:0 2px 6px rgba(37,99,235,0.22); }',
+	'.u60-band-dot { width:7px; height:7px; border-radius:50%; background:rgba(148,163,184,0.55); flex-shrink:0; transition:all 0.15s ease; }',
+	'.u60-band-pill.is-on .u60-band-dot { background:rgba(255,255,255,0.88); }',
+	'.u60-band-pill.is-camped.is-on { border-color:#059669; background:#059669; box-shadow:0 2px 8px rgba(16,185,129,0.28); }',
+	'.u60-band-pill.is-camped .u60-band-dot { background:#a7f3d0; box-shadow:0 0 0 3px rgba(255,255,255,0.28); }',
+	'.u60-carrier-chip { display:inline-flex; align-items:center; gap:5px; padding:5px 12px; border-radius:999px; font-size:12px; font-weight:600; line-height:1.3; border:1px solid rgba(59,130,246,0.38); background:rgba(59,130,246,0.10); cursor:pointer; user-select:none; transition:all 0.15s ease; }',
+	'.u60-carrier-chip:hover { background:rgba(59,130,246,0.20); border-color:#3b82f6; }',
+	'.u60-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:14px; align-items:end; }',
+	'.u60-lock-alert { padding:10px 14px; border-radius:10px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.42); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; }'
+].join('\n');
 
 function toastInfo(msg) {
 	try {
 		var note = ui.addNotification(null, E('p', msg), 'info');
 		window.setTimeout(function() {
 			if (note && note.parentNode) note.parentNode.removeChild(note);
-		}, 2000);
+		}, 2400);
 		return note;
 	} catch (e) {
 		return null;
@@ -27,7 +60,39 @@ function parseBandNums(str, prefixRegex) {
 		if (m) set[Number(m[1])] = true;
 		else if (/^\d+$/.test(tok)) set[Number(tok)] = true;
 	});
+	str.split(/[^0-9]+/).forEach(function(n) {
+		if (n) set[Number(n)] = true;
+	});
 	return set;
+}
+
+function parseCampedBands(m) {
+	var nr = {}, lte = {};
+	var addTok = function(bStr, ratHint) {
+		if (!bStr) return;
+		String(bStr).split(/[+,\s/]+/).forEach(function(part) {
+			var s = part.trim();
+			if (!s) return;
+			var mn = s.match(/^[nN](\d+)/);
+			var mb = s.match(/^[bB](\d+)/);
+			if (mn) { nr[Number(mn[1])] = true; return; }
+			if (mb) { lte[Number(mb[1])] = true; return; }
+			var num = parseInt(s.replace(/[^0-9]/g, ''), 10);
+			if (num > 0) {
+				if (String(ratHint || '').toUpperCase().indexOf('5G') >= 0 || String(ratHint || '').toUpperCase().indexOf('NR') >= 0)
+					nr[num] = true;
+				else
+					lte[num] = true;
+			}
+		});
+	};
+	addTok(m.band, m.rat);
+	if (Array.isArray(m.carriers)) {
+		m.carriers.forEach(function(cc) {
+			if (cc && cc.band) addTok(cc.band, cc.rat);
+		});
+	}
+	return { nr: nr, lte: lte };
 }
 
 function inferBandByRatArfcn(rat, arfcn) {
@@ -64,233 +129,566 @@ function inferBandByRatArfcn(rat, arfcn) {
 }
 
 return view.extend({
-	load: function() {
+	simPending: false,
+	simTarget: '',
+
+	fetchState: function() {
 		return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 			try { return JSON.parse(raw || '{}'); }
 			catch (e) { return {}; }
 		});
 	},
 
+	load: function() {
+		return this.fetchState();
+	},
+
+	buildHeroContent: function(st) {
+		var self = this;
+		var m = st.modem || {};
+		var cl = m.cell_lock || {};
+		var airMode = !!st.airplane_mode;
+		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
+		var curSim = m.current_sim || st.current_sim || 'external';
+		var rsrp = Number(m.rsrp != null ? m.rsrp : -110);
+		var ratCol = airMode ? '#f59e0b' : (!m.registered ? '#64748b' : ((rsrp >= -85) ? '#10b981' : ((rsrp >= -100) ? '#3b82f6' : '#f59e0b')));
+
+		var badges = [
+			E('span', {
+				'style': 'padding:4px 12px;border-radius:999px;font-weight:700;font-size:12.5px;color:#fff;background:' + ratCol
+			}, [ airMode ? '飞行模式' : (m.rat || '5G') ]),
+			E('span', { 'style': 'font-size:20px;font-weight:800;' }, [
+				airMode ? '蜂窝射频已关闭' : (m.operator_zh || '搜索网络中')
+			])
+		];
+
+		if (hasIntSim) {
+			var simTxt = self.simPending
+				? ('正在切换至' + (self.simTarget === 'internal' ? '内置贴片卡' : '外插实体卡') + '…')
+				: (curSim === 'internal' ? '当前数据卡：内置贴片卡' : '当前数据卡：外插实体卡');
+			badges.push(E('span', {
+				'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(59,130,246,0.16);border:1px solid rgba(59,130,246,0.4);'
+			}, [ simTxt ]));
+		}
+		if (cl.nr_locked || cl.lte_locked) {
+			badges.push(E('span', {
+				'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#f59e0b;color:#fff;'
+			}, [ cl.nr_locked ? ('已锁 NR PCI ' + cl.nr_pci) : ('已锁 LTE PCI ' + cl.lte_pci) ]));
+		}
+
+		return [
+			E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
+				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, badges),
+				E('div', { 'style': 'font-size:13px;opacity:0.84;' }, [
+					'主载波 ', E('b', {}, [ airMode ? '--' : (m.band || '--') ]),
+					' · 聚合带宽 ', E('b', {}, [ airMode ? '--' : ((m.bandwidth_mhz || 0) + ' MHz') ]),
+					' · PCI ', E('b', {}, [ (!airMode && m.registered && m.pci != null) ? String(m.pci) : '--' ]),
+					' · ARFCN ', E('b', {}, [ (!airMode && m.registered && m.arfcn != null) ? String(m.arfcn) : '--' ]),
+					(m.rsrp != null && !airMode && m.registered)
+						? E('span', {}, [ ' · RSRP ', E('b', {}, [ m.rsrp + ' dBm' ]), ' / SINR ', E('b', {}, [ (m.sinr != null ? m.sinr : '--') + ' dB' ]) ])
+						: ''
+				])
+			]),
+			E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-reset',
+				'click': function() {
+					ui.showModal('恢复默认全频段并解除小区锁定？', [
+						E('p', {}, [ '该操作将清除所有 LTE / 5G 物理小区锁定规则，并将 4G / 5G SA / 5G NSA 频段掩码恢复为出厂默认全频段配置。' ]),
+						E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
+							E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '取消' ]),
+							E('button', {
+								'class': 'btn cbi-button-action important',
+								'click': function() {
+									ui.hideModal();
+									toastInfo('正在恢复默认全频段并解除全部小区锁定...');
+									return fs.exec('/usr/bin/u60-ctl', [ 'reset-locks' ]).then(function() {
+										toastInfo('已恢复默认全频段并解除全部小区锁定，正在刷新驻留状态...');
+										window.setTimeout(function() {
+											fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() {
+												self.refreshAllFromState(true);
+											});
+										}, 3500);
+									});
+								}
+							}, [ '确认恢复' ])
+						])
+					]);
+				}
+			}, [ '恢复默认全频段并解锁小区' ])
+		];
+	},
+
+	buildSimSectionContent: function(st) {
+		var self = this;
+		var m = st.modem || {};
+		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
+		if (!hasIntSim) return null;
+
+		var hasExtSim = (m.has_external_sim != null) ? !!m.has_external_sim : (st.has_external_sim !== false);
+		var curSim = self.simPending ? self.simTarget : (m.current_sim || st.current_sim || 'external');
+		var airMode = !!st.airplane_mode;
+		var iccidTail = (m.iccid && m.iccid.length >= 6) ? ('尾号 ' + m.iccid.slice(-6)) : '';
+
+		var slots = [
+			{
+				key: 'external',
+				title: '外插实体卡',
+				sub: !hasExtSim
+					? '物理卡槽 1 · 未检测到外插卡'
+					: (curSim === 'external'
+						? ('物理卡槽 1 · ' + (m.operator_zh || '当前数据卡') + (iccidTail ? ' · ' + iccidTail : ''))
+						: '物理卡槽 1 · 已在位，点击切换为主数据卡'),
+				avail: hasExtSim
+			},
+			{
+				key: 'internal',
+				title: '内置贴片卡',
+				sub: curSim === 'internal'
+					? ('主板内置卡槽 2 · ' + (m.operator_zh || '当前数据卡') + (iccidTail ? ' · ' + iccidTail : ''))
+					: '主板内置卡槽 2 · 贴片卡在位，点击切换为主数据卡',
+				avail: true
+			}
+		];
+
+		var grid = E('div', { 'class': 'u60-sim-grid' });
+		slots.forEach(function(item) {
+			var isAct = (curSim === item.key);
+			var disabled = !!(self.simPending || !item.avail || airMode);
+			var badgeTxt = (self.simPending && self.simTarget === item.key)
+				? '正在切卡重拨…'
+				: (!item.avail ? '未插卡' : (isAct ? '当前使用' : '点击切换'));
+			var badgeStyle = isAct
+				? 'padding:4px 11px;border-radius:999px;font-size:12px;font-weight:700;background:#2563eb;color:#fff;white-space:nowrap;'
+				: 'padding:4px 11px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(148,163,184,0.18);white-space:nowrap;';
+
+			var card = E('div', {
+				'role': 'button',
+				'tabindex': disabled ? '-1' : '0',
+				'class': 'u60-sim-card' + (isAct ? ' is-active' : '') + (disabled ? ' is-disabled' : ''),
+				'click': function() {
+					if (disabled || isAct) return;
+					ui.showModal('切换当前蜂窝数据卡？', [
+						E('p', {}, [ '即将切换至「' + item.title + '」，切换期间蜂窝网络连接会短暂中断数秒并自动重新拨号。' ]),
+						E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
+							E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '取消' ]),
+							E('button', {
+								'class': 'btn cbi-button-action important',
+								'click': function() {
+									ui.hideModal();
+									self.simPending = true;
+									self.simTarget = item.key;
+									self.updateLiveRegions(st);
+									toastInfo('正在切换至' + item.title + '并重新拨号...');
+									return fs.exec('/usr/bin/u60-ctl', [ 'set-sim', item.key ]).then(function(res) {
+										var j = {};
+										try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+										if (!j.ok) {
+											throw new Error(j.error || (res && res.stderr) || '切换指令未确认');
+										}
+										toastInfo('已切换至' + item.title + '，正在等待网络注册...');
+										window.setTimeout(function() {
+											self.simPending = false;
+											self.refreshAllFromState(false);
+										}, 3500);
+									}).catch(function(err) {
+										self.simPending = false;
+										self.simTarget = '';
+										self.refreshAllFromState(false);
+										ui.addNotification(null, E('p', '切换 SIM 卡失败：' + (err && err.message ? err.message : err)), 'warning');
+									});
+								}
+							}, [ '确认切换' ])
+						])
+					]);
+				}
+			}, [
+				E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, [
+					E('div', { 'style': 'font-size:15px;font-weight:700;' }, [ item.title ]),
+					E('div', { 'style': 'font-size:12px;opacity:0.78;line-height:1.4;' }, [ item.sub ])
+				]),
+				E('span', { 'style': badgeStyle }, [ badgeTxt ])
+			]);
+			grid.appendChild(card);
+		});
+
+		return [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ '双卡数据切换' ]),
+				E('span', { 'style': 'font-size:12px;opacity:0.7;' }, [ '切换选择将持久保存，重启后自动保持当前数据卡' ])
+			]),
+			grid
+		];
+	},
+
+	buildCarrierQuickFill: function(m) {
+		if (!Array.isArray(m.carriers) || m.carriers.length === 0) return E('span');
+		var pillItems = [];
+		var self = this;
+		m.carriers.forEach(function(cc, idx) {
+			if (!cc || !cc.arfcn || cc.pci == null) return;
+			var isNr = String(cc.rat || '').toLowerCase().indexOf('5g') >= 0 || Number(cc.arfcn) >= 100000;
+			var cRat = isNr ? 'NR5G' : 'LTE';
+			var cScs = isNr ? ((Number(cc.arfcn) < 460000) ? '15' : '30') : '15';
+			var role = (idx === 0) ? '主载波 PCC' : ('辅载波 SCC' + idx);
+			var bwTxt = cc.bandwidth_mhz ? (' · ' + cc.bandwidth_mhz + 'MHz') : '';
+			pillItems.push(E('span', {
+				'role': 'button',
+				'tabindex': '0',
+				'class': 'u60-carrier-chip',
+				'click': function() {
+					var ratEl = document.getElementById('u60-lock-rat');
+					var pciEl = document.getElementById('u60-lock-pci');
+					var arEl  = document.getElementById('u60-lock-arfcn');
+					var scsEl = document.getElementById('u60-lock-scs');
+					if (ratEl) ratEl.value = cRat;
+					if (pciEl) pciEl.value = String(cc.pci);
+					if (arEl)  arEl.value  = String(cc.arfcn);
+					if (scsEl) scsEl.value = cScs;
+					self.updateArfcnPreview();
+				}
+			}, [ role + ' · ' + (cc.band || '--') + bwTxt + ' · PCI ' + cc.pci + ' · ' + cc.arfcn ]));
+		});
+		if (pillItems.length === 0) return E('span');
+		return E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' },
+			[ E('span', { 'style': 'font-size:12.5px;opacity:0.75;font-weight:600;' }, [ '点击快速填入当前载波：' ]) ].concat(pillItems));
+	},
+
+	buildCellLockBanner: function(st) {
+		var self = this;
+		var m = st.modem || {};
+		var cl = m.cell_lock || {};
+		if (!cl.nr_locked && !cl.lte_locked) return E('span');
+		var desc = cl.nr_locked
+			? ('当前已启用 5G NR 物理小区锁定：PCI ' + cl.nr_pci + ' · 频点 ' + cl.nr_arfcn + ' · SCS ' + (cl.nr_scs || 30) + ' kHz')
+			: ('当前已启用 4G LTE 物理小区锁定：PCI ' + cl.lte_pci + ' · 频点 ' + cl.lte_earfcn);
+		return E('div', { 'class': 'u60-lock-alert' }, [
+			E('span', { 'style': 'font-weight:700;' }, [ desc ]),
+			E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-reset',
+				'click': function() { self.doUnlockCell(cl); }
+			}, [ '立即解除锁定' ])
+		]);
+	},
+
+	doUnlockCell: function(cl) {
+		var self = this;
+		toastInfo('正在解除物理小区锁定并恢复原网络制式...');
+		var waitMs = (cl && cl.lte_locked) ? 4500 : 2500;
+		return fs.exec('/usr/bin/u60-ctl', [ 'unlock-cell' ]).then(function() {
+			toastInfo('已解除 LTE 与 5G NR 小区锁定，正在刷新驻留状态...');
+			window.setTimeout(function() {
+				fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() {
+					self.refreshAllFromState(true);
+				});
+			}, waitMs);
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', '解除小区锁定失败：' + (err && err.message ? err.message : err)), 'danger');
+		});
+	},
+
+	updateArfcnPreview: function() {
+		var arEl = document.getElementById('u60-lock-arfcn');
+		var ratEl = document.getElementById('u60-lock-rat');
+		var scsEl = document.getElementById('u60-lock-scs');
+		var hintEl = document.getElementById('u60-lock-band-hint');
+		if (!arEl || !ratEl || !scsEl) return;
+		var v = Number(arEl.value || 0);
+		if (v > 0 && v < 100000) {
+			ratEl.value = 'LTE';
+		} else if (v >= 100000) {
+			ratEl.value = 'NR5G';
+			scsEl.value = (v < 460000) ? '15' : '30';
+		}
+		if (hintEl) {
+			var b = inferBandByRatArfcn(ratEl.value, v);
+			hintEl.textContent = (v > 0 && b > 0)
+				? ('自动识别频段：' + (ratEl.value === 'LTE' ? ('4G B' + b) : ('5G n' + b + ' · SCS ' + scsEl.value + ' kHz')))
+				: '输入频点后将自动推断所属 4G/5G 频段与子载波间隔';
+		}
+	},
+
+	updateLiveRegions: function(st) {
+		var m = st.modem || {};
+		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
+
+		var h2El = document.getElementById('u60-lk-h2');
+		if (h2El) {
+			h2El.textContent = hasIntSim
+				? '双卡切换 · 网络制式 · 频段与小区锁定'
+				: '网络制式 · 频段锁定 · 小区锁定';
+		}
+
+		var heroEl = document.getElementById('u60-lk-hero');
+		if (heroEl) dom.content(heroEl, this.buildHeroContent(st));
+
+		var simHost = document.getElementById('u60-lk-sim-host');
+		if (simHost) {
+			var simContent = this.buildSimSectionContent(st);
+			if (simContent) {
+				simHost.style.display = '';
+				dom.content(simHost, simContent);
+			} else {
+				simHost.style.display = 'none';
+				dom.content(simHost, []);
+			}
+		}
+
+		var curMode = m.mode_pref || 'auto';
+		document.querySelectorAll('.u60-mode-card').forEach(function(card) {
+			var isCur = (card.getAttribute('data-mode') === curMode);
+			card.classList.toggle('is-active', isCur);
+			var tag = card.querySelector('.u60-mode-tag');
+			if (tag) tag.style.display = isCur ? 'inline-block' : 'none';
+		});
+
+		var camped = parseCampedBands(m);
+		document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+			var b = Number(el.getAttribute('data-band'));
+			el.classList.toggle('is-camped', !!camped.nr[b]);
+		});
+		document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
+			var b = Number(el.getAttribute('data-band'));
+			el.classList.toggle('is-camped', !!camped.lte[b]);
+		});
+
+		var campMeta = document.getElementById('u60-lk-camp-meta');
+		if (campMeta) {
+			campMeta.textContent = (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)';
+		}
+
+		var lockBanner = document.getElementById('u60-lk-cell-banner');
+		if (lockBanner) dom.content(lockBanner, this.buildCellLockBanner(st));
+
+		var carrierHost = document.getElementById('u60-lk-carriers');
+		if (carrierHost) dom.content(carrierHost, this.buildCarrierQuickFill(m));
+	},
+
+	refreshAllFromState: function(syncBandSelection) {
+		var self = this;
+		return this.fetchState().then(function(st) {
+			self.lastState = st;
+			self.updateLiveRegions(st);
+			if (syncBandSelection) {
+				var m = st.modem || {};
+				var activeLte = parseBandNums(m.lte_bands || '', /eutran-(\d+)/i);
+				var activeSa  = parseBandNums(m.nr_sa_bands || '', /band\s*(\d+)|nr5g-(\d+)|(\d+)/i);
+				document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+					var b = Number(el.getAttribute('data-band'));
+					var on = Object.keys(activeSa).length === 0 ? true : !!activeSa[b];
+					el.classList.toggle('is-on', on);
+				});
+				document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
+					var b = Number(el.getAttribute('data-band'));
+					var on = Object.keys(activeLte).length === 0 ? true : !!activeLte[b];
+					el.classList.toggle('is-on', on);
+				});
+			}
+		});
+	},
+
 	render: function(st) {
+		var self = this;
+		this.lastState = st;
 		var m = st.modem || {};
 		var cl = m.cell_lock || {};
 		var curMode = m.mode_pref || 'auto';
+		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
 
 		var activeLte = parseBandNums(m.lte_bands || '', /eutran-(\d+)/i);
 		var activeSa  = parseBandNums(m.nr_sa_bands || '', /band\s*(\d+)|nr5g-(\d+)|(\d+)/i);
+		var camped    = parseCampedBands(m);
 
-		// Also handle qmicli format like "1, 3, 28, 41, 78"
-		(m.lte_bands || '').split(/[^0-9]+/).forEach(function(n) { if (n) activeLte[Number(n)] = true; });
-		(m.nr_sa_bands || '').split(/[^0-9]+/).forEach(function(n) { if (n) activeSa[Number(n)] = true; });
-
-		var root = E('div', { 'class': 'cbi-map', 'style': 'display:flex;flex-direction:column;gap:18px;' }, [
-			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;' }, [
-				E('h2', { 'style': 'margin:0;' }, [ '网络制式 · 频段锁定 · 小区锁定' ]),
-				E('button', {
-					'class': 'cbi-button cbi-button-reset',
-					'click': function() {
-						ui.showModal('恢复默认全频段并解除小区锁定？', [
-							E('p', {}, [ '该操作将清除所有 LTE / 5G 物理小区锁定规则，并将 4G / 5G SA / 5G NSA 频段掩码恢复为默认全频段配置。' ]),
-							E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
-								E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '取消' ]),
-								E('button', {
-									'class': 'btn cbi-button-action important',
-									'click': function() {
-										ui.hideModal();
-										toastInfo('正在恢复默认全频段并解除全部小区锁定...');
-										return fs.exec('/usr/bin/u60-ctl', [ 'reset-locks' ]).then(function() {
-											toastInfo('已恢复默认全频段并解除全部小区锁定，约 4 秒完成重驻留...');
-											window.setTimeout(function() {
-												fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() { location.reload(); });
-											}, 4800);
-										});
-									}
-								}, [ '确认恢复' ])
-							])
-						]);
-					}
-				}, [ '恢复默认全频段并解锁小区' ])
-			])
+		var body = E('div', { 'class': 'u60-lk-body' }, [
+			E('div', { 'id': 'u60-lk-hero', 'class': 'u60-lk-hero' }, this.buildHeroContent(st))
 		]);
+
+		/* First child of div.cbi-map MUST be <h2> so Argon Theme renders it cleanly in the top header banner! */
+		var root = E('div', { 'id': 'u60-locks-root', 'class': 'cbi-map' }, [
+			E('h2', { 'id': 'u60-lk-h2' }, [
+				hasIntSim ? '双卡切换 · 网络制式 · 频段与小区锁定' : '网络制式 · 频段锁定 · 小区锁定'
+			]),
+			E('style', {}, [ LOCKS_CSS ]),
+			body
+		]);
+
+		// 0. Conditional Dual-SIM Selector (Hidden automatically when device has no internal SIM)
+		var simContent = this.buildSimSectionContent(st);
+		var simSec = E('div', {
+			'id': 'u60-lk-sim-host',
+			'class': 'cbi-section u60-lk-sec',
+			'style': hasIntSim ? '' : 'display:none !important;'
+		}, simContent || []);
+		body.appendChild(simSec);
 
 		// 1. Network RAT Mode Selection
-		var modeSec = E('div', { 'class': 'cbi-section', 'style': 'padding:18px;' }, [
-			E('h3', { 'style': 'margin-top:0;' }, [ '1. 首选网络制式 (RAT)' ]),
-			E('p', { 'style': 'opacity:0.75;font-size:13px;' }, [ '切换网络制式将通知基带 NAS 协议栈重新搜网注册，通常在数秒内恢复数据连接。' ])
+		var modeSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ '首选网络制式 (RAT)' ]),
+				E('span', { 'style': 'font-size:12px;opacity:0.7;' }, [ '切换制式后基带将在数秒内重新驻留恢复连接' ])
+			])
 		]);
 		var modeModes = [
-			[ '5g_4g',   '5G / 4G 自动切换',        '推荐 · 屏蔽废弃 3G 防弱网假死' ],
-			[ 'auto',    '全制式含 3G (5G/4G/3G)',  '国际漫游 3G 兼容' ],
-			[ '5g_sa',   '仅 5G SA 独立组网',       '仅驻留 5G 核心网' ],
-			[ '4g_only', '仅 4G LTE 网络',          '降低极弱覆盖区搜网功耗' ]
+			[ '5g_4g',   '5G / 4G 自动切换',       '推荐 · 屏蔽废弃 3G 防弱网掉线假死' ],
+			[ 'auto',    '全制式含 3G (5G/4G/3G)', '国际漫游或老旧 3G 网络兼容' ],
+			[ '5g_sa',   '仅 5G SA 独立组网',      '强制驻留纯 5G 核心网，拒绝回落 4G' ],
+			[ '4g_only', '仅 4G LTE 网络',         '无 5G 覆盖区域降低基带搜网功耗' ]
 		];
-		var modeGrid = E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:10px;' });
+		var modeGrid = E('div', { 'class': 'u60-mode-grid' });
 		modeModes.forEach(function(item) {
 			var isCur = (curMode === item[0]);
-			modeGrid.appendChild(E('button', {
-				'class': 'cbi-button ' + (isCur ? 'cbi-button-action' : ''),
-				'style': 'padding:12px 14px;height:auto;text-align:left;display:flex;flex-direction:column;gap:4px;border-radius:10px;',
+			modeGrid.appendChild(E('div', {
+				'role': 'button',
+				'tabindex': '0',
+				'class': 'u60-mode-card' + (isCur ? ' is-active' : ''),
+				'data-mode': item[0],
 				'click': function() {
 					toastInfo('正在切换网络制式：' + item[1] + '...');
 					return fs.exec('/usr/bin/u60-ctl', [ 'set-mode', item[0] ]).then(function() {
 						toastInfo('网络制式已更新为 ' + item[1]);
-						window.setTimeout(function() { location.reload(); }, 1500);
+						window.setTimeout(function() { self.refreshAllFromState(false); }, 1200);
 					});
 				}
 			}, [
-				E('span', { 'style': 'font-weight:700;font-size:14px;' }, [ (isCur ? '当前 · ' : '') + item[1] ]),
-				E('span', { 'style': 'font-size:12px;opacity:0.75;' }, [ item[2] ])
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [
+					E('span', { 'style': 'font-weight:700;font-size:14px;line-height:1.3;' }, [ item[1] ]),
+					E('span', {
+						'class': 'u60-mode-tag',
+						'style': 'display:' + (isCur ? 'inline-block' : 'none') + ';padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#2563eb;color:#fff;white-space:nowrap;'
+					}, [ '当前生效' ])
+				]),
+				E('div', { 'style': 'font-size:12px;opacity:0.75;line-height:1.45;' }, [ item[2] ])
 			]));
 		});
 		modeSec.appendChild(modeGrid);
-		root.appendChild(modeSec);
+		body.appendChild(modeSec);
 
 		// 2. Interactive Band Lock
-		var bandSec = E('div', { 'class': 'cbi-section', 'style': 'padding:18px;' }, [
-			E('h3', { 'style': 'margin-top:0;' }, [ '2. 4G LTE / 5G NR 频段配置' ]),
-			E('p', { 'style': 'opacity:0.75;font-size:13px;' }, [
-				'勾选允许驻留的工作频段后点击「应用频段配置」。当前主载波频段：',
-				E('b', {}, [ (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)' ])
-			])
-		]);
-
-		var makeBandPills = function(bands, prefix, activeMap, clsName) {
-			var box = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 16px 0;' });
+		var makeBandPills = function(bands, prefix, activeMap, campedMap, clsName) {
+			var box = E('div', { 'class': 'u60-band-group' });
 			bands.forEach(function(b) {
-				var checked = Object.keys(activeMap).length === 0 ? true : !!activeMap[b];
-				box.appendChild(E('label', {
-					'style': 'display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);cursor:pointer;font-weight:600;user-select:none;'
+				var isOn = Object.keys(activeMap).length === 0 ? true : !!activeMap[b];
+				var isCamp = !!campedMap[b];
+				var pill = E('span', {
+					'role': 'checkbox',
+					'tabindex': '0',
+					'class': 'u60-band-pill ' + clsName + (isOn ? ' is-on' : '') + (isCamp ? ' is-camped' : ''),
+					'data-band': String(b),
+					'title': isCamp ? ('当前正在驻留/聚合频段 ' + prefix + b) : ('点击启用或禁用 ' + prefix + b),
+					'click': function() {
+						pill.classList.toggle('is-on');
+					}
 				}, [
-					E('input', {
-						'type': 'checkbox',
-						'class': clsName,
-						'value': String(b),
-						'checked': checked ? '' : null
-					}),
+					E('span', { 'class': 'u60-band-dot' }),
 					E('span', {}, [ prefix + b ])
-				]));
+				]);
+				box.appendChild(pill);
 			});
 			return box;
 		};
 
-		bandSec.appendChild(E('div', { 'style': 'font-weight:700;margin-top:6px;' }, [ '5G NR 频段（SA 与 NSA 同步生效）' ]));
-		bandSec.appendChild(makeBandPills(NR_BANDS, 'n', activeSa, 'u60-nr-band-cb'));
-
-		bandSec.appendChild(E('div', { 'style': 'font-weight:700;margin-top:8px;' }, [ '4G LTE 频段' ]));
-		bandSec.appendChild(makeBandPills(LTE_BANDS, 'B', activeLte, 'u60-lte-band-cb'));
-
-		bandSec.appendChild(E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;' }, [
-			E('button', {
-				'class': 'cbi-button cbi-button-save',
-				'click': function() {
-					var selNr = Array.from(document.querySelectorAll('.u60-nr-band-cb:checked')).map(function(el) { return el.value; });
-					var selLte = Array.from(document.querySelectorAll('.u60-lte-band-cb:checked')).map(function(el) { return el.value; });
-					if (selNr.length === 0 && selLte.length === 0) {
-						ui.addNotification(null, E('p', '请至少保留一个工作频段'), 'warning');
-						return;
-					}
-					var lteArg = selLte.length ? selLte.join(',') : 'keep';
-					var nrArg  = selNr.length ? selNr.join(',') : 'keep';
-					toastInfo('正在写入 QMI NAS 频段掩码...');
-					return fs.exec('/usr/bin/u60-ctl', [ 'set-bands', lteArg, nrArg, nrArg ]).then(function(res) {
-						var j = {};
-						try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-						if (j && j.ok) {
-							toastInfo('频段配置已生效：LTE=[' + lteArg + '] · NR5G=[' + nrArg + ']');
-						} else {
-							ui.addNotification(null, E('p', '频段配置失败：' + ((j && j.error) || (res && res.stdout) || '')), 'warning');
+		var bandSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ '4G LTE / 5G NR 频段锁定' ]),
+				E('div', { 'style': 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;opacity:0.84;' }, [
+					E('span', {}, [ '当前主载波：', E('b', { 'id': 'u60-lk-camp-meta' }, [ (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)' ]) ]),
+					E('span', { 'style': 'display:inline-flex;align-items:center;gap:5px;' }, [
+						E('span', { 'style': 'width:7px;height:7px;border-radius:50%;background:#10b981;display:inline-block;' }),
+						'绿框绿点代表当前驻留/聚合频段'
+					])
+				])
+			]),
+			E('div', { 'style': 'font-weight:700;font-size:13px;' }, [ '5G NR 频段（SA 与 NSA 同步生效）' ]),
+			makeBandPills(NR_BANDS, 'n', activeSa, camped.nr, 'u60-nr-pill'),
+			E('div', { 'style': 'font-weight:700;font-size:13px;margin-top:4px;' }, [ '4G LTE 频段' ]),
+			makeBandPills(LTE_BANDS, 'B', activeLte, camped.lte, 'u60-lte-pill'),
+			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:4px;' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-save',
+					'click': function() {
+						var selNr = Array.from(document.querySelectorAll('.u60-nr-pill.is-on')).map(function(el) { return el.getAttribute('data-band'); });
+						var selLte = Array.from(document.querySelectorAll('.u60-lte-pill.is-on')).map(function(el) { return el.getAttribute('data-band'); });
+						if (selNr.length === 0 && selLte.length === 0) {
+							ui.addNotification(null, E('p', '请至少保留一个工作频段'), 'warning');
+							return;
 						}
-					});
-				}
-			}, [ '应用频段配置' ]),
-			E('button', {
-				'class': 'cbi-button',
-				'click': function() {
-					document.querySelectorAll('.u60-nr-band-cb, .u60-lte-band-cb').forEach(function(cb) { cb.checked = true; });
-				}
-			}, [ '全选频段' ])
-		]));
-		bandSec.appendChild(E('p', { 'style': 'margin:10px 0 0;font-size:12px;opacity:0.65;' }, [
-			'仅列国内常用频段并随 SIM 卡策略回显生效项；点「恢复默认全频段」可启用含国际漫游在内的全部出厂频段。'
-		]));
-		root.appendChild(bandSec);
+						var lteArg = selLte.length ? selLte.join(',') : 'keep';
+						var nrArg  = selNr.length ? selNr.join(',') : 'keep';
+						toastInfo('正在写入 QMI NAS 频段掩码...');
+						return fs.exec('/usr/bin/u60-ctl', [ 'set-bands', lteArg, nrArg, nrArg ]).then(function(res) {
+							var j = {};
+							try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+							if (j && j.ok) {
+								toastInfo('频段配置已生效：LTE=[' + lteArg + '] · NR5G=[' + nrArg + ']');
+								window.setTimeout(function() { self.refreshAllFromState(false); }, 1800);
+							} else {
+								ui.addNotification(null, E('p', '频段配置失败：' + ((j && j.error) || (res && res.stdout) || '')), 'warning');
+							}
+						});
+					}
+				}, [ '应用频段配置' ]),
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						document.querySelectorAll('.u60-nr-pill, .u60-lte-pill').forEach(function(el) { el.classList.add('is-on'); });
+					}
+				}, [ '全选常用频段' ]),
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						var goldNr = { 1: 1, 28: 1, 41: 1, 78: 1 };
+						var goldLte = { 1: 1, 3: 1, 5: 1, 8: 1 };
+						document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+							el.classList.toggle('is-on', !!goldNr[Number(el.getAttribute('data-band'))]);
+						});
+						document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
+							el.classList.toggle('is-on', !!goldLte[Number(el.getAttribute('data-band'))]);
+						});
+					}
+				}, [ '国内主力频段预设' ])
+			]),
+			E('p', { 'class': 'u60-lk-sub' }, [
+				'仅展示国内常用频段并随 SIM 卡策略回显生效项；如需启用含海外漫游在内的全部硬件频段，请点击右上角「恢复默认全频段并解锁小区」。'
+			])
+		]);
+		body.appendChild(bandSec);
 
 		// 3. Physical Cell Lock (PCI + ARFCN)
 		var defRat = cl.lte_locked ? 'LTE' : (cl.nr_locked ? 'NR5G' : (String(m.rat || '').indexOf('4G') >= 0 ? 'LTE' : 'NR5G'));
 		var initArfcn = cl.nr_locked ? Number(cl.nr_arfcn || 0) : (cl.lte_locked ? Number(cl.lte_earfcn || 0) : Number(m.arfcn || 0));
 		var defScs = cl.nr_locked ? Number(cl.nr_scs || 30) : ((initArfcn >= 100000 && initArfcn < 460000) ? 15 : 30);
+		var initBand = inferBandByRatArfcn(defRat, initArfcn);
 
-		var syncByArfcn = function() {
-			var arEl = document.getElementById('u60-lock-arfcn');
-			var ratEl = document.getElementById('u60-lock-rat');
-			var scsEl = document.getElementById('u60-lock-scs');
-			if (!arEl || !ratEl || !scsEl) return;
-			var v = Number(arEl.value || 0);
-			if (v > 0 && v < 100000) {
-				ratEl.value = 'LTE';
-			} else if (v >= 100000) {
-				ratEl.value = 'NR5G';
-				scsEl.value = (v < 460000) ? '15' : '30';
-			}
-		};
-
-		var carrierPills = null;
-		if (Array.isArray(m.carriers) && m.carriers.length > 0) {
-			var pillItems = [];
-			m.carriers.forEach(function(cc, idx) {
-				if (!cc || !cc.arfcn || cc.pci == null) return;
-				var isNr = String(cc.rat || '').indexOf('5g') >= 0 || Number(cc.arfcn) >= 100000;
-				var cRat = isNr ? 'NR5G' : 'LTE';
-				var cScs = isNr ? ((Number(cc.arfcn) < 460000) ? '15' : '30') : '15';
-				var role = (idx === 0) ? '主载波 PCC' : ('辅载波 SCC' + idx);
-				pillItems.push(E('button', {
-					'type': 'button',
-					'class': 'cbi-button',
-					'style': 'padding:3px 10px;font-size:12px;border-radius:999px;',
-					'click': function() {
-						var ratEl = document.getElementById('u60-lock-rat');
-						var pciEl = document.getElementById('u60-lock-pci');
-						var arEl  = document.getElementById('u60-lock-arfcn');
-						var scsEl = document.getElementById('u60-lock-scs');
-						if (ratEl) ratEl.value = cRat;
-						if (pciEl) pciEl.value = String(cc.pci);
-						if (arEl)  arEl.value  = String(cc.arfcn);
-						if (scsEl) scsEl.value = cScs;
-					}
-				}, [ role + '：' + (cc.band || '--') + ' · PCI ' + cc.pci + ' · 频点 ' + cc.arfcn ]));
-			});
-			if (pillItems.length > 0) {
-				carrierPills = E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;' },
-					[ E('span', { 'style': 'font-size:12px;opacity:0.75;' }, [ '点击快速填入载波：' ]) ].concat(pillItems));
-			}
-		}
-
-		var cellSec = E('div', { 'class': 'cbi-section', 'style': 'padding:18px;' }, [
-			E('h3', { 'style': 'margin-top:0;' }, [ '3. 物理小区锁定 (PCI + ARFCN)' ]),
-			E('p', { 'style': 'opacity:0.75;font-size:13px;margin-bottom:6px;' }, [
-				'当前服务小区：制式 ', E('b', {}, [ m.rat || '--' ]),
-				' · 频段 ', E('b', {}, [ m.band || '--' ]),
-				' · PCI ', E('b', {}, [ m.pci != null ? String(m.pci) : '--' ]),
-				' · ARFCN ', E('b', {}, [ m.arfcn != null ? String(m.arfcn) : '--' ]),
-				(cl.nr_locked || cl.lte_locked)
-					? E('span', { 'style': 'margin-left:10px;color:#f59e0b;font-weight:700;' }, [
-						cl.nr_locked
-							? ('（已锁定 NR PCI ' + cl.nr_pci + ' / 频点 ' + cl.nr_arfcn + '）')
-							: ('（已锁定 LTE PCI ' + cl.lte_pci + ' / 频点 ' + cl.lte_earfcn + '）')
-					])
-					: ''
+		var cellSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ '物理小区锁定 (PCI + ARFCN)' ]),
+				E('span', { 'id': 'u60-lock-band-hint', 'style': 'font-size:12px;opacity:0.75;' }, [
+					(initArfcn > 0 && initBand > 0)
+						? ('自动识别频段：' + (defRat === 'LTE' ? ('4G B' + initBand) : ('5G n' + initBand + ' · SCS ' + defScs + ' kHz')))
+						: '输入频点后将自动推断所属 4G/5G 频段与子载波间隔'
+				])
 			]),
-			carrierPills || '',
-			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(170px, 1fr));gap:12px;align-items:end;margin-top:12px;' }, [
+			E('div', { 'id': 'u60-lk-cell-banner' }, [ this.buildCellLockBanner(st) ]),
+			E('div', { 'id': 'u60-lk-carriers' }, [ this.buildCarrierQuickFill(m) ]),
+			E('div', { 'class': 'u60-form-grid' }, [
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '接入制式' ]),
-					E('select', { 'id': 'u60-lock-rat', 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '接入制式' ]),
+					E('select', {
+						'id': 'u60-lock-rat',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': function() { self.updateArfcnPreview(); }
+					}, [
 						E('option', { 'value': 'NR5G', 'selected': defRat === 'NR5G' ? '' : null }, [ '5G NR (SA)' ]),
 						E('option', { 'value': 'LTE',  'selected': defRat === 'LTE'  ? '' : null }, [ '4G LTE' ])
 					])
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '物理小区标识 (PCI)' ]),
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '物理小区标识 (PCI)' ]),
 					E('input', {
 						'id': 'u60-lock-pci',
 						'type': 'number',
@@ -301,7 +699,7 @@ return view.extend({
 					})
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '下行频点 (NR-ARFCN / EARFCN)' ]),
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '下行频点 (NR-ARFCN / EARFCN)' ]),
 					E('input', {
 						'id': 'u60-lock-arfcn',
 						'type': 'number',
@@ -309,20 +707,26 @@ return view.extend({
 						'style': 'width:100%;',
 						'placeholder': String(m.arfcn || 504990),
 						'value': cl.nr_locked ? String(cl.nr_arfcn) : (cl.lte_locked ? String(cl.lte_earfcn) : String(m.arfcn || '')),
-						'input': syncByArfcn,
-						'change': syncByArfcn
+						'input': function() { self.updateArfcnPreview(); },
+						'change': function() { self.updateArfcnPreview(); }
 					})
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '5G 子载波间隔 (SCS)' ]),
-					E('select', { 'id': 'u60-lock-scs', 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '5G 子载波间隔 (SCS)' ]),
+					E('select', {
+						'id': 'u60-lock-scs',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': function() { self.updateArfcnPreview(); }
+					}, [
 						E('option', { 'value': '30', 'selected': defScs === 30 ? '' : null }, [ '30 kHz (TDD n41/n78/n79)' ]),
 						E('option', { 'value': '15', 'selected': defScs === 15 ? '' : null }, [ '15 kHz (FDD n1/n3/n8/n28)' ])
 					])
 				])
 			]),
-			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;' }, [
+			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-action',
 					'click': function() {
 						var rat = document.getElementById('u60-lock-rat').value;
@@ -340,10 +744,12 @@ return view.extend({
 							try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 							if (j.ok) {
 								var useArfcn = j.arfcn || arfcn;
-								var waitMs = (j.via === 'qmi_nas') ? 2600 : 5000;
+								var waitMs = (j.via === 'qmi_nas') ? 2600 : 4800;
 								toastInfo('已锁定 ' + rat + ' 小区 (PCI ' + pci + ' / 频点 ' + useArfcn + ')，正在切换驻留...');
 								window.setTimeout(function() {
-									fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() { location.reload(); });
+									fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() {
+										self.refreshAllFromState(false);
+									});
 								}, waitMs);
 							} else {
 								ui.addNotification(null, E('p', '小区锁定失败：' + ((j && j.error) || (res && res.stdout) || '')), 'warning');
@@ -354,23 +760,27 @@ return view.extend({
 					}
 				}, [ '锁定指定小区' ]),
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-reset',
-					'click': function() {
-						toastInfo('正在解除物理小区锁定并恢复原网络制式...');
-						var waitUnlockMs = cl.lte_locked ? 4800 : 2600;
-						return fs.exec('/usr/bin/u60-ctl', [ 'unlock-cell' ]).then(function() {
-							toastInfo('已解除 LTE 与 5G NR 小区锁定，正在刷新驻留状态...');
-							window.setTimeout(function() {
-								fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() { location.reload(); });
-							}, waitUnlockMs);
-						}).catch(function(err) {
-							ui.addNotification(null, E('p', '解除小区锁定失败：' + (err && err.message ? err.message : err)), 'danger');
-						});
-					}
+					'click': function() { self.doUnlockCell((self.lastState && self.lastState.modem && self.lastState.modem.cell_lock) || {}); }
 				}, [ '解除小区锁定' ])
 			])
 		]);
-		root.appendChild(cellSec);
+		body.appendChild(cellSec);
+
+		poll.add(function() {
+			return self.fetchState().then(function(fresh) {
+				self.lastState = fresh;
+				if (self.simPending) {
+					var fm = fresh.modem || {};
+					var fcur = fm.current_sim || fresh.current_sim || '';
+					if (fcur === self.simTarget && fm.registered) {
+						self.simPending = false;
+					}
+				}
+				self.updateLiveRegions(fresh);
+			});
+		}, 4);
 
 		return root;
 	},

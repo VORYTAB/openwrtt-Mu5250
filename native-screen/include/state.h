@@ -106,6 +106,10 @@ typedef struct {
     int  registered;
     int  roaming;
     char sim_state[16];
+    char sim_session[16];
+    char current_sim[16];
+    int  has_external_sim;
+    int  has_internal_sim;
     char operator_zh[64];
     char operator_short[64];
     char spn[32];
@@ -258,6 +262,9 @@ typedef struct {
     u60_plmn_t plmns[MAX_PLMN_ITEMS];
     int      plmn_n;
     uint32_t cell_lock_pend_until;
+    uint32_t sim_pend_until;
+    uint32_t sim_cmd_ms;
+    char     sim_pend_slot[16];
     uint32_t reconn_pend_until;
     uint32_t ambr_pend_until;
 
@@ -428,6 +435,7 @@ int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);
 void state_act_data_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_airplane_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_mobile_reconnect(u60_state_t *s, uint32_t now_ms);
+void state_act_sim_switch(u60_state_t *s, const char *slot, uint32_t now_ms);
 void state_act_speedtest_toggle(u60_state_t *s, uint32_t now_ms);
 void state_act_drop_caches(void);
 void state_act_voice_toggle(u60_state_t *s, int enable, uint32_t now_ms);

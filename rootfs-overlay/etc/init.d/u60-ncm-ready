@@ -1,0 +1,87 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Recover boot-attached Windows CDC-NCM hosts that enumerated ~20s before br-lan entered forwarding,
+# while leaving already-healthy macOS / Linux / Windows hosts completely undisturbed and serializing
+# via /dev/.u60-usb-bind.lock so u60-modemd never races the 2s UDC soft_connect pulse.
+
+START=96
+
+has_live_usb_l3_peer() {
+	_if="$1"
+	_g="$2"
+	_hmac="$(tr 'A-F' 'a-f' < "$_g/functions/ncm.0/host_addr" 2>/dev/null || :)"
+	_macs="$_hmac"
+	for _m in $(bridge fdb show dev "$_if" 2>/dev/null | awk '$3 != "permanent" && $3 != "self" {print tolower($1)}'); do
+		case " $_macs " in *" $_m "*) ;; *) _macs="$_macs $_m" ;; esac
+	done
+	for _m in $_macs; do
+		[ -n "$_m" ] || continue
+		if [ -s /tmp/dhcp.leases ] && awk -v m="$_m" 'tolower($2) == m {found=1; exit} END {exit !found}' /tmp/dhcp.leases 2>/dev/null; then
+			return 0
+		fi
+		if awk -v m="$_m" 'NR > 1 && $3 == "0x2" && tolower($4) == m && $6 == "br-lan" {found=1; exit} END {exit !found}' /proc/net/arp 2>/dev/null; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+ncm_boot_heal_worker() {
+	g="/sys/kernel/config/usb_gadget/g1"
+	case "$(readlink "$g/configs/c.1/f1" 2>/dev/null || :)" in */ncm.0) ;; *) return 0 ;; esac
+	dev="$(cat "$g/UDC" 2>/dev/null || :)"
+	[ -n "$dev" ] || return 0
+	udc="/sys/class/udc/$dev"
+	iface="$(cat "$g/configs/c.1/f1/ifname" 2>/dev/null || :)"
+	[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || return 0
+	[ "$(cat "$udc/state" 2>/dev/null || :)" = "configured" ] || return 0
+
+	# Wait up to 4s for br-lan enslavement & forwarding, and give healthy hosts 2s to finish DHCP/ARP
+	i=0
+	while [ "$i" -lt 8 ]; do
+		if [ "$(readlink -f "/sys/class/net/$iface/master" 2>/dev/null || :)" = "$(readlink -f /sys/class/net/br-lan 2>/dev/null || :)" ] && \
+		   [ "$(cat "/sys/class/net/$iface/brport/state" 2>/dev/null || :)" = "3" ]; then
+			break
+		fi
+		ucode -e 'sleep(500)' 2>/dev/null || sleep 1
+		i=$((i + 1))
+	done
+
+	[ "$(readlink -f "/sys/class/net/$iface/master" 2>/dev/null || :)" = "$(readlink -f /sys/class/net/br-lan 2>/dev/null || :)" ] || return 0
+	[ "$(cat "/sys/class/net/$iface/brport/state" 2>/dev/null || :)" = "3" ] || return 0
+	[ "$(cat "$udc/state" 2>/dev/null || :)" = "configured" ] || return 0
+	[ -w "$udc/soft_connect" ] || return 0
+
+	sleep 2
+	[ "$(cat "$udc/state" 2>/dev/null || :)" = "configured" ] || return 0
+	has_live_usb_l3_peer "$iface" "$g" && return 0
+
+	lock="/dev/.u60-usb-bind.lock"
+	lp="$(cat "$lock" 2>/dev/null || cat /tmp/usb_bind_in_progress 2>/dev/null || :)"
+	if [ -n "$lp" ] && kill -0 "$lp" 2>/dev/null; then
+		return 0
+	fi
+
+	echo "$$" > "$lock"
+	echo "$$" > /tmp/usb_bind_in_progress
+	trap 'rm -f "$lock" /tmp/usb_bind_in_progress' EXIT INT TERM
+
+	logger -t u60-ncm-ready "Boot-attached NCM host ($iface) has no L3 lease/ARP after br-lan forwarding; reconnecting UDC"
+	echo disconnect > "$udc/soft_connect" 2>/dev/null || { rm -f "$lock" /tmp/usb_bind_in_progress; return 1; }
+	sleep 2
+	echo connect > "$udc/soft_connect" 2>/dev/null || :
+
+	j=0
+	while [ "$j" -lt 6 ]; do
+		[ "$(cat "$udc/state" 2>/dev/null || :)" = "configured" ] && break
+		ucode -e 'sleep(500)' 2>/dev/null || sleep 1
+		j=$((j + 1))
+	done
+	ip link set dev "$iface" master br-lan 2>/dev/null || :
+	ip link set dev "$iface" up 2>/dev/null || :
+	rm -f "$lock" /tmp/usb_bind_in_progress
+}
+
+boot() {
+	(ncm_boot_heal_worker) </dev/null >/dev/null 2>&1 &
+}

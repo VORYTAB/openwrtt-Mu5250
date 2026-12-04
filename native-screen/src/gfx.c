@@ -2423,9 +2423,9 @@ int gfx_hit_test(const gfx_ctx_t *g, int tx, int ty, int *out_param)
 }
 
 /* ---- DRM Scanout Presentation & BMP Screenshot ---- */
-void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp)
+void gfx_stage_fb(const gfx_ctx_t *g, drm_disp_t *disp)
 {
-    if (!disp || !disp->fb) return;
+    if (!g || !disp || !disp->fb) return;
     int W = disp->width < GFX_W ? disp->width : GFX_W;
     int H = disp->height < GFX_H ? disp->height : GFX_H;
 
@@ -2442,6 +2442,32 @@ void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp)
         memcpy(disp->fb + y * disp->pitch_px, &g->buf[y * GFX_W], (size_t)W * 2);
     }
 #endif
+}
+
+void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp)
+{
+    static uint16_t s_prev_buf[GFX_W * GFX_H];
+    static uint32_t s_prev_epoch = 0;
+    static int      s_prev_w = 0, s_prev_h = 0;
+
+    if (!g || !disp || !disp->fb) return;
+    int W = disp->width < GFX_W ? disp->width : GFX_W;
+    int H = disp->height < GFX_H ? disp->height : GFX_H;
+
+    /* Dirty-frame comparison in cached RAM: skip uncached CMA memcpy + QPIC SPS BAM DMA
+     * + icc_set_bw bus vote + kernel qpic_display_fb_mark_dirty dmesg spam when static! */
+    if (disp->fb_epoch != 0 &&
+        disp->fb_epoch == s_prev_epoch &&
+        W == s_prev_w && H == s_prev_h &&
+        memcmp(s_prev_buf, g->buf, sizeof(g->buf)) == 0) {
+        return;
+    }
+    memcpy(s_prev_buf, g->buf, sizeof(g->buf));
+    s_prev_epoch = disp->fb_epoch ? disp->fb_epoch : 1u;
+    s_prev_w = W;
+    s_prev_h = H;
+
+    gfx_stage_fb(g, disp);
     drm_disp_dirty(disp, 0, 0, disp->width - 1, disp->height - 1);
 }
 

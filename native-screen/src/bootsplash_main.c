@@ -44,11 +44,18 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_handoff = 0;
 
 static void on_sig(int sig)
 {
     (void)sig;
     g_stop = 1;
+}
+
+static void on_handoff_sig(int sig)
+{
+    (void)sig;
+    g_handoff = 1;
 }
 
 static uint64_t monotonic_ms(void)
@@ -853,36 +860,61 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGINT,  on_sig);
     signal(SIGHUP,  on_sig);
+    signal(SIGUSR1, on_handoff_sig);
+
+    if (gfx_fonts_init() != 0)
+        return 1;
+
+    gfx_ctx_t *g = calloc(1, sizeof(*g));
+    if (!g) {
+        gfx_fonts_close();
+        return 1;
+    }
+
+    int saved_pct = read_saved_brightness_pct();
+    backlight_init();
 
     /* Wait briefly if /dev/dri/card0 is still registering at early S03 */
     drm_disp_t disp;
     int drm_ok = -1;
     for (int retry = 0; retry < 25 && !g_stop; retry++) {
-        if (drm_disp_init(&disp) == 0) {
+        if (drm_disp_open_alloc(&disp) == 0) {
             drm_ok = 0;
             break;
         }
         usleep(100000);
     }
-    if (drm_ok != 0)
-        return 1;
-
-    int saved_pct = read_saved_brightness_pct();
-    backlight_init();
-    if (backlight_get() <= 0 || charger_mode)
-        backlight_set(saved_pct);
-
-    if (gfx_fonts_init() != 0) {
-        drm_disp_close(&disp);
+    if (drm_ok != 0) {
+        free(g);
+        gfx_fonts_close();
         return 1;
     }
 
-    gfx_ctx_t *g = calloc(1, sizeof(*g));
-    if (!g) {
+    /* Pre-render initial frame into disp.fb BEFORE SETCRTC and mask backlight if CRTC was off
+     * so S03 power-on (ili9341_on 0x29 -> 20ms -> DMA) NEVER flashes uninitialized SRAM snow! */
+    if (charger_mode) {
+        charger_hw_t init_hw;
+        memset(&init_hw, 0, sizeof(init_hw));
+        poll_charger_hw(&init_hw, read_cached_battery_pct());
+        render_charger_frame(g, 0, &init_hw, 0.0f);
+    } else {
+        render_bootsplash_frame(g, 0, 4.0f, stage_default_label(0), 1.0f);
+    }
+    gfx_stage_fb(g, &disp);
+
+    if (!disp.was_active)
+        backlight_off();
+    if (drm_disp_activate(&disp) != 0) {
+        free(g);
         gfx_fonts_close();
         drm_disp_close(&disp);
         return 1;
     }
+    if (!disp.was_active) {
+        drm_disp_dirty(&disp, 0, 0, disp.width - 1, disp.height - 1);
+        usleep(35000);
+    }
+    backlight_set(saved_pct);
 
     if (charger_mode) {
         int want_boot = run_offmode_charger_loop(g, &disp, saved_pct);
@@ -958,6 +990,29 @@ int main(int argc, char **argv)
 
         render_bootsplash_frame(g, (uint32_t)elapsed, progress, cur_label, lbl_fade);
         gfx_present(g, &disp);
+
+        if (g_handoff) {
+            /* Zero-snow / zero-black handoff to u60-screen-ui:
+             * 1. Present crisp 100% completion frame
+             * 2. Call DRM_IOCTL_DROP_MASTER while keeping disp.fd OPEN so drm_fb_release()
+             *    does NOT disable QPIC CRTC or cut vdd_vreg/avdd_vreg power to panel GRAM!
+             * 3. Wait until u60-screen-ui flips the active CRTC onto its own framebuffer
+             *    (/dev/.u60-screen-ready), then exit & free our old buffer invisibly! */
+            render_bootsplash_frame(g, (uint32_t)elapsed, 100.0f, "启动服务", 1.0f);
+            gfx_present(g, &disp);
+            drm_disp_drop_master(&disp);
+            FILE *dfp = fopen("/dev/.u60-bootsplash.dropped", "w");
+            if (dfp) {
+                fputs("1\n", dfp);
+                fclose(dfp);
+            }
+            for (int w = 0; w < 120 && !g_stop; w++) {
+                if (access("/dev/.u60-screen-ready", F_OK) == 0)
+                    break;
+                usleep(25000);
+            }
+            break;
+        }
 
         uint64_t frame_took = monotonic_ms() - now;
         if (frame_took < 25ULL && !g_stop)

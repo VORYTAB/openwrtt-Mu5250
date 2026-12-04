@@ -24,6 +24,14 @@ tune_ini_file() {
 		kv["TSOEnable"] = "1"
 		kv["GROEnable"] = "1"
 		kv["dp_rx_fisa_enable"] = "1"
+		kv["dp_rx_fst_in_cmem"] = "1"
+		kv["dp_rx_flow_search_table_size"] = "256"
+		kv["dp_rx_fisa_lru_del_enable"] = "1"
+		kv["dp_rx_refill_buff_pool"] = "1"
+		kv["dp_reo_dst_ring"] = "3584"
+		kv["dp_max_clients"] = "64"
+		kv["cfr_disable"] = "1"
+		kv["spectral_disable"] = "1"
 		kv["gRuntimePM"] = "2"
 		kv["gRuntimePMDelay"] = "500"
 		kv["dp_tx_desc"] = "2048"
@@ -41,16 +49,24 @@ tune_ini_file() {
 		order[6]  = "TSOEnable"
 		order[7]  = "GROEnable"
 		order[8]  = "dp_rx_fisa_enable"
-		order[9]  = "gRuntimePM"
-		order[10] = "gRuntimePMDelay"
-		order[11] = "dp_tx_desc"
-		order[12] = "dp_tx_ext_desc"
-		order[13] = "dp_tx_compl_ring_size"
-		order[14] = "gBusBandwidthHighThreshold"
-		order[15] = "gBusBandwidthVeryHighThreshold"
-		order[16] = "RX_THREAD_CPU_AFFINITY_MASK"
-		order[17] = "RX_THREAD_UL_CPU_AFFINITY_MASK"
-		n_keys = 17
+		order[9]  = "dp_rx_fst_in_cmem"
+		order[10] = "dp_rx_flow_search_table_size"
+		order[11] = "dp_rx_fisa_lru_del_enable"
+		order[12] = "dp_rx_refill_buff_pool"
+		order[13] = "dp_reo_dst_ring"
+		order[14] = "dp_max_clients"
+		order[15] = "cfr_disable"
+		order[16] = "spectral_disable"
+		order[17] = "gRuntimePM"
+		order[18] = "gRuntimePMDelay"
+		order[19] = "dp_tx_desc"
+		order[20] = "dp_tx_ext_desc"
+		order[21] = "dp_tx_compl_ring_size"
+		order[22] = "gBusBandwidthHighThreshold"
+		order[23] = "gBusBandwidthVeryHighThreshold"
+		order[24] = "RX_THREAD_CPU_AFFINITY_MASK"
+		order[25] = "RX_THREAD_UL_CPU_AFFINITY_MASK"
+		n_keys = 25
 		printed_end = 0
 	}
 	{
@@ -118,17 +134,69 @@ tune_ini_all() {
 	done
 }
 
+tune_zram() {
+	if [ -b /dev/zram0 ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
+		if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" = "0" ]; then
+			echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || \
+				echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || :
+			echo 268435456 > /sys/block/zram0/disksize 2>/dev/null || :
+		fi
+		mkswap /dev/zram0 >/dev/null 2>&1 || :
+		swapon -p 32758 /dev/zram0 >/dev/null 2>&1 || swapon /dev/zram0 >/dev/null 2>&1 || :
+	fi
+	sysctl -qw vm.page-cluster=0 vm.swappiness=30 2>/dev/null || :
+}
+
+load_stock_ko() {
+	_ko_rel="$1"
+	if [ -f "/lib/modules/$_ko_rel" ] && [ -x /sbin/insmod ]; then
+		/sbin/insmod "/lib/modules/$_ko_rel" >/dev/null 2>&1 || :
+	elif [ -f "/proc/1/root/lib/modules/$_ko_rel" ] && [ -x /proc/1/root/sbin/insmod ]; then
+		chroot /proc/1/root /sbin/insmod "/lib/modules/$_ko_rel" >/dev/null 2>&1 || :
+	fi
+}
+
+tune_sfe() {
+	# Load signed Qualcomm Shortcut-FE IPv4/IPv6 fastpath engines and register rmnet_data0
+	# as the Raw-IP cellular WAN prefix BEFORE arming shortcut-fe-cm (sfe_ipv4.c:3626)
+	[ -d /sys/module/shortcut_fe ] || load_stock_ko "shortcut_fe/shortcut-fe.ko"
+	[ -d /sys/module/shortcut_fe_ipv6 ] || load_stock_ko "shortcut_fe/shortcut-fe-ipv6.ko"
+	if [ -e /proc/ipv4_iface_name ] && [ "$(cat /proc/ipv4_iface_name 2>/dev/null || :)" != "rmnet_data0" ]; then
+		echo "rmnet_data0" > /proc/ipv4_iface_name 2>/dev/null || :
+	fi
+	if [ -e /proc/ipv6_iface_name ] && [ "$(cat /proc/ipv6_iface_name 2>/dev/null || :)" != "rmnet_data0" ]; then
+		echo "rmnet_data0" > /proc/ipv6_iface_name 2>/dev/null || :
+	fi
+	[ -d /sys/module/shortcut_fe_cm ] || load_stock_ko "shortcut_fe/shortcut-fe-cm.ko"
+}
+
 tune_runtime() {
 	# 0. Ensure btpower.ko is bound on soc:bt_wcn7850 so all 5 WCN7851 RPMh regulators
 	#    reach state_synced=1 (required for SDX75 AOSS/CXSD/DDR deep system sleep!)
-	if [ ! -e /sys/bus/platform/drivers/bt_power ] && [ -x /proc/1/root/sbin/insmod ]; then
-		chroot /proc/1/root /sbin/insmod /lib/modules/bt/btpower.ko >/dev/null 2>&1 || :
-	fi
+	[ -e /sys/bus/platform/drivers/bt_power ] || load_stock_ko "bt/btpower.ko"
 	[ -w /sys/power/wake_unlock ] && { echo "dummy_vote_for_reboot" > /sys/power/wake_unlock; } 2>/dev/null || :
 
-	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851
-	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
-		echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null || :
+	# 0b. Enable 256MB zstd ZRAM + Qualcomm SFE IPv4/IPv6 forwarding acceleration
+	tune_zram
+	tune_sfe
+
+	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851 ONLY when all wlan* vdevs are DOWN (PSOC idle)
+	#    (wlan_hdd_main.c:14957 executes pld_set_pcie_gen_speed + pld_idle_restart inside 100ms PSOC idle timer;
+	#     writing while wlan0/wlan2 are UP leaves a deferred restart armed!)
+	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ] && [ ! -f /dev/.u60-wlan-gen3-done ]; then
+		_any_wlan_up=0
+		for _wf in /sys/class/net/wlan*/flags; do
+			[ -r "$_wf" ] || continue
+			_fl="$(cat "$_wf" 2>/dev/null || echo 0)"
+			if [ $(( _fl & 1 )) -ne 0 ] 2>/dev/null; then
+				_any_wlan_up=1
+				break
+			fi
+		done
+		if [ "$_any_wlan_up" = "0" ]; then
+			echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null && \
+				echo 1 > /dev/.u60-wlan-gen3-done 2>/dev/null || :
+		fi
 	fi
 
 	# 2. Qualcomm SDX75 CPU scheduler, LPM s2idle & LPDDR4X/LPDDR5 Bus DCVS

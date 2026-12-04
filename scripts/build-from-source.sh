@@ -21,9 +21,11 @@ FT_VER="2.13.3"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 BINS_ONLY=0
+DOWNLOAD_ONLY=0
 BASE_URL="http://192.168.0.2:8000"
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --download-only) DOWNLOAD_ONLY=1; shift ;;
         --bins-only) BINS_ONLY=1; shift ;;
         --base-url)
             [ "$#" -ge 2 ] || { echo "--base-url requires a URL argument" >&2; exit 1; }
@@ -35,6 +37,56 @@ while [ "$#" -gt 0 ]; do
 done
 
 mkdir -p "$WORK_DIR" "$OUT_BIN_DIR" "$OUT_BUILD_DIR"
+
+# Verify and cache FreeType source archive before starting long OpenWrt builds
+DL_DIR="${DL_DIR:-$OUT_BUILD_DIR/cache/dl}"
+mkdir -p "$DL_DIR"
+export DL_DIR="$(cd "$DL_DIR" && pwd)"
+FT_ARCHIVE="$DL_DIR/freetype-$FT_VER.tar.xz"
+FT_SHA256="0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289"
+
+verify_freetype() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$FT_SHA256" "$1" | sha256sum -c - >/dev/null 2>&1
+    else
+        printf '%s  %s\n' "$FT_SHA256" "$1" | shasum -a 256 -c - >/dev/null 2>&1
+    fi
+}
+
+download_freetype() (
+    set -e
+    if [ -f "$FT_ARCHIVE" ] && verify_freetype "$FT_ARCHIVE"; then
+        echo "==> FreeType download cache verified ($FT_ARCHIVE)"
+        exit 0
+    fi
+    rm -f "$FT_ARCHIVE"
+    tmp="$(mktemp "$FT_ARCHIVE.part.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    for url in \
+        "https://download.savannah.gnu.org/releases/freetype/freetype-$FT_VER.tar.xz" \
+        "https://downloads.sourceforge.net/project/freetype/freetype2/$FT_VER/freetype-$FT_VER.tar.xz" \
+        "https://sources.buildroot.net/freetype/freetype-$FT_VER.tar.xz"; do
+        echo "==> Downloading FreeType from $url"
+        if curl --fail --location --show-error --silent --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 --retry-all-errors \
+            -o "$tmp" "$url" && verify_freetype "$tmp"; then
+            mv -f "$tmp" "$FT_ARCHIVE"
+            exit 0
+        fi
+        echo "WARNING: FreeType download or checksum failed: $url" >&2
+        rm -f "$tmp"
+    done
+    echo "ERROR: all FreeType download sources failed" >&2
+    exit 1
+)
+
+if [ "$DOWNLOAD_ONLY" = "1" ] || [ ! -f "$FT_DIR/lib/libfreetype.a" ]; then
+    echo "==> Preflight: verifying FreeType source archive"
+    download_freetype
+fi
+if [ "$DOWNLOAD_ONLY" = "1" ]; then
+    exit 0
+fi
 
 # ------------------------------------------------------------------------------
 # Step 1: Build OpenWrt 25.12 Base Rootfs & Toolchain (aarch64_generic / musl)
@@ -116,10 +168,8 @@ if [ ! -f "$FT_DIR/lib/libfreetype.a" ]; then
     echo "==> [2/4] Cross-compiling FreeType $FT_VER static library..."
     FT_SRC="$WORK_DIR/freetype-$FT_VER"
     if [ ! -d "$FT_SRC" ]; then
-        curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-${FT_VER}.tar.xz" \
-            -o "$WORK_DIR/freetype.tar.xz"
-        tar -xJf "$WORK_DIR/freetype.tar.xz" -C "$WORK_DIR"
-        rm -f "$WORK_DIR/freetype.tar.xz"
+        verify_freetype "$FT_ARCHIVE"
+        tar -xJf "$FT_ARCHIVE" -C "$WORK_DIR"
     fi
     pushd "$FT_SRC" >/dev/null
     CC="$CC" CFLAGS="-O2 -ffunction-sections -fdata-sections -I$TGT_DIR/usr/include" \
@@ -153,8 +203,9 @@ QMI_LIBS="-L$TGT_DIR/usr/lib -Wl,-rpath-link,$TGT_DIR/usr/lib -lqmi-glib -lqrtr-
     -lssl -lcrypto -ldl -lpthread -lm -o "$OUT_BIN_DIR/u60-voiced"
 "$CC" $COMMON_CFLAGS $QMI_CFLAGS "$REPO_ROOT/src/u60-qmi-wwan.c" -Wl,--gc-sections $QMI_LIBS -o "$OUT_BIN_DIR/u60-qmi-wwan"
 "$CC" $COMMON_CFLAGS $QMI_CFLAGS "$REPO_ROOT/src/u60-nas-ctl.c"  -Wl,--gc-sections $QMI_LIBS -o "$OUT_BIN_DIR/u60-nas-ctl"
+"$CC" $COMMON_CFLAGS "$REPO_ROOT/src/u60-sim.c"                  -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-sim"
 
-for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl; do
+for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl u60-sim; do
     [ -f "$OUT_BIN_DIR/$b" ] && "$STRIP" "$OUT_BIN_DIR/$b" && chmod 0755 "$OUT_BIN_DIR/$b"
 done
 for b in procd dropbearconvert; do

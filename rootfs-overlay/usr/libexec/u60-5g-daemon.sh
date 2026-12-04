@@ -179,20 +179,20 @@ ip link set dev rmnet_ipa0 up || {
 }
 
 if [ ! -d /sys/class/net/rmnet_data0 ]; then
-	log "Creating rmnet_data0 (mux_id=1, flags=0x0071) + initializing rmnet_ipa0 IPA formats"
-	if [ -x "$DIAG_LOADER" ] && [ -x /proc/1/root/usr/bin/rmnetcli ]; then
-		"$DIAG_LOADER" --library-path "$DIAG_LIBPATH" /proc/1/root/usr/bin/rmnetcli -n newlink rmnet_ipa0 rmnet_data0 1 113 >/dev/null 2>&1 || :
-		"$DIAG_LOADER" --library-path "$DIAG_LIBPATH" /proc/1/root/usr/bin/rmnetcli -n uplinkparam rmnet_ipa0 rmnet_data0 20 4095 3000000 0 >/dev/null 2>&1 || :
-	fi
+	log "Creating rmnet_data0 (mux_id=1, flags=0x80000071, ul_agg=8KB/20pkts) + initializing IPAv5.5 pipes"
+	/usr/sbin/u60-ipa-ctl init rmnet_ipa0 1 rmnet_data0 || log "u60-ipa-ctl init warning"
 	if [ ! -d /sys/class/net/rmnet_data0 ]; then
 		ip link add link rmnet_ipa0 name rmnet_data0 type rmnet mux_id 1 \
 			ingress-deaggregation on ingress-mapv5-checksum on egress-mapv5-checksum on || {
 			log "ip link add rmnet_data0 failed"
 			exit 1
 		}
+		/usr/sbin/u60-ipa-ctl init rmnet_ipa0 1 rmnet_data0 || :
 	fi
-	/usr/sbin/u60-ipa-ctl init rmnet_ipa0 1 rmnet_data0 || log "u60-ipa-ctl init warning"
 	rm -f /tmp/run/u60-dpm.ifindex
+else
+	# Ensure existing rmnet_data0 has QMAPv5 UL aggregation (0x80000071 + 8KB page-recycle) & GRO_HW active
+	/usr/sbin/u60-ipa-ctl vnd rmnet_ipa0 1 rmnet_data0 >/dev/null 2>&1 || :
 fi
 
 # 3. Send QMI_DPM_OPEN_PORT (rx=2, tx=30) + WDA QMAPv5 (32000B DL aggr) once per MPSS boot/SSR
@@ -220,6 +220,51 @@ sysctl -qw net.ipv6.conf.default.forwarding=1
 # Arm MPSS OTA QoS capture (0xB800 5GSM + 0xB0E2 LTE ESM) BEFORE establishing PDU session
 run_qmi_diag arm-ambr >/dev/null 2>&1 || :
 
+# Honor persistent user SIM slot preference (/data/openwrt-custom/state/sim-pref) if present
+SIM_PREF_FILE="/data/openwrt-custom/state/sim-pref"
+if [ -s "$SIM_PREF_FILE" ] && [ -x /usr/sbin/u60-sim ]; then
+	want_sim="$(tr -d ' \t\r\n' < "$SIM_PREF_FILE" 2>/dev/null || :)"
+	if [ "$want_sim" = "external" ] || [ "$want_sim" = "internal" ]; then
+		cur_sim="$(/usr/sbin/u60-sim current 2>/dev/null || :)"
+		if [ -n "$cur_sim" ] && [ "$cur_sim" != "unknown" ] && [ "$cur_sim" != "$want_sim" ]; then
+			log "Restoring preferred SIM slot: $want_sim (was $cur_sim)"
+			/usr/sbin/u60-sim set "$want_sim" >/dev/null 2>&1 || :
+		fi
+	fi
+fi
+
+# Resolve live GW provisioning once per dial (wait peacefully if no SIM is inserted so procd never respawn-locks)
+SUB=0
+if [ -x /usr/sbin/u60-sim ]; then
+	logged_wait=0
+	while :; do
+		sim_st="$(/usr/sbin/u60-sim status 2>/dev/null || echo unknown)"
+		case "$sim_st" in
+			external) SUB=1; break ;;
+			internal) SUB=2; break ;;
+			both)
+				if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then
+					SUB=2
+				else
+					SUB=0
+				fi
+				break
+				;;
+			*)
+				if [ "$logged_wait" = "0" ]; then
+					log "Waiting for an active SIM subscription (status=$sim_st)..."
+					logged_wait=1
+				fi
+				sleep 5 &
+				wait $! || exit 0
+				;;
+		esac
+	done
+fi
+PROFILE=1
+[ "$SUB" = "2" ] && PROFILE=0
+unset U60_CALL_USER U60_CALL_PASS U60_CALL_AUTH
+
 # Apply user APN & PDP IP-family configuration from /data/openwrt-custom/state/apn-cfg.json if present
 APN_CFG="/data/openwrt-custom/state/apn-cfg.json"
 IP_FAM=46
@@ -241,12 +286,15 @@ if [ -s "$APN_CFG" ]; then
 		*) cfg_auth="NONE" ;;
 	esac
 	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
-		qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${cfg_apn},pdp-type=${cfg_pdp},auth=${cfg_auth},username=${cfg_user},password=${cfg_pass}" >/dev/null 2>&1 || :
+		if [ "$SUB" = "2" ]; then
+			export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
+		else
+			qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${cfg_apn},pdp-type=${cfg_pdp},auth=${cfg_auth},username=${cfg_user},password=${cfg_pass}" >/dev/null 2>&1 || :
+		fi
 		APN_ARGS="--apn=$cfg_apn"
-		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth"
-	else
+		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
+	elif [ "$SUB" != "2" ]; then
 		auto_apn=""
-		uim_imsi="$(qmicli -d qrtr://3 --uim-get-card-status 2>/dev/null || :)"
 		srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
 		mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
 		mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
@@ -258,14 +306,13 @@ if [ -s "$APN_CFG" ]; then
 				15)                             auto_apn="cbnet" ;;
 			esac
 		fi
-		[ -n "$uim_imsi" ] || :
 		qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${auto_apn},pdp-type=${cfg_pdp},auth=NONE,username=,password=" >/dev/null 2>&1 || :
 	fi
 fi
 
-log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
+log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
 # shellcheck disable=SC2086
-/usr/sbin/u60-qmi-wwan --node=3 --ep-iface=1 --mux-id=1 --profile=1 \
+/usr/sbin/u60-qmi-wwan --node=3 --ep-iface=1 --mux-id=1 --profile="$PROFILE" --subscription="$SUB" \
 	--ip-family="$IP_FAM" $APN_ARGS \
 	--rx-pipe="$RX_PIPE" --tx-pipe="$TX_PIPE" \
 	$COLD_FLAG --state-file="$STATE_FILE" &
@@ -323,22 +370,33 @@ fi
 if [ -n "${IPV6_ADDR:-}" ]; then
 	# Extract 3GPP /64 prefix (first 4 hextets) so br-lan gets native global SLAAC /64
 	# while rmnet_data0 holds its /128 address + default route via carrier gateway.
+	# IMPORTANT: When Wi-Fi Repeater (wlan0 STA) is actively connected, keep IPV6_ADDR/128 on rmnet_data0
+	# for fast fallback, but DO NOT install cellular IPv6 default route or LAN SLAAC /64 prefix!
 	pfx64="$(printf '%s\n' "$IPV6_ADDR" | awk -F: '{printf "%s:%s:%s:%s", $1, $2, $3, $4}')"
+	rep_active=0
+	grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null && rep_active=1
 	ip -6 route flush dev rmnet_data0 scope global 2>/dev/null || :
 	ip -6 addr flush dev rmnet_data0 scope global 2>/dev/null || :
 	ip -6 route del "${pfx64}::/64" dev rmnet_data0 2>/dev/null || :
 	ip -6 addr replace "${IPV6_ADDR}/128" dev rmnet_data0
 	if [ -n "${IPV6_GW:-}" ]; then
 		ip -6 route replace "${IPV6_GW}/128" dev rmnet_data0
-		ip -6 route replace default via "$IPV6_GW" dev rmnet_data0 metric 20
+	fi
+	if [ "$rep_active" = "0" ]; then
+		if [ -n "${IPV6_GW:-}" ]; then
+			ip -6 route replace default via "$IPV6_GW" dev rmnet_data0 metric 20
+		else
+			ip -6 route replace default dev rmnet_data0 metric 20
+		fi
 	else
-		ip -6 route replace default dev rmnet_data0 metric 20
+		ip -6 route del default dev rmnet_data0 2>/dev/null || :
+		log "IPv6 session ready (${IPV6_ADDR}/128); default route & LAN SLAAC suppressed while Wi-Fi Repeater is active"
 	fi
 
-	# Delegate the 3GPP /64 prefix to br-lan for native LAN/Wi-Fi SLAAC
+	# Delegate the 3GPP /64 prefix to br-lan for native LAN/Wi-Fi SLAAC (only when Wi-Fi Repeater is NOT active)
 	# IMPORTANT: Do NOT call `ubus call network reload` here — rebuilding br-lan bounces usb1
 	# (f_ncm NOTIFY_NETWORK_CONNECTION 0->1), which wedges macOS AppleUSBNCMData TX!
-	if [ -n "$pfx64" ]; then
+	if [ -n "$pfx64" ] && [ "$rep_active" = "0" ]; then
 		old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
 		if [ "$old_pfx" != "${pfx64}::/64" ]; then
 			[ -n "$old_pfx" ] && ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :

@@ -151,10 +151,10 @@ start_hal() {
 		ln -sf /proc/1/root/usr/lib/audio.primary.default.so /usr/lib/hw/audio.primary.default.so
 	fi
 
-	# 4. Ensure exactly 1 instance each of diag-router (keeps agm_server libdiag socket connected
-	#    at 0% CPU and suppresses Diag_Lib syslog spam), servicemanager, agm_server, and csd_server
+	# 4. Ensure single stock-jailed diag-router (keeps agm_server libdiag socket connected
+	#    at 0% CPU and avoids root MHI USB handle thread storm), servicemanager, agm_server, and csd_server
 	if ubus call service list '{"name":"u60-voice"}' 2>/dev/null | grep -q '"diag_router"'; then
-		for _dw in 1 2 3; do
+		for _dw in 1 2 3 4; do
 			[ "$(count_proc_arg '/usr/bin/diag-router')" -ge 1 ] && break
 			sleep 1
 		done
@@ -164,14 +164,16 @@ start_hal() {
 		cleanup_stray_diag
 		sleep 1
 		dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
-		if [ "$dr_cnt" -gt 1 ]; then
-			kill_proc_arg '/usr/bin/diag-router' KILL
-			sleep 1
-			dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
-		fi
 	fi
 	if [ "$dr_cnt" -eq 0 ]; then
-		spawn_clean_daemon /proc/1/root/usr/bin/diag-router
+		if [ -x /proc/1/root/sbin/ujail ] && [ -e /proc/1/root/etc/capabilities/diag-router.json ]; then
+			(
+				exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || :
+				exec /usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system -C /etc/capabilities/diag-router.json -- /usr/bin/diag-router </dev/null >/dev/null 2>&1
+			) &
+		else
+			spawn_clean_daemon /proc/1/root/usr/bin/diag-router
+		fi
 		sleep 1
 	fi
 
@@ -254,8 +256,8 @@ stop_hal() {
 }
 
 cleanup_stray_diag() {
-	# Kill only unmanaged diag-router instances (whose PID does NOT match procd's
-	# u60-voice.diag_router instance) before/after procd registers diag_router.
+	# Kill only unmanaged diag-router instances (whose PID and PPid do NOT match procd's
+	# u60-voice.diag_router ujail supervisor) before/after procd registers diag_router.
 	managed_pid="$(ubus call service list '{"name":"u60-voice"}' 2>/dev/null | \
 		jsonfilter -e '@["u60-voice"].instances.diag_router.pid' 2>/dev/null || :)"
 	killed_any=0
@@ -265,6 +267,8 @@ cleanup_stray_diag() {
 		pid="${pid%/cmdline}"
 		[ "$pid" = "$$" ] && continue
 		[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
+		ppid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || :)"
+		[ -n "$managed_pid" ] && [ "$ppid" = "$managed_pid" ] && continue
 		line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
 		if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
 			kill -TERM "$pid" 2>/dev/null || :
@@ -279,6 +283,8 @@ cleanup_stray_diag() {
 			pid="${pid%/cmdline}"
 			[ "$pid" = "$$" ] && continue
 			[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
+			ppid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || :)"
+			[ -n "$managed_pid" ] && [ "$ppid" = "$managed_pid" ] && continue
 			line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
 			if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
 				kill -KILL "$pid" 2>/dev/null || :

@@ -15,7 +15,7 @@ cmd="${1:-status}"
 
 show_status() {
 	active="stock-b31"
-	if [ "${container:-}" = "u60" ] || { [ -f /tmp/.u60-custom-procd.pid ] && kill -0 "$(cat /tmp/.u60-custom-procd.pid 2>/dev/null)" 2>/dev/null; } || { [ -f /etc/openwrt_release ] && grep -q "25\.12\.6" /etc/openwrt_release 2>/dev/null; }; then
+	if [ / -ef "$CUSTOM_BASE/current" ] || [ ! / -ef /proc/1/root ] || [ "${container:-}" = "u60" ] || { [ -f /tmp/.u60-custom-procd.pid ] && kill -0 "$(cat /tmp/.u60-custom-procd.pid 2>/dev/null)" 2>/dev/null; } || { [ -f /etc/openwrt_release ] && grep -q "25\.12" /etc/openwrt_release 2>/dev/null; }; then
 		active="openwrt-25.12.6"
 	fi
 	mode="$(cat "$MODE_FILE" 2>/dev/null || echo stock)"

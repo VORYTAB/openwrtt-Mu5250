@@ -187,6 +187,8 @@ if (action == 'status') {
 	respond(200, sh_json('/usr/bin/u60-ctl neighbors'));
 } else if (action == 'neighbors_sweep') {
 	respond(200, sh_json('/usr/bin/u60-ctl neighbors-sweep'));
+} else if (action == 'set_sim') {
+	respond(200, sh_json(`/usr/bin/u60-ctl set-sim ${sq(body.slot || '')}`));
 } else if (action == 'set_mode') {
 	respond(200, sh_json(`/usr/bin/u60-ctl set-mode ${sq(body.mode || 'auto')}`));
 } else if (action == 'plmn_scan') {

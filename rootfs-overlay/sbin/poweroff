@@ -1,7 +1,11 @@
 #!/bin/sh
 # Safe hardware poweroff wrapper for OpenWrt 25.12.6 subreaper userspace on ZTE U60 Pro (B31).
-# Supports `poweroff -d <sec>`, stops WDS 5G session cleanly, saves battery %, flushes ZTE fuel-gauge
-# state, records off-mode charging intent when VBUS is attached, and triggers ZTE PMIC poweroff.
+# Symmetrically holds dummy_vote_for_reboot wakelock, enforces single-entry anti-crash lock, stops WDS 5G cleanly,
+# saves battery %, flushes ZTE fuel-gauge state, records off-mode charging intent, and triggers ZTE PMIC poweroff.
+
+echo off > /sys/power/autosleep 2>/dev/null || :
+echo "dummy_vote_for_reboot" > /sys/power/wake_lock 2>/dev/null || :
+echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
 
 if [ "${1:-}" = "-d" ]; then
 	shift
@@ -10,6 +14,8 @@ if [ "${1:-}" = "-d" ]; then
 	(sleep "$delay"; exec /sbin/poweroff "$@") >/dev/null 2>&1 </dev/null &
 	exit 0
 fi
+
+mkdir /tmp/.u60-shutdown.lock 2>/dev/null || exit 0
 
 mkdir -p /data/openwrt-custom/state 2>/dev/null || :
 _cap="$(tr -d ' \t\r\n' < /sys/class/power_supply/battery/capacity 2>/dev/null || :)"
@@ -23,6 +29,8 @@ case "$_cap" in
 esac
 
 echo 0 > /sys/class/leds/led:lcd/brightness 2>/dev/null || :
+/etc/init.d/u60-modemd stop >/dev/null 2>&1 || :
+pkill -TERM -f '[u]60-qmi-diag' >/dev/null 2>&1 || :
 /etc/init.d/u60-5g stop >/dev/null 2>&1 || :
 
 # Match Stock zte_bsp_do_action_before_shutdown_sync so battery fuel-gauge & off-mode charging work cleanly

@@ -1015,6 +1015,7 @@ function get_live_status() {
 	let any_usb_carrier = false;
 	const USB_PEER_CACHE = '/tmp/u60-usb-peer.json';
 	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'usb2', 'usb3', 'ncm0']) {
+		if (udc_st != '' && udc_st != 'configured') break;
 		let lnk = fs.readlink(`/sys/class/net/${uif}`);
 		if (!lnk) continue;
 		if (substr(uif, 0, 3) == 'usb' && index(lnk, 'xhci') >= 0) continue;

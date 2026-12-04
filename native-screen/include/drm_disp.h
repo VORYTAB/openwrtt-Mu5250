@@ -26,7 +26,14 @@ typedef struct {
     uint64_t  map_size;
     struct drm_mode_modeinfo mode;
     int       crtc_active;
+    int       was_active;   /* 1 if CRTC was already powered on prior to our SETCRTC */
+    uint32_t  fb_epoch;
 } drm_disp_t;
+
+/* Two-phase zero-flicker init: open + allocate dumb buffer first, stage initial UI into d->fb, then activate CRTC. */
+int  drm_disp_open_alloc(drm_disp_t *d);
+int  drm_disp_activate(drm_disp_t *d);
+void drm_disp_drop_master(drm_disp_t *d);
 
 /* Returns 0 on success, negative errno-style code on failure. */
 int  drm_disp_init(drm_disp_t *d);

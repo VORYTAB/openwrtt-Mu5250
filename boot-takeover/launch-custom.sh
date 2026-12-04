@@ -288,7 +288,8 @@ ensure_openwrt_usb_gadget() {
 			esac
 			ip link set dev "$_uif" down 2>/dev/null || :
 			ip link set dev "$_uif" address "$_umac" 2>/dev/null || :
-			ip link set dev "$_uif" up 2>/dev/null || :
+			# Keep USB gadget netdev DOWN until OpenWrt netifd/u60-modemd enslaves it into br-lan
+			# so early frames before br-lan forwarding are not dropped outside the bridge.
 		fi
 	done
 }
@@ -300,10 +301,18 @@ for _u in 1 2 3 4 5; do
 done
 ensure_openwrt_usb_gadget
 
-# 3. Tune WCN7851 Wi-Fi 7 INI (6GHz 320MHz + TSOEnable=1 + gIPAConfig=0) in RAM via bind-mount BEFORE loading wlan.ko
+# 3. Tune WCN7851 Wi-Fi 7 INI (6GHz 320MHz + TSO/FISA + dp_max_clients=64 + dp_reo_dst_ring=3584 + gIPAConfig=0)
+#    in RAM via bind-mount STRICTLY BEFORE loading wlan.ko!
 #    CRITICAL: Keep Stock's persistent /etc/misc/wifi/WCNSS_qcom_cfg.ini at factory gIPAConfig=0x46d so booting
 #    Stock ZTE OS (which uses ipacm HW offload) never crashes in ps_iface.c:5629 when registering to 5G!
 echo "1|加载 WIFI 驱动" > /tmp/.u60-boot-stage 2>/dev/null || :
+if [ -d /sys/module/wlan ]; then
+	for _wd in /sys/class/net/wlan*; do
+		[ -e "$_wd" ] && ip link set dev "${_wd##*/}" down 2>/dev/null || :
+	done
+	rmmod wlan 2>/dev/null || :
+fi
+rm -f /dev/.u60-wlan-gen3-done 2>/dev/null || :
 umount -l /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
 if [ ! -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
 	mkdir -p /tmp/.u60-ro-root
@@ -323,13 +332,17 @@ if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f /etc/misc/wifi/WCNSS_qco
 elif [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ] && [ ! -s "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	cp -f /etc/misc/wifi/WCNSS_qcom_cfg.ini "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
 fi
-if [ -x "$ROOTFS/usr/libexec/u60-perf-tune.sh" ]; then
-	"$ROOTFS/usr/libexec/u60-perf-tune.sh" ini 2>/dev/null || :
+if [ -f "$ROOTFS/usr/libexec/u60-perf-tune.sh" ]; then
+	/bin/sh "$ROOTFS/usr/libexec/u60-perf-tune.sh" ini 2>/dev/null || :
 elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
 	       -e 's/^BandCapability=.*/BandCapability=7/' \
 	       -e 's/^gIPAConfig=.*/gIPAConfig=0/' \
 	       -e 's/^TSOEnable=.*/TSOEnable=1/' \
+	       -e 's/^dp_reo_dst_ring=.*/dp_reo_dst_ring=3584/' \
+	       -e 's/^dp_max_clients=.*/dp_max_clients=64/' \
+	       -e 's/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=1/' \
+	       -e 's/^dp_rx_refill_buff_pool=.*/dp_rx_refill_buff_pool=1/' \
 	       -e 's/^dp_tx_desc=.*/dp_tx_desc=2048/' \
 	       -e 's/^dp_tx_ext_desc=.*/dp_tx_ext_desc=2048/' \
 	       -e 's/^dp_tx_compl_ring_size=.*/dp_tx_compl_ring_size=2048/' "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
@@ -365,6 +378,13 @@ done
 
 if [ -d /sys/class/net/wlan0 ]; then
 	ip link set dev wlan0 down 2>/dev/null || :
+	# Trigger PCIe Gen3 (8.0 GT/s) speed upgrade while wlan0 is DOWN (PSOC idle) and wait 300ms
+	# so hdd_psoc_idle_timeout_callback (100ms) completes pld_set_pcie_gen_speed + pld_idle_restart cleanly!
+	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
+		echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null && \
+			echo 1 > /dev/.u60-wlan-gen3-done 2>/dev/null || :
+		usleep 300000 2>/dev/null || sleep 1
+	fi
 	ip link set dev wlan0 address "$mac_2g" 2>/dev/null || :
 	if [ ! -d /sys/class/net/wlan2 ]; then
 		iw dev wlan0 interface add wlan2 type __ap 2>/dev/null || :
@@ -374,7 +394,7 @@ if [ -d /sys/class/net/wlan0 ]; then
 		ip link set dev wlan2 address "$mac_5g" 2>/dev/null || :
 	fi
 fi
-[ -x "$ROOTFS/usr/libexec/u60-perf-tune.sh" ] && "$ROOTFS/usr/libexec/u60-perf-tune.sh" runtime 2>/dev/null || :
+[ -f "$ROOTFS/usr/libexec/u60-perf-tune.sh" ] && /bin/sh "$ROOTFS/usr/libexec/u60-perf-tune.sh" runtime 2>/dev/null || :
 
 # Disable raw IPv6 link-local/RS on physical QMAPv5 parent rmnet_ipa0 before OpenWrt starts
 # so un-muxed IPv6 headers never corrupt IPAv5.5 uplink QMAPv5 packet-length framing!

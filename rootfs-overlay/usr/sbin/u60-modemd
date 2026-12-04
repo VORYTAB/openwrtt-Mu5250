@@ -273,6 +273,14 @@ function decode_sms_pdu_summary(hex_str) {
 let prev_rx = null, prev_tx = null, prev_net_ms = 0;
 let prev_cpu_total = 0, prev_cpu_idle = 0;
 let prev_iccid = null;
+let prev_sim_session = null;
+let prev_current_sim = null;
+let sim_session = 'unknown';
+let current_sim = 'external';
+let has_external_sim = true;
+let has_internal_sim = false;
+let ext_sim_ready = false, int_sim_ready = false;
+let ext_card_state = 1, int_card_state = 0;
 let prev_wan_v4 = '';
 let last_valid_diag_ts = '';
 let invalidated_diag_ts = '';
@@ -323,51 +331,51 @@ function decode_iccid_bcd(bytes) {
 	return (length(raw) >= 15) ? raw : '';
 }
 
-function read_uim_iccid() {
-	let uim_iccid = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x2FE2');
-	let rm = match(uim_iccid, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (rm) {
-		let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
-		if (length(b) >= 9) {
-			let dec = decode_iccid_bcd(b);
-			if (length(dec) >= 15)
-				return { state: 'ready', iccid: dec };
-		}
-	}
-	let cs = sh('qmicli -d qrtr://3 --uim-get-card-status');
-	let slot1 = split(cs, 'Slot [2]:')[0] || cs;
-	if (index(slot1, "Card state: 'absent'") >= 0 || index(slot1, "Card state: 'error") >= 0)
-		return { state: 'absent', iccid: '' };
-	if (index(slot1, "Card state: 'present'") >= 0 && index(slot1, "Application state: 'ready'") >= 0) {
-		let imsi_fb = read_uim_imsi();
-		return { state: 'ready', iccid: imsi_fb ? ('IMSI-' + imsi_fb) : 'SIM-READY' };
-	}
-	if (index(slot1, "Card state: 'present'") >= 0)
-		return { state: 'initializing', iccid: '' };
-	return { state: cached_slow.sim_state || 'absent', iccid: '' };
+function active_sim_slot_name() {
+	if (current_sim == 'internal' || sim_session == 'internal') return 'internal';
+	return 'external';
+}
+
+function read_sim_ef(name) {
+	if (sim_session != 'external' && sim_session != 'internal' && sim_session != 'both') return [];
+	let slot = active_sim_slot_name();
+	let raw = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} ${name}`);
+	return match(raw, /^([0-9a-f]{2})+$/i) ? hex_to_bytes(raw) : [];
 }
 
 function read_uim_imsi() {
-	let uim_imsi = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x7FFF,0x6F07');
-	let rm = match(uim_imsi, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (rm) {
-		let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
-		if (length(b) >= 8) {
-			let d1 = (b[1] >> 4) & 0x0f;
-			let rest = swap_bcd(b, 2, (length(b) - 2) * 2);
-			let imsi_s = (d1 <= 9 ? ('' + d1) : '') + rest;
-			if (length(imsi_s) >= 14) return imsi_s;
-		}
+	let b = read_sim_ef('imsi');
+	if (length(b) >= 8) {
+		let d1 = (b[1] >> 4) & 0x0f;
+		let rest = swap_bcd(b, 2, (length(b) - 2) * 2);
+		let imsi_s = (d1 <= 9 ? ('' + d1) : '') + rest;
+		if (length(imsi_s) >= 14) return imsi_s;
 	}
 	return '';
 }
 
+function read_uim_iccid() {
+	let b = read_sim_ef('iccid');
+	if (length(b) >= 9) {
+		let dec = decode_iccid_bcd(b);
+		if (length(dec) >= 15)
+			return { state: 'ready', iccid: dec };
+	}
+	let is_int = (active_sim_slot_name() == 'internal');
+	let c_st   = is_int ? int_card_state : ext_card_state;
+	let a_rdy  = is_int ? int_sim_ready  : ext_sim_ready;
+	if (c_st == 0 || c_st == 2)
+		return { state: 'absent', iccid: '' };
+	if (c_st == 1 && a_rdy) {
+		let imsi_fb = read_uim_imsi();
+		return { state: 'ready', iccid: imsi_fb ? ('IMSI-' + imsi_fb) : (is_int ? 'SIM-INT-READY' : 'SIM-READY') };
+	}
+	return { state: 'initializing', iccid: '' };
+}
+
 function read_uim_spn() {
 	// 3GPP TS 31.102 EF_SPN (0x6F46): byte 0 = display condition, bytes 1..16 = SPN string
-	let uim_spn = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x7FFF,0x6F46');
-	let rm = match(uim_spn, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (!rm) return { spn: '', b2: 0 };
-	let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
+	let b = read_sim_ef('spn');
 	if (length(b) < 2) return { spn: '', b2: 0 };
 	let b2 = (b[0] >> 1) & 1;
 	if (b[1] == 0x80) {
@@ -395,8 +403,10 @@ function poll_operator_names() {
 	}
 	let pj = json(sh(`/usr/sbin/u60-nas-ctl plmn-name '${cached_modem.mcc}' '${cached_modem.mnc}'`) || '{}');
 	if (pj && pj.ok) {
-		if (pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
-		if (pj.spn_b2 != null && pj.spn_b2 >= 0) cached_slow.spn_b2 = pj.spn_b2;
+		if (active_sim_slot_name() != 'internal') {
+			if (pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
+			if (pj.spn_b2 != null && pj.spn_b2 >= 0) cached_slow.spn_b2 = pj.spn_b2;
+		}
 		cached_slow.nitz_long = pj.nitz_long || '';
 		cached_slow.nitz_short = pj.nitz_short || '';
 		cached_slow.pnn_long = pj.pnn_long || '';
@@ -426,6 +436,7 @@ function clear_sim_session_cache(sim_st) {
 	cached_slow.eons_long = '';
 	cached_slow.op_source = '';
 	cached_slow.sim_state = sim_st;
+	cached_slow.sms_meta = [];
 	cached_slow.sms_count = 0;
 	cached_slow.sms_latest_sender = '';
 	cached_slow.sms_latest_text = '';
@@ -433,11 +444,36 @@ function clear_sim_session_cache(sim_st) {
 }
 
 function poll_sim_hotswap() {
-	let u = read_uim_iccid();
+	let sj = json(sh('/usr/sbin/u60-sim info') || '{}') || {};
+	if (!sj.ok || (sj.session != 'external' && sj.session != 'internal' && sj.session != 'both' && sj.session != 'none')) {
+		return false; // transient lock/QRTR busy: retry next tick without disrupting data
+	}
+	sim_session      = sj.session;
+	current_sim      = (sj.current == 'external' || sj.current == 'internal' || sj.current == 'none')
+	                   ? sj.current
+	                   : ((sim_session == 'both') ? 'external' : sim_session);
+	has_external_sim = !!sj.has_external;
+	has_internal_sim = !!sj.has_internal;
+	ext_card_state   = int(sj.ext_card ?? (has_external_sim ? 1 : 0));
+	int_card_state   = int(sj.int_card ?? (has_internal_sim ? 1 : 0));
+	ext_sim_ready    = !!sj.ext_ready;
+	int_sim_ready    = !!sj.int_ready;
+
+	let changed = (prev_sim_session != null && prev_sim_session != sim_session) ||
+	              (prev_current_sim != null && prev_current_sim != current_sim);
+	prev_sim_session = sim_session;
+	prev_current_sim = current_sim;
+	if (changed) {
+		prev_iccid = null;
+		clear_sim_session_cache('initializing');
+		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
+	}
+
+	let u = (sim_session == 'none') ? { state: 'absent', iccid: '' } : read_uim_iccid();
 	if (u.state != 'ready') {
 		let was_ready = (prev_iccid != null && prev_iccid != '');
 		clear_sim_session_cache(u.state);
-		prev_iccid = '';
+		if (u.state == 'absent') prev_iccid = '';
 		cached_modem.registered = false;
 		cached_modem.roaming = false;
 		cached_modem.rat = (u.state == 'initializing') ? '识卡中' : '无卡';
@@ -451,7 +487,7 @@ function poll_sim_hotswap() {
 		cached_modem.bandwidth_mhz = 0;
 		cached_modem.signal_bars = 0;
 		cached_modem.carriers = [];
-		if (was_ready) {
+		if (was_ready && u.state == 'absent') {
 			// Flush stale WAN addresses immediately when SIM is physically removed
 			system('ip -4 addr flush dev rmnet_data0 >/dev/null 2>&1; ip -6 addr flush dev rmnet_data0 scope global >/dev/null 2>&1');
 		}
@@ -460,12 +496,12 @@ function poll_sim_hotswap() {
 
 	// SIM is ready with valid ICCID
 	let cur_iccid = u.iccid;
-	let swapped = (prev_iccid != null && cur_iccid != prev_iccid);
+	let swapped = changed || (prev_iccid != null && cur_iccid != prev_iccid);
 	cached_slow.sim_state = 'ready';
 	cached_slow.iccid = cur_iccid;
 
 	if (swapped) {
-		// Hot-swap detected (either absent -> Card 2, or fast Card 1 -> Card 2 swap)
+		// Hot-swap or Dual-SIM switch detected
 		if (last_valid_diag_ts != '')
 			invalidated_diag_ts = last_valid_diag_ts;
 		cached_slow.qci = 0;
@@ -484,6 +520,7 @@ function poll_sim_hotswap() {
 		cached_slow.zh_long = '';
 		cached_slow.eons_long = '';
 		cached_slow.op_source = '';
+		cached_slow.sms_meta = [];
 		cached_slow.sms_count = 0;
 		cached_slow.sms_latest_sender = '';
 		cached_slow.sms_latest_text = '';
@@ -492,7 +529,7 @@ function poll_sim_hotswap() {
 		// Arm OTA QoS switch + SMS routes, and bounce u60-5g so new SIM gets a clean PDU session
 		system(`${QMI_DIAG} arm-ambr >/dev/null 2>&1`);
 		system('/usr/sbin/u60-nas-ctl sms-init >/dev/null 2>&1 &');
-		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
+		if (!changed) system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
 		ambr_fast_retries = 15;
 	} else if (!cached_slow.imsi) {
 		cached_slow.imsi = read_uim_imsi();
@@ -826,15 +863,72 @@ function ensure_agm_diag_healthy(now_s) {
 	}
 	if (has_agm && !has_diag) {
 		g_missing_diag_strikes++;
-		// Wait 2 consecutive checks (~6-12s) so procd's 1s respawn handles normal restarts without racing
+		// Wait 2 consecutive checks (~6-12s) so procd's respawn handles normal restarts without racing
 		if (g_missing_diag_strikes >= 2) {
 			g_missing_diag_strikes = 0;
-			system('logger -t u60-modemd "agm_server active without diag-router; respawning diag-router" >/dev/null 2>&1');
-			system('(/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
+			system('logger -t u60-modemd "agm_server active without diag-router; respawning jailed diag-router" >/dev/null 2>&1');
+			if (fs.access('/proc/1/root/sbin/ujail') && fs.access('/proc/1/root/etc/capabilities/diag-router.json')) {
+				system('(/usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system -C /etc/capabilities/diag-router.json -- /usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
+			} else {
+				system('(/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
+			}
 		}
 	} else {
 		g_missing_diag_strikes = 0;
 	}
+}
+
+function push_cfg_channels(c) {
+	let chs = [];
+	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
+	if (bark_en && length(trim('' + (c.device_key || ''))) > 0) push(chs, 'bark');
+	if (c.wecom_enabled && length(trim('' + (c.wecom_webhook || ''))) > 0) push(chs, 'wecom');
+	if (c.tg_enabled && length(trim('' + (c.tg_bot_token || ''))) > 0 && length(trim('' + (c.tg_chat_id || ''))) > 0) push(chs, 'tg');
+	if (c.webhook_enabled && length(trim('' + (c.webhook_url || ''))) > 0) push(chs, 'webhook');
+	return chs;
+}
+
+function is_push_cfg_ready(c) {
+	return length(push_cfg_channels(c || {})) > 0;
+}
+
+function format_push_channels(chs) {
+	if (!chs || length(chs) == 0) return '未配置';
+	if (length(chs) == 1) {
+		if (chs[0] == 'bark') return 'Bark';
+		if (chs[0] == 'wecom') return '企业微信';
+		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'webhook') return 'Webhook';
+	}
+	let sn = [];
+	for (let x in chs) {
+		if (x == 'bark') push(sn, 'Bark');
+		else if (x == 'wecom') push(sn, '企微');
+		else if (x == 'tg') push(sn, 'TG');
+		else if (x == 'webhook') push(sn, 'Webhook');
+	}
+	return join('+', sn);
+}
+
+function load_bark_summary() {
+	let c = json(read_first(BARK_CFG, '{}') || '{}') || {};
+	let h = json(read_first(BARK_HIST, '') || read_first('/tmp/u60-bark-history.json', '[]') || '[]');
+	let last = (type(h) == 'array' && length(h) > 0) ? h[0] : null;
+	let chs = push_cfg_channels(c);
+	let has_ch = length(chs) > 0;
+	return {
+		enabled: !!(c.enabled && has_ch),
+		configured: has_ch,
+		channels: format_push_channels(chs),
+		server: c.server || 'https://api.day.app',
+		group: c.group || 'U60Pro短信',
+		auto_read_sms: !!c.auto_read_sms,
+		auto_read_missed_call: !!c.auto_read_missed_call,
+		last_time: last ? (last.push_time || '') : '',
+		last_ok: last ? (!!last.ok) : false,
+		last_sender: last ? (last.sender || '') : '',
+		last_detail: last ? (last.detail || '') : ''
+	};
 }
 
 function poll_sms_summary() {
@@ -1093,7 +1187,8 @@ function update_traffic_state(rx_b, tx_b) {
 		}
 	}
 
-	if (now_s - g_last_traf_save >= 30) {
+	let save_iv = (g_autosleep_mode == 's2idle' || (g_wifi_idle_sleeping && !g_has_usb_partner)) ? 900 : 30;
+	if (now_s - g_last_traf_save >= save_iv) {
 		g_last_traf_save = now_s;
 		fs.mkdir('/data/openwrt-custom/state');
 		fs.writefile(TRAF_LEDGER + '.tmp', sprintf('%J\n', {
@@ -1157,59 +1252,6 @@ function load_speedtest_cfg() {
 	let sel = int(j.selected || 0);
 	if (sel < 0 || sel >= length(nodes)) sel = 0;
 	return { selected: sel, nodes };
-}
-
-function push_cfg_channels(c) {
-	let chs = [];
-	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
-	if (bark_en && length(trim('' + (c.device_key || ''))) > 0) push(chs, 'bark');
-	if (c.wecom_enabled && length(trim('' + (c.wecom_webhook || ''))) > 0) push(chs, 'wecom');
-	if (c.tg_enabled && length(trim('' + (c.tg_bot_token || ''))) > 0 && length(trim('' + (c.tg_chat_id || ''))) > 0) push(chs, 'tg');
-	if (c.webhook_enabled && length(trim('' + (c.webhook_url || ''))) > 0) push(chs, 'webhook');
-	return chs;
-}
-
-function is_push_cfg_ready(c) {
-	return length(push_cfg_channels(c || {})) > 0;
-}
-
-function format_push_channels(chs) {
-	if (!chs || length(chs) == 0) return '未配置';
-	if (length(chs) == 1) {
-		if (chs[0] == 'bark') return 'Bark';
-		if (chs[0] == 'wecom') return '企业微信';
-		if (chs[0] == 'tg') return 'Telegram';
-		if (chs[0] == 'webhook') return 'Webhook';
-	}
-	let sn = [];
-	for (let x in chs) {
-		if (x == 'bark') push(sn, 'Bark');
-		else if (x == 'wecom') push(sn, '企微');
-		else if (x == 'tg') push(sn, 'TG');
-		else if (x == 'webhook') push(sn, 'Webhook');
-	}
-	return join('+', sn);
-}
-
-function load_bark_summary() {
-	let c = json(read_first(BARK_CFG, '{}') || '{}') || {};
-	let h = json(read_first(BARK_HIST, '') || read_first('/tmp/u60-bark-history.json', '[]') || '[]');
-	let last = (type(h) == 'array' && length(h) > 0) ? h[0] : null;
-	let chs = push_cfg_channels(c);
-	let has_ch = length(chs) > 0;
-	return {
-		enabled: !!(c.enabled && has_ch),
-		configured: has_ch,
-		channels: format_push_channels(chs),
-		server: c.server || 'https://api.day.app',
-		group: c.group || 'U60Pro短信',
-		auto_read_sms: !!c.auto_read_sms,
-		auto_read_missed_call: !!c.auto_read_missed_call,
-		last_time: last ? (last.push_time || '') : '',
-		last_ok: last ? (!!last.ok) : false,
-		last_sender: last ? (last.sender || '') : '',
-		last_detail: last ? (last.detail || '') : ''
-	};
 }
 
 let g_usb_prswap_tries = 0;
@@ -1582,18 +1624,25 @@ function manage_usb_typec_and_lan() {
 	let d_role = read_first('/sys/class/typec/port0/data_role', '');
 	let udc_state = read_first('/sys/class/udc/a600000.dwc3/state', '');
 	let usb_uev = read_first('/sys/class/power_supply/usb/uevent', '');
-	let pb_att_s = lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'));
-	let pb_attached = (pb_att_s != '' && pb_att_s != 'unattached' && pb_att_s != '0');
+	let has_port0_partner = fs.access('/sys/class/typec/port0/port0-partner');
+	let cc_att  = (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=1') >= 0) ||
+	              (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=2') >= 0) ||
+	              (read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0);
+	let pb_evt  = (read_num('/sys/class/power/zte_power/event_otg_power_bank_status', 0) > 0) ||
+	              (read_num('/sys/class/power/zte_power/event_power_bank_status', 0) > 0);
+	// Avoid waking SY6998 over I2C (powerbank_zte/attached) when unplugged with rev_mode==0
+	let pb_att_s = (rev_mode > 0 || has_port0_partner || cc_att || pb_evt)
+	               ? lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'))
+	               : 'unattached';
+	let pb_attached = pb_evt || (pb_att_s != '' && pb_att_s != 'unattached' && pb_att_s != '0');
 	let usb_on  = (read_num('/sys/class/power_supply/usb/online', 0) > 0) ||
 	              (read_num('/sys/class/power_supply/usb/voltage_now', 0) >= 4000000) ||
 	              (read_num('/sys/class/power/zte_power/event_charger_connected', 0) > 0) ||
 	              (read_num('/sys/class/power/zte_power/charger_zte/present_mbb', 0) > 0);
-	let is_otg  = (index(p_role, '[source]') >= 0) || (index(usb_uev, 'USB_OTG_MBB=1') >= 0) || pb_attached;
-	let cc_att  = (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=1') >= 0) ||
-	              (index(usb_uev, 'TYPEC_CC_ORIENTATION_MBB=2') >= 0) ||
-	              (read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0);
-	let udc_act = (udc_state == 'configured' || udc_state == 'addressed' || udc_state == 'suspended');
-	let has_partner = fs.access('/sys/class/typec/port0/port0-partner') || is_otg || usb_on || cc_att || udc_act;
+	let is_otg  = ((has_port0_partner || cc_att) && index(p_role, '[source]') >= 0) ||
+	              (index(usb_uev, 'USB_OTG_MBB=1') >= 0) || pb_attached;
+	let udc_act = (udc_state == 'configured' || udc_state == 'addressed');
+	let has_partner = has_port0_partner || is_otg || usb_on || cc_att || udc_act;
 	g_has_usb_partner = has_partner;
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
 		if (g_prev_usb_partner !== null && g_prev_usb_partner !== has_partner) {
@@ -1928,6 +1977,10 @@ function calc_sms_unread() {
 	return sms_unread;
 }
 
+let g_cached_bat_soh = 100;
+let g_cached_bat_cycles = -1;
+let g_last_bat_meta_s = 0;
+
 function build_full_state(ui_active) {
 	if (ui_active == null) ui_active = true;
 	let t_ms = now_monotonic_ms();
@@ -1998,9 +2051,18 @@ function build_full_state(ui_active) {
 	let usb_p_w  = usb_on ? (int((usb_v_mv * usb_i_ma) / 10000.0 + 0.5) / 100.0) : 0.0;
 
 	let rev_chg_mode = get_rev_chg_mode();
-	let pb_att_raw = lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'));
-	let pb_active  = (pb_att_raw != '' && pb_att_raw != 'unattached' && pb_att_raw != '0');
-	let pb_dbg     = pb_active ? read_first('/sys/class/power/zte_power/powerbank_zte/debug', '') : '';
+	let has_p0_now = fs.access('/sys/class/typec/port0/port0-partner');
+	let usb_uev_now = read_first('/sys/class/power_supply/usb/uevent', '');
+	let cc_now     = (index(usb_uev_now, 'TYPEC_CC_ORIENTATION_MBB=1') >= 0) ||
+	                 (index(usb_uev_now, 'TYPEC_CC_ORIENTATION_MBB=2') >= 0) ||
+	                 (read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0);
+	let pb_evt_now = (read_num('/sys/class/power/zte_power/event_otg_power_bank_status', 0) > 0) ||
+	                 (read_num('/sys/class/power/zte_power/event_power_bank_status', 0) > 0);
+	let pb_att_raw = (rev_chg_mode > 0 || has_p0_now || cc_now || pb_evt_now)
+	                 ? lc(read_first('/sys/class/power/zte_power/powerbank_zte/attached', 'unattached'))
+	                 : 'unattached';
+	let pb_active  = pb_evt_now || (pb_att_raw != '' && pb_att_raw != 'unattached' && pb_att_raw != '0');
+	let pb_dbg     = (pb_active && pb_att_raw != 'unattached') ? read_first('/sys/class/power/zte_power/powerbank_zte/debug', '') : '';
 	let pb_req_mv  = 0, pb_req_ma = 0;
 	let pm_req     = pb_dbg ? match(pb_dbg, /request power:\s*(\d+)mv\s+(\d+)ma/i) : null;
 	if (pm_req) {
@@ -2008,10 +2070,9 @@ function build_full_state(ui_active) {
 		pb_req_ma = int(pm_req[2]);
 	}
 	let typec_role = read_first('/sys/class/typec/port0/power_role', '');
-	let otg_out    = (index(typec_role, '[source]') >= 0) ||
-	                 (index(read_first('/sys/class/power_supply/usb/uevent', ''), 'USB_OTG_MBB=1') >= 0) ||
-	                 (read_num('/sys/class/power/zte_power/event_otg_power_bank_status', 0) > 0) ||
-	                 (read_num('/sys/class/power/zte_power/event_power_bank_status', 0) > 0) ||
+	let otg_out    = ((has_p0_now || cc_now) && index(typec_role, '[source]') >= 0) ||
+	                 (index(usb_uev_now, 'USB_OTG_MBB=1') >= 0) ||
+	                 pb_evt_now ||
 	                 pb_active;
 	let chg_susp   = read_num('/sys/class/power_supply/battery/charge_control_limit', 0) > 0;
 
@@ -2026,6 +2087,24 @@ function build_full_state(ui_active) {
 
 	let p_w     = (usb_on && usb_p_w > bat_p_w) ? usb_p_w : bat_p_w;
 	let chg     = (bat_st == 'Charging');
+	if (g_cached_bat_cycles < 0 || g_last_bat_meta_s == 0 || (now_s - g_last_bat_meta_s) >= 600) {
+		g_last_bat_meta_s = now_s;
+		let soh_v = int(read_num('/sys/class/qcom-battery/soh', -1));
+		if (soh_v <= 0 || soh_v > 100) {
+			let cf = read_num('/sys/class/power_supply/battery/charge_full', 0);
+			let cd = read_num('/sys/class/power_supply/battery/charge_full_design', 0);
+			soh_v = (cf > 0 && cd > 0) ? int((cf * 100) / cd) : 100;
+			if (soh_v > 100) soh_v = 100;
+			if (soh_v < 1) soh_v = 1;
+		}
+		g_cached_bat_soh = soh_v;
+		let cyc_v = int(read_num('/sys/class/power/zte_power/battery_zte/charging_cycles_record', -1));
+		if (cyc_v < 0)
+			cyc_v = int(read_num('/sys/class/power_supply/battery/cycle_count', 0));
+		g_cached_bat_cycles = cyc_v;
+	}
+	let bat_soh    = g_cached_bat_soh;
+	let bat_cycles = g_cached_bat_cycles;
 	let t_bat   = int(read_num('/sys/class/power_supply/battery/temp', 300) / 10);
 	let t_cpu   = int(read_num('/sys/class/thermal/thermal_zone16/temp', 40000) / 1000);
 	let t_mdm   = int(read_num('/sys/class/thermal/thermal_zone24/temp', 38000) / 1000);
@@ -2238,19 +2317,51 @@ function build_full_state(ui_active) {
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
 		let call_busy = (voice_obj.call_state != 'idle' && voice_obj.call_state != 'disabled') ||
 		                !!vj.vm_active || (voice_obj.ws_clients > 0);
-		let web_recent = (now_s - (int(read_first('/tmp/u60-web.active', '0')) || 0)) < 25;
+		let web_ts = int(read_first('/tmp/u60-web.active', '0')) || 0;
+		let web_recent = (web_ts > 0 && now_s >= web_ts - 60 && (now_s - web_ts) < 25);
+
+		let st_pid = int(read_first('/tmp/u60-speedtest.pid', '0')) || 0;
+		let speedtest_busy = false;
+		if (fs.access('/tmp/u60-speedtest.pid')) {
+			if (st_pid > 1 && fs.access(`/proc/${st_pid}`)) speedtest_busy = true;
+			else fs.unlink('/tmp/u60-speedtest.pid');
+		}
+
+		let sw_st = fs.stat('/tmp/u60-nbr-sweep');
+		let nbr_sweep_busy = false;
+		if (sw_st) {
+			if (now_s >= sw_st.mtime - 60 && (now_s - sw_st.mtime) < 180) nbr_sweep_busy = true;
+			else if ((now_s - sw_st.mtime) >= 300) fs.unlink('/tmp/u60-nbr-sweep');
+		}
+
+		let nbr_st = fs.stat('/tmp/u60-nbr-active');
+		let nbr_recent = false;
+		if (nbr_st) {
+			let nbr_ts = int(read_first('/tmp/u60-nbr-active', '0')) || nbr_st.mtime || 0;
+			if (nbr_ts > 0 && now_s >= nbr_ts - 60 && (now_s - nbr_ts) < 55) nbr_recent = true;
+			else if (!nbr_sweep_busy && (now_s - nbr_ts) >= 90) fs.unlink('/tmp/u60-nbr-active');
+		}
+
+		let plmn_st = fs.stat('/tmp/u60-plmn-scanning');
+		let plmn_busy = false;
+		if (plmn_st) {
+			let plmn_ts = int(read_first('/tmp/u60-plmn-scanning', '0')) || plmn_st.mtime || 0;
+			if (plmn_ts > 0 && now_s >= plmn_ts - 60 && (now_s - plmn_ts) < 180) plmn_busy = true;
+			else if ((now_s - plmn_ts) >= 300) fs.unlink('/tmp/u60-plmn-scanning');
+		}
+
 		let keep_wifi_always_on = any_radio_en && (wifi_idle_off_min <= 0);
-		let three_idle_ok = (all_cli == 0) &&
+		let three_idle_ok = (w_cli == 0) &&
 		                    !scr_is_on &&
 		                    !has_usb_any &&
 		                    !keep_wifi_always_on &&
 		                    !web_recent &&
 		                    !call_busy &&
-		                    !fs.access('/tmp/u60-speedtest.pid') &&
-		                    !fs.access('/tmp/u60-nbr-sweep') &&
-		                    !fs.access('/tmp/u60-nbr-active') &&
-		                    !fs.access('/tmp/u60-plmn-scanning');
-		let deep_wait_sec = ((wifi_idle_off_min > 0) ? wifi_idle_off_min : 10) * 60;
+		                    !speedtest_busy &&
+		                    !nbr_sweep_busy &&
+		                    !nbr_recent &&
+		                    !plmn_busy;
+		let deep_wait_sec = any_radio_en ? (((wifi_idle_off_min > 0) ? wifi_idle_off_min : 10) * 60) : 60;
 		if (!three_idle_ok) {
 			g_idle_ready_since = 0;
 			g_want_s2idle_now = false;
@@ -2262,8 +2373,8 @@ function build_full_state(ui_active) {
 		} else {
 			if (g_idle_ready_since <= 0 || g_idle_ready_since > uptime)
 				g_idle_ready_since = uptime;
-			if ((uptime - g_idle_ready_since) >= deep_wait_sec && uptime >= 90) {
-				let wifi_ready_sleep = !any_radio_en || wifi_idle_sleeping;
+			if ((uptime - g_idle_ready_since) >= deep_wait_sec && uptime >= 60) {
+				let wifi_ready_sleep = !any_radio_en || wifi_idle_sleeping || fs.access('/tmp/u60-wifi-idle-sleep');
 				if (!wifi_ready_sleep) {
 					if (!fs.access('/tmp/u60-wifi-applying'))
 						system('/usr/sbin/u60-wifi-mgr idle-sleep >/dev/null 2>&1 &');
@@ -2311,6 +2422,10 @@ function build_full_state(ui_active) {
 		spn: cached_slow.spn,
 		plmn_name: cached_modem.plmn_name,
 		roaming: cached_modem.roaming,
+		sim_session,
+		current_sim,
+		has_external_sim,
+		has_internal_sim,
 		sim_state: cached_slow.sim_state,
 		rat: cached_modem.rat,
 		band: cached_modem.band,
@@ -2343,6 +2458,8 @@ function build_full_state(ui_active) {
 		warn_pct: traf.warn_pct,
 		today_wday: traf.today_wday,
 		battery_pct: bat_pct,
+		bat_soh,
+		bat_cycles,
 		charging: chg,
 		power_mode: p_mode,
 		otg_out,
@@ -2394,6 +2511,10 @@ function build_full_state(ui_active) {
 		/* Rich structured sections for LuCI & iPhone WebApp */
 		modem: {
 			...cached_modem,
+			sim_session,
+			current_sim,
+			has_external_sim,
+			has_internal_sim,
 			sim_state: cached_slow.sim_state,
 			spn: cached_slow.spn,
 			nitz_long: cached_slow.nitz_long,
@@ -2444,6 +2565,8 @@ function build_full_state(ui_active) {
 		voice: voice_obj,
 		power: {
 			battery_pct: bat_pct,
+			soh_pct: bat_soh,
+			cycle_count: bat_cycles,
 			status: bat_st,
 			mode: p_mode,
 			otg_out,
@@ -2598,7 +2721,8 @@ while (true) {
 		if (fs.access('/data/openwrt-custom/state/bark.json'))
 			system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
 	} else if (!ui_active) {
-		if ((!g_wifi_idle_sleeping || g_has_usb_partner) && (now_s - g_last_eco_wifi_s) >= 15) {
+		if ((!g_wifi_idle_sleeping || g_has_usb_partner || length(cached_wifi?.clients || []) > 0) &&
+		    (now_s - g_last_eco_wifi_s) >= 15) {
 			g_last_eco_wifi_s = now_s;
 			force_wifi_refresh = true;
 		}
@@ -2621,13 +2745,58 @@ while (true) {
 	}
 	build_full_state(ui_active);
 	tick++;
-	if (g_want_s2idle_now && !fs.access('/tmp/u60-screen.awake') && !has_any_active_wakelock()) {
-		if (fs.access('/sys/power/mem_sleep')) fs.writefile('/sys/power/mem_sleep', 's2idle\n');
-		let wc = fs.readfile('/sys/power/wakeup_count');
-		if (wc && length(trim(wc)) > 0 && fs.writefile('/sys/power/wakeup_count', wc) != null) {
-			fs.writefile('/sys/power/state', 'mem\n');
-			sleep(400);
-			continue;
+	if (g_want_s2idle_now) {
+		let has_fast_wake = function(ts_now) {
+			if (fs.access('/tmp/u60-screen.awake') ||
+			    fs.access('/tmp/u60-wake-sms') ||
+			    fs.access('/tmp/u60-wake-call') ||
+			    fs.access('/tmp/.u60-force-slow') ||
+			    fs.access('/sys/class/typec/port0/port0-partner'))
+				return true;
+			if (get_rev_chg_mode() > 0) return true;
+			if (read_num('/sys/class/power_supply/usb/online', 0) > 0 ||
+			    read_num('/sys/class/power_supply/usb/voltage_now', 0) >= 4000000 ||
+			    read_num('/sys/class/power/zte_power/event_charger_connected', 0) > 0 ||
+			    read_num('/sys/class/power/zte_power/event_otg_power_bank_status', 0) > 0 ||
+			    read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0)
+				return true;
+			let u_st = read_first('/sys/class/udc/a600000.dwc3/state', '');
+			if (u_st == 'configured' || u_st == 'addressed') return true;
+			let w_ts = int(read_first('/tmp/u60-web.active', '0')) || 0;
+			if (w_ts > 0 && ts_now >= w_ts - 60 && (ts_now - w_ts) < 25) return true;
+			let vs = json(read_first('/tmp/u60-voice-state.json', '') || '{}') || {};
+			if ((vs.call_state && vs.call_state != 'idle' && vs.call_state != 'disabled') ||
+			    vs.vm_active || int(vs.ws_clients || 0) > 0)
+				return true;
+			return false;
+		};
+		if (!has_fast_wake(time())) {
+			if (fs.access('/sys/power/mem_sleep') && index(read_first('/sys/power/mem_sleep', ''), '[s2idle]') < 0)
+				fs.writefile('/sys/power/mem_sleep', 's2idle\n');
+			let maint_anchor_s = time();
+			let entered_any = false;
+			while (g_want_s2idle_now && !has_fast_wake(time())) {
+				let wl_clear = false;
+				for (let w = 0; w < 4; w++) {
+					if (!has_any_active_wakelock()) {
+						wl_clear = true;
+						break;
+					}
+					if (has_fast_wake(time())) break;
+					sleep(250);
+				}
+				if (!wl_clear || has_fast_wake(time())) break;
+				let sf = fs.open('/sys/power/state', 'w');
+				if (!sf) break;
+				sf.write('mem\n');
+				sf.flush();
+				sf.close();
+				entered_any = true;
+				for (let k = 0; k < 3 && !has_fast_wake(time()); k++)
+					sleep(100);
+				if ((time() - maint_anchor_s) >= 300) break;
+			}
+			if (entered_any) continue;
 		}
 	}
 	let usb_negotiating = g_has_usb_partner && g_usb_attach_since_s > 0 && (now_s - g_usb_attach_since_s) < 35 &&
