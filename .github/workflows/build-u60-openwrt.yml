@@ -1,23 +1,36 @@
 name: build-u60-openwrt
 
-# 手动触发：仓库页面 Actions -> 左侧 build-u60-openwrt -> Run workflow
+# 手动触发：仓库页面 Actions -> 左侧 build-u60-openwrt -> Run workflow -> Run workflow
+# 直接构建上游最新代码，不需要同步 fork（上游经常强制推送，Sync fork 会失败）
 on:
   workflow_dispatch:
     inputs:
+      repo:
+        description: '要编译的仓库'
+        required: false
+        default: 'Jack-bin183/openwrt-Mu5250'
+      ref:
+        description: '分支或提交'
+        required: false
+        default: 'main'
       base_url:
         description: '安装脚本内置的固件托管地址（末尾不带斜杠）'
         required: false
         default: 'http://192.168.0.2:8000'
+
+concurrency:
+  group: build-u60-openwrt
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 350   # GitHub 单任务上限 6 小时，留出余量
     steps:
-      - name: 释放磁盘空间（GitHub runner 默认只剩约 14GB，不够编 OpenWrt）
+      - name: 释放磁盘空间（runner 默认只剩约 14GB，编 OpenWrt 不够）
         uses: jlumbroso/free-disk-space@main
         with:
-          tool-cache: true
+          preinstalled-runtimes: true   # 旧名 tool-cache 已弃用
           android: true
           dotnet: true
           haskell: true
@@ -25,7 +38,19 @@ jobs:
           swap-storage: false
 
       - name: 拉取代码
+        id: checkout
         uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: 记录要编译的提交
+        id: meta
+        run: |
+          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --format='%h %ad %s' --date=iso
+          echo "### 编译对象：${{ inputs.repo }}@$(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 安装编译依赖
         run: |
@@ -35,13 +60,13 @@ jobs:
             python3 python3-setuptools python3-pyelftools rsync swig unzip \
             zlib1g-dev file wget curl xz-utils pkg-config ccache quilt
 
-      - name: 修正配置（默认配置关掉了 unshare / dropbearconvert，脚本却要拷这两个文件）
+      - name: 修正配置（老版本默认配置关掉了 unshare / dropbearconvert，脚本却要拷这两个文件）
         run: |
           sed -i 's/^# CONFIG_PACKAGE_unshare is not set$/CONFIG_PACKAGE_unshare=y/' \
-            configs/u60-b31-stage5.config
+            configs/u60-b31-stage5.config || true
           sed -i 's/^# CONFIG_PACKAGE_dropbearconvert is not set$/CONFIG_PACKAGE_dropbearconvert=y/' \
-            configs/u60-b31-stage5.config
-          grep -nE 'CONFIG_PACKAGE_(unshare|dropbearconvert)' configs/u60-b31-stage5.config
+            configs/u60-b31-stage5.config || true
+          grep -nE 'CONFIG_PACKAGE_(unshare|dropbearconvert)' configs/u60-b31-stage5.config || true
 
       - name: 缓存已下载的源码（二次编译省 10–20 分钟）
         uses: actions/cache@v4
@@ -50,6 +75,7 @@ jobs:
           key: dl-${{ hashFiles('configs/u60-b31-stage5.config') }}-${{ github.run_id }}
           restore-keys: |
             dl-${{ hashFiles('configs/u60-b31-stage5.config') }}-
+            dl-
 
       - name: 全量编译（OpenWrt + FreeType + C 守护进程 + 打包）
         env:
@@ -64,7 +90,7 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: u60pro-openwrt-25.12.6-universal
+          name: u60pro-openwrt-${{ steps.meta.outputs.short }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
