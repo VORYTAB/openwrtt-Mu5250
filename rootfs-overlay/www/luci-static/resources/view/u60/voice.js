@@ -1275,6 +1275,14 @@ function stopLuciWebAudio() {
 		window.clearInterval(gVoiceAudio.pingTimer);
 		gVoiceAudio.pingTimer = null;
 	}
+	if (gVoiceAudio.meterTimer) {
+		window.clearInterval(gVoiceAudio.meterTimer);
+		gVoiceAudio.meterTimer = null;
+	}
+	var ulEl = document.getElementById('u60-meter-ul');
+	var dlEl = document.getElementById('u60-meter-dl');
+	if (ulEl) ulEl.style.width = '0%';
+	if (dlEl) dlEl.style.width = '0%';
 	if (gVoiceAudio.mediaRecorder) {
 		var mr = gVoiceAudio.mediaRecorder;
 		gVoiceAudio.mediaRecorder = null;

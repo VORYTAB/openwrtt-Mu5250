@@ -1,0 +1,524 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+// u60.euicc: rpcd ubus backend for removable physical eUICC management (LPAC over QMI QRTR Slot 1)
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+const LPA        = '/usr/sbin/u60-euicc';
+const STATE_JSON = '/tmp/u60-state.json';
+const RUNDIR     = '/var/run/u60-euicc-ui';
+const JOB        = RUNDIR + '/job.json';
+const REQUEST    = RUNDIR + '/request.json';
+const INPUT      = RUNDIR + '/activation';
+const SECRET_ENV = RUNDIR + '/secret.json';
+const LOCK       = RUNDIR + '/lock';
+const TIMEOUT    = 240;
+
+// Verified EID issuer prefixes from the Osmocom EUM directory
+const EUM_BY_PREFIX = {
+	'89033023': 'Thales (Gemalto)',
+	'89033024': 'IDEMIA (Oberthur)',
+	'89033085': 'Kigen',
+	'89034011': 'Valid',
+	'89041030': 'STMicroelectronics',
+	'89043051': 'NXP',
+	'89043052': 'NXP',
+	'89044045': 'Kigen',
+	'89044047': 'Truphone',
+	'89049032': 'Giesecke+Devrient',
+	'89049038': 'Giesecke+Devrient',
+	'89049044': 'sysmocom',
+	'89086001': '恒宝股份 (Hengbao)'
+};
+
+const CI_BY_KEY = {
+	'81370f5125d0b1d408d4c3b232e6d25e795bebfb': 'GSMA RSP2 Root CI1 (DigiCert)',
+	'4c27967ad20c14b391e9601e41e604ad57c0222f': 'OISTE GSMA CI G1 (WISeKey)',
+	'148030fc246c02ff222106125a8d6bda990afbe9': '泰尔 eSIM Root CA (CIITC)',
+	'16b5d16048e3ea02bd4b606e5f77a4bf20808d83': '中国联通 eSIM Root CA',
+	'cdf6d1c0a7b07f98a861b6e378b82f648d99663e': '中国移动 eSIM Root CA (CMCA)',
+	'd3ef83fc503f9c6ec4b7f6ae055b7f1373d4ab1e': '中国电信 eSIM Root CA',
+	'16704b7f351e3607f18c4b70005c3a003dfd414a': 'Entrust eSIM Certification Authority'
+};
+
+function parse(input) {
+	if (type(input) != 'string' || !length(trim(input)))
+		return {};
+	try {
+		let v = json(input);
+		return (type(v) == 'object') ? v : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+function sq(v) {
+	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+}
+
+function sh_trim(cmd) {
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return '';
+	let out = p.read('all') || '';
+	p.close();
+	return trim(out);
+}
+
+function reply(result) {
+	print(sprintf('%J\n', result));
+}
+
+function writePrivate(path, data) {
+	fs.mkdir(RUNDIR, 0700);
+	let temp = path + '.tmp.' + (fs.readlink('/proc/self') || time());
+	let f = fs.open(temp, 'w', 0600);
+	if (!f) return false;
+	let count = f.write(data);
+	let closed = f.close();
+	if (count == length(data) && closed && fs.rename(temp, path))
+		return true;
+	fs.unlink(temp);
+	return false;
+}
+
+function getJob() {
+	let job = parse(fs.readfile(JOB));
+	if ((job.phase == 'queued' || job.phase == 'running') &&
+	    time() - (job.updated || 0) > TIMEOUT + 20)
+		return { phase: 'error', error: 'timeout', action: job.action || '' };
+	return job.phase ? job : { phase: 'idle' };
+}
+
+function saveJob(phase, action, error, step) {
+	return writePrivate(JOB, sprintf('%J\n', {
+		phase,
+		action: action || '',
+		error: error || '',
+		step: step || '',
+		updated: time()
+	}));
+}
+
+function validTrust(profile) {
+	return profile == 'gsma' || profile == 'china' || profile == 'entrust' || profile == 'system';
+}
+
+function netEgressInfo() {
+	let oc_on = length(sh_trim('pidof clash clash_meta mihomo')) > 0;
+	let oc_port = 7893;
+	let oc_mode = 'rule';
+	if (oc_on) {
+		let ctx = uci.cursor();
+		ctx.load('openclash');
+		oc_port = int(ctx.get('openclash', 'config', 'mixed_port') ||
+		              ctx.get('openclash', 'config', 'http_port') || 7893, 10);
+		oc_mode = lc(ctx.get('openclash', 'config', 'proxy_mode') || 'rule');
+	}
+	let def_rt = sh_trim('ip -4 route show default | head -n 1');
+	let m_dev = match(def_rt, /\bdev\s+(\S+)/);
+	let def_dev = m_dev ? m_dev[1] : '';
+	return { oc_on, oc_port, oc_mode, def_dev };
+}
+
+function buildNetworkEnv(trust, extra_env) {
+	let eg = netEgressInfo();
+	let parts = [
+		'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY LPAC_HTTP_PROXY LPAC_HTTP_INTERFACE LPAC_CONFIRMATION_CODE LPAC_DOWNLOAD_IMEI',
+		`export LPAC_CA_PROFILE=${sq(trust || 'gsma')}`
+	];
+	if (eg.oc_on) {
+		/* Route HTTPS via OpenClash HTTP CONNECT tunnel:
+		 * - Resolves SM-DP+ domain inside Mihomo (eliminating Fake-IP 198.18.0.x blackholes)
+		 * - Domestic SM-DP+ goes DIRECT; overseas SM-DP+ follows OpenClash rules
+		 * - End-to-end TLS & GSMA/China/Entrust Root CI verification still run strictly inside lpac! */
+		push(parts, `export LPAC_HTTP_PROXY=${sq('http://127.0.0.1:' + eg.oc_port)}`);
+	} else if (eg.def_dev == 'wlan0') {
+		push(parts, 'export LPAC_HTTP_INTERFACE=if!wlan0');
+	}
+	if (extra_env) {
+		if (extra_env.confirm_code)
+			push(parts, `export LPAC_CONFIRMATION_CODE=${sq(extra_env.confirm_code)}`);
+		if (extra_env.imei)
+			push(parts, `export LPAC_DOWNLOAD_IMEI=${sq(extra_env.imei)}`);
+	}
+	return join('; ', parts) + '; ';
+}
+
+const PROGRESS_ZH = {
+	es10a_get_euicc_configured_addresses: '读取卡片默认 SM-DP+ 地址…',
+	es10b_get_euicc_challenge_and_info: '读取 eUICC 挑战值与证书信息…',
+	es9p_initiate_authentication: '正在连接 SM-DP+ 服务器握手…',
+	es10b_authenticate_server: '卡片正在校验 SM-DP+ 服务器签名…',
+	es9p_authenticate_client: '正在向 SM-DP+ 提交终端认证…',
+	es10b_prepare_download: '卡片正在准备安装环境…',
+	es9p_get_bound_profile_package: '正在下载加密 Profile 安装包…',
+	es10b_load_bound_profile_package: '正在将 Profile 写入 eUICC 芯片（请勿拔卡）…'
+};
+
+function mapLpaError(status, msg, stderr_txt) {
+	if (status == 78) return 'trust_unavailable';
+	if (status == 124) return 'timeout';
+	if (index(stderr_txt || '', 'qmi_err=0x0050') >= 0 || index(stderr_txt || '', 'qmi_err=0x0003') >= 0)
+		return 'not_euicc';
+	if (index(stderr_txt || '', 'qmi_err=0x0032') >= 0 || index(stderr_txt || '', 'qmi_err=0x001a') >= 0)
+		return 'sim_absent';
+	if (index(stderr_txt || '', 'tls_verify_failed') >= 0)
+		return 'tls_untrusted';
+	let stages = {
+		euicc_init: 'card_unavailable',
+		confirmation_code: 'confirmation_required',
+		activation_code: 'invalid_input',
+		matching_id: 'invalid_input',
+		smdp: 'invalid_input',
+		es9p_initiate_authentication: 'server_connection',
+		es9p_authenticate_client: 'server_rejected',
+		es9p_get_bound_profile_package: 'server_rejected',
+		es10b_load_bound_profile_package: 'card_install',
+		es10c_delete_profile: 'delete_failed',
+		es10c_enable_profile: 'enable_failed',
+		es10c_disable_profile: 'disable_failed'
+	};
+	return stages[msg] || 'lpac_failed';
+}
+
+function runLpa(args_cmd, limit, trust, extra_env, track_action) {
+	let env = trust ? buildNetworkEnv(trust, extra_env) : '';
+	let err_file = `/tmp/.u60-euicc-err.${fs.readlink('/proc/self') || time()}`;
+	let full_cmd = `${env}timeout ${int(limit || 20, 10)} ${LPA} ${args_cmd} 2>${sq(err_file)}`;
+	let handle = fs.popen(full_cmd, 'r');
+	if (!handle) {
+		fs.unlink(err_file);
+		return { ok: false, error: 'lpac_failed' };
+	}
+
+	let result = {};
+	let ln;
+	while ((ln = handle.read('line'))) {
+		let row = parse(ln);
+		if (row.type == 'progress' && track_action && row.payload?.message) {
+			let step_lbl = PROGRESS_ZH[row.payload.message] || row.payload.message;
+			saveJob('running', track_action, '', step_lbl);
+		} else if (row.type == 'lpa' && type(row.payload) == 'object') {
+			result = row.payload;
+		}
+	}
+	let status = handle.close();
+	/* OpenWrt ucode popen close() returns exit code (or waitpid status >> 8 on some builds) */
+	if (status > 255) status = (status >> 8) & 0xff;
+
+	let stderr_txt = fs.readfile(err_file) || '';
+	fs.unlink(err_file);
+
+	if (status == 0 && result.code === 0)
+		return { ok: true, data: result.data };
+
+	return {
+		ok: false,
+		error: mapLpaError(status, result.message || '', stderr_txt),
+		detail: '' + (result.data || '')
+	};
+}
+
+function ready() {
+	return fs.access(LPA, 'x') && system(LPA + ' --available') == 0;
+}
+
+function normalizeActivation(raw) {
+	let s = trim('' + (raw || ''));
+	if (!length(s)) return '';
+	if (substr(uc(s), 0, 4) == 'LPA:')
+		s = 'LPA:' + substr(s, 4);
+	else if (substr(s, 0, 2) == '1$')
+		s = 'LPA:' + s;
+	else if (index(s, '$') > 0 && !match(s, /^LPA:/i))
+		s = 'LPA:1$' + s;
+	return s;
+}
+
+function cardText(value) {
+	return type(value) == 'string' ? substr(trim(value), 0, 160) : '';
+}
+
+function ciKeys(values) {
+	let out = [];
+	if (type(values) == 'array') {
+		for (let value in values) {
+			let id = lc(cardText(value));
+			if (match(id, /^([0-9a-f]{2}){10,32}$/))
+				push(out, { id, name: CI_BY_KEY[id] || '' });
+		}
+	}
+	return out;
+}
+
+function parseChipDetails(cid, includeFullEid) {
+	let eid = cardText(cid?.eidValue);
+	let info = cid?.EUICCInfo2 || {};
+	let addresses = cid?.EuiccConfiguredAddresses || {};
+	let prefix = length(eid) >= 8 ? substr(eid, 0, 8) : '';
+	return {
+		eid: includeFullEid ? eid : '',
+		eid_tail: length(eid) >= 4 ? substr(eid, -4) : '',
+		issuer_prefix: prefix,
+		manufacturer: EUM_BY_PREFIX[prefix] || '',
+		free_nvm_bytes: int(info.extCardResource?.freeNonVolatileMemory ?? -1, 10),
+		fw_ver: cardText(info.euiccFirmwareVer),
+		firmware: cardText(info.euiccFirmwareVer),
+		rsp_version: cardText(info.svn),
+		profile_version: cardText(info.profileVersion),
+		platform: cardText(info.certificationDataObject?.platformLabel),
+		sas_accreditation: cardText(info.sasAcreditationNumber),
+		default_smdp: cardText(addresses.defaultDpAddress),
+		root_smds: cardText(addresses.rootDsAddress),
+		ci_verification: ciKeys(info.euiccCiPKIdListForVerification),
+		ci_signing: ciKeys(info.euiccCiPKIdListForSigning)
+	};
+}
+
+function cardInfo(fullEid) {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let st = parse(fs.readfile(STATE_JSON));
+	if (st.has_external_sim === false) return { ok: false, error: 'sim_absent' };
+	let phase = getJob().phase;
+	if (phase == 'running' || phase == 'queued') return { ok: false, error: 'busy' };
+	let chip = runLpa('chip info', 16);
+	if (!chip.ok) return { ok: false, error: chip.error };
+	let details = parseChipDetails(chip.data || {}, fullEid === true);
+	if (!length(details.eid_tail)) return { ok: false, error: 'card_unavailable' };
+	return { ok: true, ...details };
+}
+
+function profileStatus() {
+	let st = parse(fs.readfile(STATE_JSON));
+	let eg = netEgressInfo();
+	let meta = {
+		has_external_sim: st.has_external_sim !== false,
+		current_sim: st.current_sim || 'external',
+		egress: eg.oc_on ? `OpenClash (${eg.oc_mode} · :${eg.oc_port})` :
+		        (eg.def_dev == 'wlan0' ? '无线中继 (wlan0)' : '蜂窝网络直连')
+	};
+
+	if (!ready())
+		return { ok: false, error: 'backend_missing', ...meta };
+
+	if (st.has_external_sim === false)
+		return { ok: false, error: 'sim_absent', ...meta };
+
+	let phase = getJob().phase;
+	if (phase == 'running' || phase == 'queued')
+		return { ok: false, error: 'busy', ...meta };
+
+	let chip = runLpa('chip info', 14);
+	if (!chip.ok)
+		return { ok: false, error: chip.error, ...meta };
+
+	let chip_details = parseChipDetails(chip.data || {}, false);
+
+	let plist = runLpa('profile list', 16);
+	if (!plist.ok)
+		return { ok: false, error: plist.error, ...chip_details, ...meta };
+	if (type(plist.data) != 'array')
+		return { ok: false, error: 'lpac_failed', ...chip_details, ...meta };
+
+	let notif_cnt = 0;
+	let nres = runLpa('notification list', 8);
+	if (nres.ok && type(nres.data) == 'array')
+		notif_cnt = length(nres.data);
+
+	let profiles = [];
+	for (let p in plist.data) {
+		let iccid = '' + (p.iccid || '');
+		if (!match(iccid, /^[0-9]{18,22}$/))
+			continue;
+		let nick = substr(trim('' + (p.profileNickname || '')), 0, 64);
+		let pname = substr(trim('' + (p.profileName || '')), 0, 96);
+		let spn = substr(trim('' + (p.serviceProviderName || '')), 0, 96);
+		let pstate = lc('' + (p.profileState || 'disabled'));
+		push(profiles, {
+			id: iccid,
+			label: nick || pname || spn || 'eSIM Profile',
+			nickname: nick,
+			name: pname,
+			provider: spn,
+			state: pstate,
+			enabled: pstate == 'enabled'
+		});
+	}
+
+	return {
+		ok: true,
+		...chip_details,
+		pending_notifications: notif_cnt,
+		profiles,
+		...meta
+	};
+}
+
+function setNickname(input) {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let iccid = trim('' + (input.iccid || ''));
+	let nick = trim('' + (input.nickname ?? ''));
+	if (!match(iccid, /^[0-9]{18,22}$/) || length(nick) > 64 || match(nick, /[\x00-\x1f]/))
+		return { ok: false, error: 'invalid_input' };
+	let phase = getJob().phase;
+	if (phase == 'running' || phase == 'queued')
+		return { ok: false, error: 'busy' };
+	let res = runLpa(`profile nickname ${sq(iccid)} ${sq(nick)}`, 12);
+	return res.ok ? { ok: true } : { ok: false, error: res.error || 'lpac_failed' };
+}
+
+function queue(action, input) {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+
+	let trust = input.trust_profile || 'gsma';
+	let iccid = trim('' + (input.iccid || ''));
+	let act_code = '';
+	let confirm_code = trim('' + (input.confirm_code || ''));
+	let imei = trim('' + (input.imei || ''));
+
+	if (action == 'download') {
+		if (!validTrust(trust))
+			return { ok: false, error: 'invalid_trust' };
+		act_code = normalizeActivation(input.activation_code);
+		if (!match(act_code, /^LPA:1\$[A-Za-z0-9.:-]{1,253}\$[A-Za-z0-9._-]{0,128}(\$[A-Za-z0-9.:_-]{0,128}){0,3}$/))
+			return { ok: false, error: 'invalid_input' };
+		if (length(confirm_code) > 64 || match(confirm_code, /[\x00-\x1f]/))
+			return { ok: false, error: 'invalid_input' };
+		if (length(imei) > 0 && !match(imei, /^[0-9]{14,16}$/))
+			return { ok: false, error: 'invalid_imei' };
+	} else if (action == 'enable' || action == 'disable' || action == 'delete') {
+		if (!match(iccid, /^[0-9]{18,22}$/))
+			return { ok: false, error: 'invalid_input' };
+		if (!validTrust(trust))
+			trust = 'gsma';
+	} else if (action == 'notify_sync') {
+		if (!validTrust(trust))
+			return { ok: false, error: 'invalid_trust' };
+	} else {
+		return { ok: false, error: 'invalid_method' };
+	}
+
+	fs.mkdir(RUNDIR, 0700);
+	let lock = fs.open(LOCK, 'a', 0600);
+	if (!lock) return { ok: false, error: 'job_failed' };
+	if (!lock.lock('xn')) {
+		lock.close();
+		return { ok: false, error: 'busy' };
+	}
+	let phase = getJob().phase;
+	if (phase == 'queued' || phase == 'running') {
+		lock.close();
+		return { ok: false, error: 'busy' };
+	}
+
+	let request = { action, iccid, trust };
+	let ok_write = writePrivate(REQUEST, sprintf('%J\n', request));
+	if (ok_write && action == 'download') {
+		ok_write = writePrivate(INPUT, act_code + '\n') &&
+		           writePrivate(SECRET_ENV, sprintf('%J\n', { confirm_code, imei }));
+	}
+	if (ok_write)
+		ok_write = saveJob('queued', action, '', '正在排队启动任务…');
+	lock.close();
+
+	if (ok_write && system('(trap "" HUP PIPE; exec /usr/libexec/rpcd/u60.euicc worker </dev/null >/dev/null 2>&1) &') == 0)
+		return { ok: true };
+
+	fs.unlink(INPUT);
+	fs.unlink(SECRET_ENV);
+	fs.unlink(REQUEST);
+	saveJob('error', action, 'job_failed', '');
+	return { ok: false, error: 'job_failed' };
+}
+
+function triggerModemRefreshIfExternal() {
+	let st = parse(fs.readfile(STATE_JSON));
+	if ((st.current_sim || 'external') == 'external' &&
+	    !fs.access('/data/openwrt-custom/state/airplane-mode.enabled')) {
+		system('(sleep 2; touch /tmp/.u60-force-slow; if [ ! -f /data/openwrt-custom/state/mobile-data.disabled ]; then /etc/init.d/u60-5g restart >/dev/null 2>&1; fi; sleep 2; touch /tmp/.u60-force-slow) </dev/null >/dev/null 2>&1 &');
+	} else {
+		fs.writefile('/tmp/.u60-force-slow', '1');
+	}
+}
+
+function worker() {
+	let request = parse(fs.readfile(REQUEST));
+	fs.unlink(REQUEST);
+	let action = request.action || '';
+	let trust = request.trust || 'gsma';
+	let iccid = '' + (request.iccid || '');
+	let secrets = parse(fs.readfile(SECRET_ENV));
+	fs.unlink(SECRET_ENV);
+
+	let result = { ok: false, error: 'invalid_method' };
+	if (action == 'download') {
+		if (!validTrust(trust)) { fs.unlink(INPUT); return; }
+		saveJob('running', action, '', '正在连接卡片与 SM-DP+ 服务器…');
+		result = runLpa('profile download -A < ' + sq(INPUT), TIMEOUT, trust, secrets, action);
+		fs.unlink(INPUT);
+		if (result.ok) {
+			/* Best-effort send install notification to SM-DP+ */
+			saveJob('running', action, '', '正在向发卡端回报安装完成通知…');
+			runLpa('notification process -a -r', 35, trust);
+		}
+	} else if (action == 'enable') {
+		if (!match(iccid, /^[0-9]{18,22}$/)) return;
+		saveJob('running', action, '', '正在启用 Profile 并刷新 SIM 卡会话…');
+		result = runLpa(`profile enable ${sq(iccid)} 1`, 45);
+		if (result.ok)
+			triggerModemRefreshIfExternal();
+	} else if (action == 'disable') {
+		if (!match(iccid, /^[0-9]{18,22}$/)) return;
+		saveJob('running', action, '', '正在停用当前 Profile…');
+		result = runLpa(`profile disable ${sq(iccid)} 1`, 45);
+		if (result.ok)
+			fs.writefile('/tmp/.u60-force-slow', '1');
+	} else if (action == 'delete') {
+		if (!match(iccid, /^[0-9]{18,22}$/)) return;
+		saveJob('running', action, '', '正在从 eUICC 芯片删除 Profile…');
+		result = runLpa(`profile delete ${sq(iccid)}`, 45);
+		if (result.ok) {
+			saveJob('running', action, '', '正在向发卡端同步删除通知（释放额度）…');
+			runLpa('notification process -a -r', 35, trust);
+		}
+	} else if (action == 'notify_sync') {
+		if (!validTrust(trust)) return;
+		saveJob('running', action, '', '正在向 SM-DP+ 同步全部待发通知…');
+		result = runLpa('notification process -a -r', 60, trust);
+	} else {
+		return;
+	}
+
+	saveJob(result.ok ? 'done' : 'error', action, result.error || '', '');
+}
+
+if (ARGV[0] == 'list') {
+	reply({
+		card_info: { full_eid: false },
+		profiles: {},
+		job: {},
+		download: { activation_code: '', confirm_code: '', imei: '', trust_profile: '' },
+		enable: { iccid: '' },
+		disable: { iccid: '' },
+		delete: { iccid: '', trust_profile: '' },
+		nickname: { iccid: '', nickname: '' },
+		notify_sync: { trust_profile: '' }
+	});
+} else if (ARGV[0] == 'worker') {
+	worker();
+} else if (ARGV[0] == 'call') {
+	let payload = parse(fs.stdin.read('all'));
+	switch (ARGV[1]) {
+	case 'card_info':   reply(cardInfo(payload.full_eid === true)); break;
+	case 'profiles':    reply(profileStatus()); break;
+	case 'job':         reply(getJob()); break;
+	case 'nickname':    reply(setNickname(payload)); break;
+	case 'download':
+	case 'enable':
+	case 'disable':
+	case 'delete':
+	case 'notify_sync': reply(queue(ARGV[1], payload)); break;
+	default:            reply({ ok: false, error: 'invalid_method' });
+	}
+}

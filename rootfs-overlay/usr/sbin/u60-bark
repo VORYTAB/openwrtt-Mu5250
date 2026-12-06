@@ -787,14 +787,12 @@ function send_tg_push(cfg, title, subtitle, body, otp_code) {
 
 function apply_tpl_vars(tpl, vars, mode) {
 	let out = '' + (tpl || '');
-	for (let k in keys(vars)) {
+	return replace(out, /\{(title|subtitle|sub|body|text|content|message|code|sender|time|group)\}/g, function(_, k) {
 		let raw_v = '' + (vars[k] ?? '');
-		let enc_v = raw_v;
-		if (mode == 'url') enc_v = urlencode(raw_v);
-		else if (mode == 'json') enc_v = json_str_escape(raw_v);
-		out = replace(out, `{${k}}`, enc_v);
-	}
-	return out;
+		if (mode == 'url') return urlencode(raw_v);
+		if (mode == 'json') return json_str_escape(raw_v);
+		return raw_v;
+	});
 }
 
 function send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts) {

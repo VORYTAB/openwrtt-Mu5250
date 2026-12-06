@@ -1,0 +1,15 @@
+{
+	"luci-app-u60-euicc": {
+		"description": "Read and manage profiles on the external removable eUICC",
+		"read": {
+			"ubus": {
+				"u60.euicc": [ "card_info", "profiles", "job" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"u60.euicc": [ "download", "enable", "disable", "delete", "nickname", "notify_sync" ]
+			}
+		}
+	}
+}

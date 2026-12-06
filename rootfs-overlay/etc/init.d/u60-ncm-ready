@@ -56,14 +56,19 @@ ncm_boot_heal_worker() {
 	[ "$(cat "$udc/state" 2>/dev/null || :)" = "configured" ] || return 0
 	has_live_usb_l3_peer "$iface" "$g" && return 0
 
+	flock_file="/dev/.u60-usb-bind.flock"
+	exec 9>"$flock_file"
+	flock -n 9 || return 0
+
+	read -r _self_pid _ < /proc/self/stat 2>/dev/null || _self_pid="$$"
 	lock="/dev/.u60-usb-bind.lock"
 	lp="$(cat "$lock" 2>/dev/null || cat /tmp/usb_bind_in_progress 2>/dev/null || :)"
-	if [ -n "$lp" ] && kill -0 "$lp" 2>/dev/null; then
+	if [ -n "$lp" ] && [ "$lp" != "$_self_pid" ] && kill -0 "$lp" 2>/dev/null; then
 		return 0
 	fi
 
-	echo "$$" > "$lock"
-	echo "$$" > /tmp/usb_bind_in_progress
+	echo "$_self_pid" > "$lock"
+	echo "$_self_pid" > /tmp/usb_bind_in_progress
 	trap 'rm -f "$lock" /tmp/usb_bind_in_progress' EXIT INT TERM
 
 	logger -t u60-ncm-ready "Boot-attached NCM host ($iface) has no L3 lease/ARP after br-lan forwarding; reconnecting UDC"

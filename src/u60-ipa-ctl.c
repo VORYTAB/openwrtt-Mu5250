@@ -9,7 +9,9 @@
  *                                         matching /etc/data/netmgr_config.xml (<listitem name="sdxpinn">)
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <linux/ethtool.h>
 #include <linux/netlink.h>
@@ -581,7 +583,7 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     };
     if (do_ext_v2_ioctl(fd, ifname, &ext2) != 0 && errno != EPERM) {
         perror("RMNET_IOCTL_SET_EGRESS_DATA_FORMAT_V2");
-        return 1;
+        goto out_sleep;
     }
 
     /* Ingress v2 configuration matching /etc/data/netmgr_config.xml <listitem name="sdxpinn"> */
@@ -616,7 +618,7 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     ext2.extended_v2_ioctl_type = RMNET_IOCTL_SET_INGRESS_DATA_FORMAT_V2;
     if (do_ext_v2_ioctl(fd, ifname, &ext2) != 0 && errno != EPERM) {
         perror("RMNET_IOCTL_SET_INGRESS_DATA_FORMAT_V2");
-        return 1;
+        goto out_sleep;
     }
 
     /* Register mux channel in IPA WAN driver (ignore EEXIST/EBUSY on warm re-init) */
@@ -626,7 +628,7 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     snprintf(ext.u.rmnet_mux_val.vchannel_name, IFNAMSIZ, "%s", vchan);
     if (do_ext_ioctl(fd, ifname, &ext) != 0 && errno != EEXIST && errno != EBUSY && errno != EPERM) {
         perror("RMNET_IOCTL_ADD_MUX_CHANNEL");
-        return 1;
+        goto out_sleep;
     }
 
     /* Enable RSC/RSB TCP+UDP coalescing matching sdxpinn rsc=1, rsb=1 */
@@ -647,6 +649,13 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
 
     printf("ipa_init_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
     return cmd_query(fd, ifname);
+
+out_sleep:
+    memset(&ext, 0, sizeof(ext));
+    ext.extended_ioctl = RMNET_IOCTL_SET_SLEEP_STATE;
+    ext.u.data = 1;
+    (void)do_ext_ioctl(fd, ifname, &ext);
+    return 1;
 }
 
 int main(int argc, char **argv)

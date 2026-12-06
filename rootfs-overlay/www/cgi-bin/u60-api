@@ -6,12 +6,23 @@
 import * as fs from 'fs';
 import * as ubus from 'ubus';
 
+const MY_PID = fs.readlink('/proc/self') || ('' + time());
+
+const STATUS_MAP = {
+	'200': '200 OK',
+	'400': '400 Bad Request',
+	'401': '401 Unauthorized',
+	'403': '403 Forbidden',
+	'404': '404 Not Found',
+	'405': '405 Method Not Allowed',
+	'413': '413 Payload Too Large',
+	'416': '416 Range Not Satisfiable',
+	'429': '429 Too Many Requests',
+	'500': '500 Internal Server Error'
+};
+
 function respond(code, obj, extra_headers) {
-	let status_txt = (code == 200) ? '200 OK' :
-	                 ((code == 401) ? '401 Unauthorized' :
-	                 ((code == 403) ? '403 Forbidden' :
-	                 ((code == 405) ? '405 Method Not Allowed' :
-	                 ((code == 429) ? '429 Too Many Requests' : '400 Bad Request'))));
+	let status_txt = STATUS_MAP['' + code] || '400 Bad Request';
 	print(`Status: ${status_txt}\r\n`);
 	print(`Content-Type: application/json; charset=utf-8\r\n`);
 	print(`Cache-Control: no-store, no-cache, must-revalidate\r\n`);
@@ -19,6 +30,17 @@ function respond(code, obj, extra_headers) {
 	print(`\r\n`);
 	print(sprintf('%J\n', obj));
 	exit(0);
+}
+
+function safe_json(raw, fallback) {
+	if (type(raw) != 'string' || length(trim(raw)) == 0)
+		return fallback;
+	try {
+		let v = json(raw);
+		return v ?? fallback;
+	} catch (e) {
+		return fallback;
+	}
 }
 
 function url_decode(s) {
@@ -48,19 +70,39 @@ function parse_cookies(hdr) {
 	return out;
 }
 
+function sq(v) {
+	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+}
+
 function sh_json(cmd) {
 	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
 	if (!p) return { ok: false, error: 'popen failed' };
 	let raw = p.read('all') || '';
 	p.close();
-	return json(trim(raw) || '{}') || { ok: false, raw };
+	let v = safe_json(raw, null);
+	return (type(v) == 'object') ? v : { ok: false, raw: trim(raw) };
 }
 
 let q = parse_query(getenv('QUERY_STRING') || '');
 let method = getenv('REQUEST_METHOD') || 'GET';
-let clen = int(getenv('CONTENT_LENGTH') || 0);
-let body_raw = (method == 'POST' && clen > 0 && clen < 65536) ? (fs.stdin.read(clen) || '') : '';
-let body = (length(body_raw) > 0) ? (json(body_raw) || {}) : {};
+let clen = int(getenv('CONTENT_LENGTH') || '0', 10);
+if (clen > 65536) {
+	respond(413, { ok: false, error: 'Payload too large' });
+}
+let body_raw = '';
+if (method == 'POST' && clen > 0) {
+	let chunks = [];
+	let got = 0;
+	while (got < clen) {
+		let part = fs.stdin.read(clen - got);
+		if (!part || length(part) == 0) break;
+		push(chunks, part);
+		got += length(part);
+	}
+	body_raw = join('', chunks);
+}
+let body = safe_json(body_raw, {});
+if (type(body) != 'object') body = {};
 let action = q.action || body.action || 'status';
 
 let conn = ubus.connect();
@@ -70,13 +112,15 @@ if (action == 'login') {
 	if (method != 'POST') respond(405, { ok: false, error: 'Method Not Allowed' });
 	let peer_ip = getenv('REMOTE_ADDR') || 'local';
 	let rl_path = '/tmp/.u60-login-rl.json';
+	let rl_tmp  = `${rl_path}.tmp.${MY_PID}`;
 	let now_s = time();
-	let rl = json(fs.readfile(rl_path) || '{}') || {};
+	let rl = safe_json(fs.readfile(rl_path), {});
+	if (type(rl) != 'object') rl = {};
 	for (let k, v in rl) {
-		if (!v || (now_s - int(v.ts || 0)) > 60) delete rl[k];
+		if (!v || (now_s - int(v.ts || 0, 10)) > 60) delete rl[k];
 	}
 	let cur_rl = rl[peer_ip] || { cnt: 0, ts: now_s };
-	if (int(cur_rl.cnt || 0) >= 8 && (now_s - int(cur_rl.ts || 0)) <= 60) {
+	if (int(cur_rl.cnt || 0, 10) >= 8 && (now_s - int(cur_rl.ts || 0, 10)) <= 60) {
 		respond(429, { ok: false, error: '登录尝试过于频繁，请 1 分钟后再试' });
 	}
 
@@ -89,13 +133,15 @@ if (action == 'login') {
 			res = conn.call('session', 'login', { username: 'root', password: pass, timeout: 86400 });
 	}
 	if (!res || !res.ubus_rpc_session) {
-		rl[peer_ip] = { cnt: int(cur_rl.cnt || 0) + 1, ts: (int(cur_rl.cnt || 0) == 0) ? now_s : int(cur_rl.ts || now_s) };
-		fs.writefile(rl_path, sprintf('%J', rl));
+		rl[peer_ip] = { cnt: int(cur_rl.cnt || 0, 10) + 1, ts: (int(cur_rl.cnt || 0, 10) == 0) ? now_s : int(cur_rl.ts || now_s, 10) };
+		fs.writefile(rl_tmp, sprintf('%J', rl));
+		fs.rename(rl_tmp, rl_path);
 		respond(401, { ok: false, error: '用户名或密码错误' });
 	}
 	if (rl[peer_ip]) {
 		delete rl[peer_ip];
-		fs.writefile(rl_path, sprintf('%J', rl));
+		fs.writefile(rl_tmp, sprintf('%J', rl));
+		fs.rename(rl_tmp, rl_path);
 	}
 
 	let sid = res.ubus_rpc_session;
@@ -104,19 +150,41 @@ if (action == 'login') {
 	respond(200, { ok: true, token: sid, username: user }, cookie);
 }
 
+// Verify session via Authorization: Bearer, X-U60-Token header, sysauth_u60 cookie, OR active LuCI sysauth_http / sysauth_https cookie!
+let cookies = parse_cookies(getenv('HTTP_COOKIE') || '');
+let auth_hdr = replace(trim(getenv('HTTP_AUTHORIZATION') || ''), /^Bearer\s+/i, '');
+
+function enforce_csrf_post() {
+	if (method != 'POST') {
+		respond(405, { ok: false, error: 'Mutating action requires POST' });
+	}
+	let origin = getenv('HTTP_ORIGIN') || '';
+	let host = getenv('HTTP_HOST') || '';
+	if (length(origin) > 0 && length(host) > 0) {
+		let om = match(origin, /^https?:\/\/([^\/]+)/i);
+		if (!om || lc(om[1]) != lc(host)) {
+			respond(403, { ok: false, error: 'Cross-origin request rejected' });
+		}
+	}
+	let ctype = lc(getenv('CONTENT_TYPE') || '');
+	if (getenv('HTTP_X_U60_API') != '1' && length(auth_hdr) != 32 && index(ctype, 'application/json') != 0) {
+		respond(403, { ok: false, error: 'CSRF check failed' });
+	}
+}
+
 if (action == 'logout') {
-	if (method != 'POST') respond(405, { ok: false, error: 'Method Not Allowed' });
-	let cookies = parse_cookies(getenv('HTTP_COOKIE') || '');
-	let sid = getenv('HTTP_X_U60_TOKEN') || cookies.sysauth_u60 || '';
-	if (sid && match(sid, /^[0-9a-f]{32}$/))
-		conn.call('session', 'destroy', { ubus_rpc_session: sid });
+	enforce_csrf_post();
+	let seen_sids = {};
+	for (let sid in [ auth_hdr, getenv('HTTP_X_U60_TOKEN'), body.token, q.token, cookies.sysauth_u60 ]) {
+		if (sid && match(sid, /^[0-9a-f]{32}$/) && !seen_sids[sid]) {
+			seen_sids[sid] = true;
+			conn.call('session', 'destroy', { ubus_rpc_session: sid });
+		}
+	}
 	let cookie = `Set-Cookie: sysauth_u60=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n`;
 	respond(200, { ok: true }, cookie);
 }
 
-// Verify session via X-U60-Token header, sysauth_u60 cookie, OR active LuCI sysauth_http / sysauth_https cookie!
-let cookies = parse_cookies(getenv('HTTP_COOKIE') || '');
-let auth_hdr = replace(trim(getenv('HTTP_AUTHORIZATION') || ''), /^Bearer\s+/i, '');
 let candidates = [
 	auth_hdr,
 	getenv('HTTP_X_U60_TOKEN'),
@@ -147,31 +215,12 @@ const READ_ONLY_ACTIONS = {
 	status: 1, neighbors: 1, sms_list: 1, bark_status: 1,
 	wifi_status: 1, wifi_qr: 1, wifi_scan: 1, oc_proxies: 1,
 	theme_list: 1, traffic_get: 1, speedtest_get: 1, ip_check: 1,
-	voice_status: 1, voicemail_wav: 1, plmn_scan_status: 1, apn_get: 1
+	voice_status: 1, voicemail_wav: 1, plmn_scan_status: 1, apn_get: 1,
+	sig_status: 1, sig_list: 1, sig_detail: 1, sig_export: 1
 };
 
 if (!READ_ONLY_ACTIONS[action] || (action == 'neighbors' && body.stop)) {
-	if (method != 'POST') {
-		respond(405, { ok: false, error: 'Mutating action requires POST' });
-	}
-	let origin = getenv('HTTP_ORIGIN') || '';
-	let host = getenv('HTTP_HOST') || '';
-	if (length(origin) > 0 && length(host) > 0) {
-		let om = match(origin, /^https?:\/\/([^\/]+)/i);
-		if (!om || lc(om[1]) != lc(host)) {
-			respond(403, { ok: false, error: 'Cross-origin request rejected' });
-		}
-	}
-	let ctype = lc(getenv('CONTENT_TYPE') || '');
-	if (getenv('HTTP_X_U60_API') != '1' && length(auth_hdr) != 32 && index(ctype, 'application/json') != 0) {
-		respond(403, { ok: false, error: 'CSRF check failed' });
-	}
-}
-
-const MY_PID = fs.readlink('/proc/self') || ('' + time());
-
-function sq(v) {
-	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+	enforce_csrf_post();
 }
 
 if (action == 'status') {
@@ -187,6 +236,46 @@ if (action == 'status') {
 	respond(200, sh_json('/usr/bin/u60-ctl neighbors'));
 } else if (action == 'neighbors_sweep') {
 	respond(200, sh_json('/usr/bin/u60-ctl neighbors-sweep'));
+} else if (action == 'sig_status') {
+	respond(200, sh_json('/usr/bin/u60-ctl signaling status'));
+} else if (action == 'sig_warm') {
+	respond(200, sh_json('/usr/bin/u60-ctl signaling warm'));
+} else if (action == 'sig_start') {
+	respond(200, sh_json(`/usr/bin/u60-ctl signaling start ${int(body.duration ?? 60, 10)} ${int(body.limit ?? 2000, 10)}`));
+} else if (action == 'sig_stop') {
+	respond(200, sh_json('/usr/bin/u60-ctl signaling stop'));
+} else if (action == 'sig_list') {
+	let lim = int(q.limit || body.limit || 300, 10);
+	if (lim < 1) lim = 1;
+	if (lim > 2000) lim = 2000;
+	respond(200, sh_json(`/usr/bin/u60-ctl signaling list ${lim}`));
+} else if (action == 'sig_detail') {
+	let seq = int(q.seq || body.seq || 0, 10);
+	respond(200, sh_json(`/usr/bin/u60-ctl signaling detail ${seq}`));
+} else if (action == 'sig_clear') {
+	respond(200, sh_json('/usr/bin/u60-ctl signaling clear'));
+} else if (action == 'sig_export') {
+	let spath = '/tmp/u60-signaling.jsonl';
+	let st = fs.stat(spath);
+	let f = (st && st.type == 'file') ? fs.open(spath, 'r') : null;
+	let total = (f && st) ? st.size : 0;
+	print("Status: 200 OK\r\n");
+	print("Content-Type: application/x-ndjson; charset=utf-8\r\n");
+	print("Content-Disposition: attachment; filename=\"u60-signaling.jsonl\"\r\n");
+	print(`Content-Length: ${total}\r\n`);
+	print("Cache-Control: no-store\r\n\r\n");
+	if (f) {
+		let rem = total;
+		while (rem > 0) {
+			let chunk = (rem > 16384) ? 16384 : rem;
+			let data = f.read(chunk);
+			if (!data || length(data) == 0) break;
+			fs.stdout.write(data);
+			rem -= length(data);
+		}
+		f.close();
+	}
+	exit(0);
 } else if (action == 'set_sim') {
 	respond(200, sh_json(`/usr/bin/u60-ctl set-sim ${sq(body.slot || '')}`));
 } else if (action == 'set_mode') {
@@ -202,15 +291,11 @@ if (action == 'status') {
 } else if (action == 'apn_get') {
 	respond(200, sh_json('/usr/bin/u60-ctl apn-get'));
 } else if (action == 'apn_set') {
-	let tf = `/tmp/.u60-apn-req.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/bin/u60-ctl apn-set "$(cat ${tf})"`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/bin/u60-ctl apn-set ${sq(sprintf('%J', body))}`));
 } else if (action == 'set_bands') {
 	respond(200, sh_json(`/usr/bin/u60-ctl set-bands ${sq(body.lte || 'keep')} ${sq(body.nr_sa || 'keep')} ${sq(body.nr_nsa || 'keep')}`));
 } else if (action == 'lock_cell') {
-	respond(200, sh_json(`/usr/bin/u60-ctl lock-cell ${sq(body.rat || 'NR5G')} ${int(body.pci || 0)} ${int(body.arfcn || 0)} ${int(body.scs || 0)} ${int(body.band || 0)}`));
+	respond(200, sh_json(`/usr/bin/u60-ctl lock-cell ${sq(body.rat || 'NR5G')} ${int(body.pci ?? 0, 10)} ${int(body.arfcn || 0, 10)} ${int(body.scs || 0, 10)} ${int(body.band || 0, 10)}`));
 } else if (action == 'unlock_cell') {
 	respond(200, sh_json('/usr/bin/u60-ctl unlock-cell'));
 } else if (action == 'reset_locks') {
@@ -238,37 +323,21 @@ if (action == 'status') {
 } else if (action == 'bark_status') {
 	respond(200, sh_json('/usr/sbin/u60-bark status'));
 } else if (action == 'bark_set') {
-	let tf = `/tmp/.u60-bark-cfg.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/sbin/u60-bark set "$(cat ${tf})"`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/sbin/u60-bark set ${sq(sprintf('%J', body))}`));
 } else if (action == 'bark_test') {
-	let tf = `/tmp/.u60-bark-cfg.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/sbin/u60-bark test "$(cat ${tf})"`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/sbin/u60-bark test ${sq(sprintf('%J', body))}`));
 } else if (action == 'bark_push_msg') {
-	let tf = `/tmp/.u60-bark-msg.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/sbin/u60-bark push-msg "$(cat ${tf})"`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/sbin/u60-bark push-msg ${sq(sprintf('%J', body))}`));
 } else if (action == 'wifi_status') {
 	respond(200, sh_json('/usr/sbin/u60-wifi-mgr status'));
 } else if (action == 'wifi_set_idle') {
-	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr set-idle ${int(body.idle_off_min ?? 10)} --bg`));
+	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr set-idle ${int(body.idle_off_min ?? 10, 10)} --bg`));
 } else if (action == 'wifi_idle_wake') {
 	respond(200, sh_json('/usr/sbin/u60-wifi-mgr idle-wake --bg'));
 } else if (action == 'wifi_toggle') {
 	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr toggle ${sq(body.band || '5g')} ${body.enabled ? 1 : 0} --bg`));
 } else if (action == 'wifi_set') {
-	let tf = `/tmp/.u60-wifi-req.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/sbin/u60-wifi-mgr set "$(cat ${tf})" --bg`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr set ${sq(sprintf('%J', body))} --bg`));
 } else if (action == 'wifi_qr') {
 	respond(200, sh_json('/usr/sbin/u60-wifi-mgr gen-qr'));
 } else if (action == 'wifi_scan') {
@@ -278,11 +347,7 @@ if (action == 'status') {
 } else if (action == 'repeater_forget') {
 	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr repeater-forget ${sq(body.ssid || '')}`));
 } else if (action == 'repeater_set') {
-	let tf = `/tmp/.u60-rep-req.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/sbin/u60-wifi-mgr repeater-set "$(cat ${tf})" --bg`);
-	fs.unlink(tf);
-	respond(200, res);
+	respond(200, sh_json(`/usr/sbin/u60-wifi-mgr repeater-set ${sq(sprintf('%J', body))} --bg`));
 } else if (action == 'oc_proxies') {
 	respond(200, sh_json('/usr/bin/u60-ctl oc-proxies'));
 } else if (action == 'oc_mode') {
@@ -314,7 +379,7 @@ if (action == 'status') {
 } else if (action == 'ip_check') {
 	respond(200, sh_json('/usr/bin/u60-ctl ip-check'));
 } else if (action == 'reverse_charge') {
-	respond(200, sh_json(`/usr/bin/u60-ctl reverse-charge ${int(body.mode ?? 0)}`));
+	respond(200, sh_json(`/usr/bin/u60-ctl reverse-charge ${int(body.mode ?? 0, 10)}`));
 } else if (action == 'charge_suspend') {
 	respond(200, sh_json(`/usr/bin/u60-ctl charge-suspend ${body.enabled ? 1 : 0}`));
 } else if (action == 'voice_status') {
@@ -333,12 +398,9 @@ if (action == 'status') {
 } else if (action == 'voice_dtmf') {
 	respond(200, sh_json(`/usr/bin/u60-ctl voice-dtmf ${sq(body.digit || '')}`));
 } else if (action == 'voice_volume') {
-	respond(200, sh_json(`/usr/bin/u60-ctl voice-volume ${int(body.volume ?? 85)}`));
+	respond(200, sh_json(`/usr/bin/u60-ctl voice-volume ${int(body.volume ?? 85, 10)}`));
 } else if (action == 'voice_set') {
-	let tf = `/tmp/.u60-voice-cfg.${MY_PID}.json`;
-	fs.writefile(tf, sprintf('%J', body));
-	let res = sh_json(`/usr/bin/u60-ctl voice-set "$(cat ${tf})"`);
-	fs.unlink(tf);
+	let res = sh_json(`/usr/bin/u60-ctl voice-set ${sq(sprintf('%J', body))}`);
 	res.ws_token = authed_sid;
 	respond(200, res);
 } else if (action == 'voice_clear_history') {
@@ -364,10 +426,10 @@ if (action == 'status') {
 	let wpath = `/data/openwrt-custom/state/voicemail/${id}.wav`;
 	let st = fs.stat(wpath);
 	if (!st || st.type != 'file' || st.size <= 44)
-		respond(400, { ok: false, error: 'voicemail file not found' });
+		respond(404, { ok: false, error: 'voicemail file not found' });
 	let f = fs.open(wpath, 'r');
 	if (!f)
-		respond(400, { ok: false, error: 'cannot open voicemail file' });
+		respond(500, { ok: false, error: 'cannot open voicemail file' });
 
 	let total = st.size;
 	let start = 0;
@@ -376,10 +438,13 @@ if (action == 'status') {
 	let rng = getenv('HTTP_RANGE') || '';
 	let m = match(rng, /^bytes=([0-9]+)-([0-9]*)$/);
 	if (m) {
-		start = int(m[1]);
-		if (m[2] != '') end = int(m[2]);
+		start = int(m[1], 10);
+		if (m[2] != '') end = int(m[2], 10);
 		if (start < 0) start = 0;
-		if (start >= total) start = total - 1;
+		if (start >= total) {
+			f.close();
+			respond(416, { ok: false, error: 'Range Not Satisfiable' }, `Content-Range: bytes */${total}\r\n`);
+		}
 		if (end >= total || end < start) end = total - 1;
 		is_partial = true;
 	}

@@ -69,6 +69,8 @@ enum {
     SUB_VOICE_LOG  = 18,
     SUB_NETMODE    = 19,
     SUB_NETCTL     = 20,
+    SUB_WIFI_CHAN  = 21,
+    SUB_LATENCY    = 22,
 };
 
 enum {
@@ -122,6 +124,7 @@ enum {
     ACT_TRAF_WARN_STEP,
     ACT_TRAF_RESET_USED,
     ACT_IPCHK_REFRESH,
+    ACT_LATENCY_REFRESH,
     ACT_BARK_TEST,
     ACT_BARK_TOGGLE_SMS_READ,
     ACT_BARK_TOGGLE_MC_READ,
@@ -172,6 +175,10 @@ enum {
     ACT_APN_KB_CLR,
     ACT_APN_KB_SAVE,
     ACT_APN_KB_CANCEL,
+    ACT_CHPROBE_SCAN,
+    ACT_CHPROBE_TAB,
+    ACT_CHPROBE_APPLY_BEST,
+    ACT_CHPROBE_SELECT_CH,
 };
 
 static const int NR_BAND_LIST[]  = { 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 };
@@ -214,7 +221,6 @@ static void sysfs_write_fast(const char *path, const char *val)
 
 static void set_touch_hw_suspend(int suspend, int dt2w)
 {
-    (void)dt2w;
     if (suspend) {
         /* Must run BEFORE drm_disp_suspend() cuts gpio89 (tp-pwr-gpio):
          * 1. Pause 5s Sitronix ESD monitor kthread (stmt=0) so 994000.i2c stays
@@ -227,6 +233,7 @@ static void set_touch_hw_suspend(int suspend, int dt2w)
         sysfs_write_fast(SITRONIX_TS_DIR "/ts_suspend", "1\n");
     } else {
         sysfs_write_fast(SITRONIX_TS_DIR "/ts_suspend", "0\n");
+        sysfs_write_fast(SITRONIX_TS_DIR "/gesture", dt2w ? "1\n" : "0\n");
         sysfs_write_fast(SITRONIX_STMT, "1\n");
     }
 }
@@ -441,6 +448,135 @@ static int uevent_on_readable(int fd, int *prev_usb_attached)
     if (prev && !cur) return -1;
     return 0;
 }
+
+#ifndef NETLINK_GENERIC
+#define NETLINK_GENERIC 16
+#endif
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#ifndef NETLINK_ADD_MEMBERSHIP
+#define NETLINK_ADD_MEMBERSHIP 1
+#endif
+
+/* Subscribe read-only to ZTE kernel `zte_power_genl` -> `event` multicast group so
+ * `zte_power_genl_send_event()` sees an active listener (`ret == 0` instead of `-ESRCH`)
+ * and never spams `<3> zte_power_genl_send_event ... no client was listening...` into dmesg. */
+static int zte_pm_genl_open(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    if (fd < 0) return -1;
+    int rcv = 256 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+
+    struct sockaddr_nl nl;
+    memset(&nl, 0, sizeof(nl));
+    nl.nl_family = AF_NETLINK;
+    if (bind(fd, (struct sockaddr *)&nl, sizeof(nl)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    /* GENL_ID_CTRL (16) CTRL_CMD_GETFAMILY (3) for CTRL_ATTR_FAMILY_NAME (2) = "zte_power_genl" */
+    struct {
+        struct nlmsghdr nlh;
+        uint8_t cmd;
+        uint8_t version;
+        uint16_t reserved;
+        uint16_t nla_len;
+        uint16_t nla_type;
+        char fam[16]; /* "zte_power_genl\0" (15) + 1 pad byte = 16 */
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len   = sizeof(req);
+    req.nlh.nlmsg_type  = 16; /* GENL_ID_CTRL */
+    req.nlh.nlmsg_flags = NLM_F_REQUEST;
+    req.nlh.nlmsg_seq   = 1;
+    req.cmd             = 3;  /* CTRL_CMD_GETFAMILY */
+    req.version         = 1;
+    req.nla_len         = 4 + 15;
+    req.nla_type        = 2;  /* CTRL_ATTR_FAMILY_NAME */
+    memcpy(req.fam, "zte_power_genl", 15);
+
+    if (send(fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
+        close(fd);
+        return -1;
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    if (poll(&pfd, 1, 200) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t resp[1024];
+    ssize_t rn = recv(fd, resp, sizeof(resp), 0);
+    if (rn < 24) {
+        close(fd);
+        return -1;
+    }
+    struct nlmsghdr rnh;
+    memcpy(&rnh, resp, sizeof(rnh));
+    if (rnh.nlmsg_type == NLMSG_ERROR || rnh.nlmsg_len > (uint32_t)rn) {
+        close(fd);
+        return -1;
+    }
+
+    uint32_t grp_id = 0;
+    size_t pos = 20, end = rnh.nlmsg_len;
+    while (pos + 4 <= end && grp_id == 0) {
+        uint16_t alen = 0, atype = 0;
+        memcpy(&alen, resp + pos, 2);
+        memcpy(&atype, resp + pos + 2, 2);
+        if (alen < 4 || pos + alen > end) break;
+        if ((atype & 0x3fff) == 7 /* CTRL_ATTR_MCAST_GROUPS */) {
+            size_t gpos = pos + 4, gend = pos + alen;
+            while (gpos + 4 <= gend && grp_id == 0) {
+                uint16_t glen = 0;
+                memcpy(&glen, resp + gpos, 2);
+                if (glen < 4 || gpos + glen > gend) break;
+                int is_ev = 0;
+                uint32_t cid = 0;
+                size_t ipos = gpos + 4, iend = gpos + glen;
+                while (ipos + 4 <= iend) {
+                    uint16_t ilen = 0, itype = 0;
+                    memcpy(&ilen, resp + ipos, 2);
+                    memcpy(&itype, resp + ipos + 2, 2);
+                    if (ilen < 4 || ipos + ilen > iend) break;
+                    uint16_t t = itype & 0x3fff;
+                    if (t == 1 /* CTRL_ATTR_MCAST_GRP_NAME */ && ilen >= 10 &&
+                        memcmp(resp + ipos + 4, "event\0", 6) == 0) {
+                        is_ev = 1;
+                    } else if (t == 2 /* CTRL_ATTR_MCAST_GRP_ID */ && ilen >= 8) {
+                        memcpy(&cid, resp + ipos + 4, 4);
+                    }
+                    ipos += ((size_t)ilen + 3u) & ~3u;
+                }
+                if (is_ev && cid > 0)
+                    grp_id = cid;
+                gpos += ((size_t)glen + 3u) & ~3u;
+            }
+        }
+        pos += ((size_t)alen + 3u) & ~3u;
+    }
+
+    if (grp_id == 0 ||
+        setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &grp_id, sizeof(grp_id)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    return fd;
+}
+
+static void zte_pm_genl_drain(int fd)
+{
+    if (fd < 0) return;
+    char buf[1024];
+    while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
+}
 #endif
 
 typedef struct {
@@ -475,6 +611,7 @@ typedef struct {
     int      pin_err;
     int      qr_modal;
     int      wifi_band_tab; /* 0=2.4G, 1=5G, 2=6G */
+    int      chprobe_band_tab; /* 0=2.4G, 1=5G, 2=6G */
     int      pwr_sheet;
     int      sleep_req;
     int      pwr_arm_act;
@@ -3110,19 +3247,26 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
 
     /* Row 4: 3 Bottom Action Tiles (y=372, h=68) */
     int txp = s->wf_txp[1] > 0 ? s->wf_txp[1] : 22;
+    int chprobe_busy = s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until);
     const char *p_mode = txp >= 22 ? "高功率" : (txp >= 18 ? "标准" : "节能");
-    const char *t_titles[3] = { "发射功率", "国家地区", "网络代理" };
+    const char *t_titles[3] = { "发射功率", "国家地区", "信道探测" };
     char s0[24], s1[24], s2[24];
     snprintf(s0, sizeof(s0), "%s %ddBm", p_mode, txp);
     snprintf(s1, sizeof(s1), "%s", s->wifi_country[0] ? s->wifi_country : "CN");
-    snprintf(s2, sizeof(s2), "%s", s->oc_running ? "运行中" : "未运行");
+    if (chprobe_busy)
+        snprintf(s2, sizeof(s2), "探测中...");
+    else if (any_on && s->wf_ch[btab] > 0)
+        snprintf(s2, sizeof(s2), "%s · CH%d", bnames[btab], s->wf_ch[btab]);
+    else
+        snprintf(s2, sizeof(s2), "频谱与干扰");
     const char *t_subs[3] = { s0, s1, s2 };
-    int t_sub_ids[3] = { SUB_WIFI_CFG, SUB_WIFI_CFG, SUB_OPENCLASH };
+    int t_sub_ids[3] = { SUB_WIFI_CFG, SUB_WIFI_CFG, SUB_WIFI_CHAN };
 
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        int tile_busy = (i < 2) ? ms_before(now_ms, s->wf_cfg_pend_until) : ms_before(now_ms, s->oc_pend_until);
+        int tile_busy = (i < 2) ? ms_before(now_ms, s->wf_cfg_pend_until)
+                                : (chprobe_busy || ms_before(now_ms, s->wf_cfg_pend_until));
         gfx_glass_card(g, cx, 372, cw, 66, 14, 0);
         gfx_text_vcenter(g, FONT_UI, 14, cx + 11, 393, t_titles[i], th->txt_main, 255, ALIGN_LEFT);
         if (tile_busy) {
@@ -3263,8 +3407,8 @@ static void draw_page_network(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     /* Row 3: 6-Cell Modem Telemetry Matrix Card (y=216, h=140) */
     gfx_glass_card(g, 10, 216, 300, 140, 16, 0);
 
-    /* Cell (0,0): 注册状态 & Real Operator Name / UE-Logo + compact [R] (without redundant '已注册 ·') */
-    gfx_text_vcenter(g, FONT_UI, 12, 22, 233, "注册状态 ›", th->txt_muted, 255, ALIGN_LEFT);
+    /* Cell (0,0): 注册状态 & Real Operator Name / UE-Logo + compact [R] (non-clickable) */
+    gfx_text_vcenter(g, FONT_UI, 12, 22, 233, "注册状态", th->txt_muted, 255, ALIGN_LEFT);
     char reg_raw[80];
     gfx_col_t reg_col = th->txt_main;
     int max_c00 = (s->registered && s->roaming) ? 116 : 136;
@@ -3286,7 +3430,6 @@ static void draw_page_network(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     if (!s->airplane_mode && s->registered && s->roaming) {
         draw_roam_r(g, 22 + rw00 + 5, 253);
     }
-    gfx_hit_add(g, 14, 222, 142, 42, ACT_OPEN_SUB, SUB_CARRIERS);
 
     /* Cell (0,1): Band / Bandwidth */
     gfx_text_vcenter(g, FONT_UI, 12, 164, 233, "频段与带宽 ›", th->txt_muted, 255, ALIGN_LEFT);
@@ -3359,17 +3502,41 @@ static void draw_page_network(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     if (!s->airplane_mode)
         gfx_hit_add(g, 14, 310, 144, 42, ACT_REFRESH_AMBR, 0);
 
-    /* Cell (2,1): Network Mode, PLMN Registration & APN Subpage */
+    /* Cell (2,1): Network Settings (Mode, PLMN Registration & APN Subpage) */
     int net_busy = ms_before(now_ms, s->mdm_pend_until) ||
                    ms_before(now_ms, s->plmn_reg_pend_until) ||
                    ms_before(now_ms, s->apn_pend_until) ||
                    s->plmn_scanning || ms_before(now_ms, s->plmn_scan_pend_until);
-    gfx_text_vcenter(g, FONT_UI, 12, 164, 320, "网络制式 ›", th->txt_muted, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 12, 164, 320, "网络设置 ›", th->txt_muted, 255, ALIGN_LEFT);
     if (net_busy)
         gfx_spinner(g, 232.0f, 320.0f, 4.6f, 1.5f, now_ms, RGB(96, 165, 250));
-    const char *m_zh = (!strcmp(s->mode_pref, "nr_only") || !strcmp(s->mode_pref, "5g_sa")) ? "仅 5G SA" :
-                       ((!strcmp(s->mode_pref, "lte_only") || !strcmp(s->mode_pref, "4g_only")) ? "仅 4G LTE" : "自动");
-    gfx_text_vcenter(g, FONT_UI, 14, 164, 340, m_zh, th->txt_main, 255, ALIGN_LEFT);
+    {
+        int is_nr_only  = (!strcmp(s->mode_pref, "nr_only") || !strcmp(s->mode_pref, "5g_sa"));
+        int is_lte_only = (!strcmp(s->mode_pref, "lte_only") || !strcmp(s->mode_pref, "4g_only"));
+        const char *m_part = is_nr_only ? "仅 5G SA" :
+                             (is_lte_only ? "仅 4G LTE" :
+                             (!strcmp(s->net_sel_mode, "manual") ? "手动" : "自动"));
+        int has_dnn = (!s->airplane_mode && s->dnn[0] && strcmp(s->dnn, "null") != 0 && strcmp(s->dnn, "--") != 0);
+        int is_man_apn = (!strcmp(s->apn_mode, "manual") && s->cfg_apn[0]);
+        const char *apn_part;
+        if (ms_before(now_ms, s->apn_pend_until))
+            apn_part = is_man_apn ? s->cfg_apn : (has_dnn ? s->dnn : "APN");
+        else if (has_dnn)
+            apn_part = s->dnn;
+        else if (is_man_apn)
+            apn_part = s->cfg_apn;
+        else
+            apn_part = "APN";
+
+        char set_raw[80];
+        snprintf(set_raw, sizeof(set_raw), "%s · %s", m_part, apn_part);
+        if (gfx_text_width(FONT_UI, 14, set_raw) > 138 && (is_nr_only || is_lte_only)) {
+            snprintf(set_raw, sizeof(set_raw), "%s · %s", is_nr_only ? "仅 5G" : "仅 4G", apn_part);
+        }
+        int c21_sz = (gfx_text_width(FONT_UI, 14, set_raw) > 138) ? 12 : 14;
+        utf8_fit_px(buf, sizeof(buf), set_raw, FONT_UI, c21_sz, 138);
+        gfx_text_vcenter(g, FONT_UI, c21_sz, 164, 340, buf, th->txt_main, 255, ALIGN_LEFT);
+    }
     gfx_hit_add(g, 158, 310, 148, 42, ACT_OPEN_SUB, SUB_NETMODE);
 
     /* Row 4: Monthly Traffic & Scrollable 8-Day (今天 + 倒数7天) Bar Chart Card (y=364, h=92) */
@@ -3488,21 +3655,48 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     snprintf(buf, sizeof(buf), "分流模式：%s · 面板端口 :9999", s->oc_mode[0] ? s->oc_mode : "rule");
     gfx_text_vcenter(g, FONT_UI, 11, 22, 153, buf, th->txt_muted, 235, ALIGN_LEFT);
 
-    /* Row 2: 3 Quick Tool Tiles (网速测速 | 出口查询 | 载波信息, y=184, h=62) */
-    const char *tt[3] = { "网速测速", "出口查询", "载波信息" };
-    char ts0[32];
+    /* Row 2: 3 Quick Tool Tiles (网速测速 | 出口查询 | 延迟检测, y=184, h=62) */
+    const char *tt[3] = { "网速测速", "出口查询", "延迟检测" };
+    char ts0[32], ts2[32];
     int sel_st = (s->st_sel >= 0 && s->st_sel < 3) ? s->st_sel : 0;
     utf8_fit_px(ts0, sizeof(ts0), s->st_names[sel_st][0] ? s->st_names[sel_st] : "多节点可选", FONT_UI, 11, 76);
-    const char *ts[3] = { ts0, "直连与代理 IP", "基带与载波" };
-    int t_ids[3] = { SUB_SPEEDTEST, SUB_IPCHECK, SUB_CARRIERS };
+    int lat_busy_tile = s->lat_loading && ms_before(now_ms, s->lat_pend_until);
+    {
+        int done_c = 0, ok_c = 0, sum_ms = 0;
+        for (int k = 0; k < LATENCY_ITEM_CNT; k++) {
+            if (s->lat_done[k]) {
+                done_c++;
+                if (s->lat_ms[k] > 0) {
+                    ok_c++;
+                    sum_ms += s->lat_ms[k];
+                }
+            }
+        }
+        if (lat_busy_tile)
+            snprintf(ts2, sizeof(ts2), "正在检测...");
+        else if (ok_c > 0)
+            snprintf(ts2, sizeof(ts2), "均值 %d ms", (sum_ms + ok_c / 2) / ok_c);
+        else if (done_c > 0)
+            snprintf(ts2, sizeof(ts2), "连接超时");
+        else
+            snprintf(ts2, sizeof(ts2), "应用与游戏");
+    }
+    const char *ts[3] = { ts0, "直连与代理 IP", ts2 };
+    int t_ids[3] = { SUB_SPEEDTEST, SUB_IPCHECK, SUB_LATENCY };
 
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        gfx_glass_card(g, cx, 184, cw, 62, 14, 0);
+        int t_busy = (i == 2 && lat_busy_tile);
+        gfx_glass_card(g, cx, 184, cw, 62, 14, t_busy);
         gfx_text_vcenter(g, FONT_UI, 13, cx + 11, 205, tt[i], th->txt_main, 255, ALIGN_LEFT);
-        gfx_chevron_right(g, (float)(cx + cw - 12), 205.0f, 3.4f, th->txt_muted, 200);
-        gfx_text_vcenter(g, FONT_UI, 11, cx + 11, 227, ts[i], th->txt_muted, 235, ALIGN_LEFT);
+        if (t_busy) {
+            gfx_spinner(g, (float)(cx + cw - 12), 205.0f, 4.6f, 1.5f, now_ms, RGB(96, 165, 250));
+        } else {
+            gfx_chevron_right(g, (float)(cx + cw - 12), 205.0f, 3.4f, th->txt_muted, 200);
+        }
+        gfx_text_vcenter(g, FONT_UI, 11, cx + 11, 227, ts[i],
+                         t_busy ? RGB(118, 182, 255) : th->txt_muted, 235, ALIGN_LEFT);
         gfx_hit_add(g, cx, 184, cw, 62, ACT_OPEN_SUB, t_ids[i]);
     }
 
@@ -4465,6 +4659,128 @@ static int draw_sub_wifi_cfg(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     return y + 142;
 }
 
+static int draw_sub_wifi_chan(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
+                              uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96];
+    int y = 70;
+    int scanning = s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until);
+    int cfg_busy = ms_before(now_ms, s->wf_cfg_pend_until);
+    int show_6g  = (s->wf_en[2] || (s->wifi_country[0] && strcmp(s->wifi_country, "CN") != 0));
+    int tab_cnt  = show_6g ? 3 : 2;
+    int bt       = nv->chprobe_band_tab;
+    if (bt < 0 || bt >= tab_cnt) bt = s->wf_en[1] ? 1 : 0;
+
+    static const char *const b_lbls[3] = { "2.4G 频段", "5G 频段", "6G 频段" };
+    static const char *const b_short[3] = { "2.4G", "5G", "6G" };
+    int cur_ch  = s->wf_ch[bt] > 0 ? s->wf_ch[bt] : (bt == 0 ? 11 : (bt == 1 ? 36 : 37));
+    int best_ch = s->chprobe_best[bt] > 0 ? s->chprobe_best[bt] : cur_ch;
+    int bss_cnt = s->chprobe_bss[bt];
+
+    /* Card 1: Band Selector + Optimal Channel Recommendation (h=112) */
+    gfx_glass_card(g, 10, y, 300, 112, 16, scanning || cfg_busy);
+    for (int i = 0; i < tab_cnt; i++) {
+        int tw = (tab_cnt == 3) ? 88 : 136;
+        int tx = 20 + i * ((tab_cnt == 3) ? 96 : 144);
+        int on = (bt == i);
+        gfx_round_rect(g, tx, y + 12, tw, 28, 9,
+                       on ? RGB(37, 99, 235) : RGB(255, 255, 255), on ? 232 : 20,
+                       on ? RGB(96, 165, 250) : RGB(255, 255, 255), on ? 85 : 28);
+        gfx_text_vcenter(g, FONT_UI, 12, tx + tw / 2, y + 26,
+                         (tab_cnt == 3) ? b_short[i] : b_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, tx - 2, y + 10, tw + 4, 32, ACT_CHPROBE_TAB, i);
+    }
+
+    if (scanning && s->chprobe_n == 0) {
+        gfx_spinner(g, 34.0f, (float)(y + 74), 6.2f, 1.8f, now_ms, RGB(96, 165, 250));
+        gfx_text_vcenter(g, FONT_UI, 13, 52, y + 66, "正在探测周边频谱与底噪...", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 52, y + 86, "分析同频/邻频干扰及信道占空比 (约 3 秒)", th->txt_muted, 235, ALIGN_LEFT);
+    } else if (s->chprobe_n == 0) {
+        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 66, "点击右上角「重扫」开始信道探测", th->txt_sub, 245, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 86, "自动评估周边热点干扰并推荐最优空闲信道", th->txt_muted, 225, ALIGN_CENTER);
+    } else {
+        int lw = gfx_text_base(g, FONT_UI, 12, 22, y + 71, "推荐最优 ", th->txt_sub, 245, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "CH %d", best_ch);
+        gfx_text_base(g, FONT_NUM, 20, 22 + lw, y + 73, buf, th->ok, 255, ALIGN_LEFT);
+
+        if (scanning) {
+            snprintf(buf, sizeof(buf), "正在刷新频谱数据...");
+        } else {
+            snprintf(buf, sizeof(buf), "当前 CH %d · 周边 %d 个 %s 信号", cur_ch, bss_cnt, b_short[bt]);
+        }
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 92, buf,
+                         scanning ? RGB(118, 182, 255) : th->txt_muted, 240, ALIGN_LEFT);
+
+        int is_opt = (cur_ch == best_ch);
+        if (cfg_busy) {
+            gfx_round_rect(g, 214, y + 58, 82, 32, 16, RGB(59, 130, 246), 55, RGB(96, 165, 250), 90);
+            gfx_spinner(g, 231.0f, (float)(y + 74), 5.0f, 1.6f, now_ms, RGB(96, 165, 250));
+            gfx_text_vcenter(g, FONT_UI, 11, 265, y + 74, "切换中", RGB(147, 197, 253), 255, ALIGN_CENTER);
+        } else if (is_opt) {
+            gfx_round_rect(g, 218, y + 58, 78, 32, 16, th->ok, 38, th->ok, 75);
+            gfx_text_vcenter(g, FONT_UI, 11, 257, y + 74, "已是最优", th->ok, 255, ALIGN_CENTER);
+        } else {
+            gfx_round_rect(g, 214, y + 58, 82, 32, 16, RGB(37, 99, 235), 235, RGB(147, 197, 253), 85);
+            gfx_text_vcenter(g, FONT_UI, 12, 255, y + 74, "一键优化", RGB(255, 255, 255), 255, ALIGN_CENTER);
+            gfx_hit_add(g, 210, y + 54, 90, 40, ACT_CHPROBE_APPLY_BEST, bt);
+        }
+    }
+    y += 120;
+
+    /* Card 2: Per-Channel Congestion Bar List */
+    int band_rows = 0;
+    for (int i = 0; i < s->chprobe_n; i++) {
+        if (s->chprobe_items[i].band == bt) band_rows++;
+    }
+    if (band_rows > 0) {
+        int list_h = 40 + band_rows * 40;
+        gfx_glass_card(g, 10, y, 300, list_h, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 19, "各信道拥堵度（点击任一信道可直接切换）", th->txt_muted, 240, ALIGN_LEFT);
+
+        int r_idx = 0;
+        for (int i = 0; i < s->chprobe_n; i++) {
+            const u60_chan_item_t *it = &s->chprobe_items[i];
+            if (it->band != bt) continue;
+            int ry = y + 34 + r_idx * 40;
+            int is_cur  = (it->ch == cur_ch);
+            int is_best = (it->ch == best_ch);
+            int sc = it->score < 0 ? 0 : (it->score > 100 ? 100 : it->score);
+
+            gfx_col_t r_bg = is_cur ? RGB(37, 99, 235) : (is_best ? th->ok : RGB(255, 255, 255));
+            int r_ba = is_cur ? 48 : (is_best ? 26 : 16);
+            int r_sa = is_cur ? 95 : (is_best ? 60 : 24);
+            gfx_round_rect(g, 18, ry, 284, 34, 10, r_bg, r_ba, r_bg, r_sa);
+
+            snprintf(buf, sizeof(buf), "CH %d", it->ch);
+            gfx_text_vcenter(g, FONT_UI, 12, 26, ry + 17, buf,
+                             is_cur ? RGB(147, 197, 253) : th->txt_main, 255, ALIGN_LEFT);
+
+            /* Spectrum Congestion Progress Bar (x=74..166, w=92) */
+            gfx_round_rect(g, 74, ry + 13, 92, 8, 4, RGB(255, 255, 255), 26, 0, 0);
+            int fw = (92 * sc + 50) / 100;
+            if (fw < 5) fw = 5;
+            if (fw > 92) fw = 92;
+            gfx_col_t bar_c = (sc <= 25) ? th->ok : ((sc <= 55) ? th->warn : th->bad);
+            gfx_round_rect(g, 74, ry + 13, fw, 8, 4, bar_c, 235, 0, 0);
+
+            snprintf(buf, sizeof(buf), "%d邻 · %d%%", it->aps, sc);
+            gfx_text_vcenter(g, FONT_UI, 11, 174, ry + 17, buf, th->txt_sub, 240, ALIGN_LEFT);
+
+            const char *r_tag = is_cur ? "当前" : (is_best ? "推荐" : "切换");
+            gfx_col_t t_col   = is_cur ? RGB(118, 182, 255) : (is_best ? th->ok : th->txt_muted);
+            gfx_text_vcenter(g, FONT_UI, 11, 294, ry + 17, r_tag, t_col, 245, ALIGN_RIGHT);
+
+            if (!cfg_busy)
+                gfx_hit_add(g, 18, ry, 284, 36, ACT_CHPROBE_SELECT_CH, (bt << 16) | it->ch);
+            r_idx++;
+        }
+        y += list_h + 12;
+    }
+
+    return y + 6;
+}
+
 static int draw_sub_battery(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     int y = 68;
@@ -4799,19 +5115,25 @@ static int draw_sub_traffic(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
 
 static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
-    char buf[96];
+    char buf[128];
     int y = 68;
     int busy = s->ipchk_loading && ms_before(now_ms, s->ipchk_pend_until);
+    int dv4_busy = busy && !s->dv4_done;
+    int dv6_busy = busy && !s->dv6_done;
+    int pv4_busy = busy && !s->pv4_done;
+    int pv6_busy = busy && !s->pv6_done;
+    int direct_busy = dv4_busy || dv6_busy;
+    int proxy_busy  = s->oc_running && (pv4_busy || pv6_busy);
 
-    /* Card 1: Direct WAN Before Proxy (ip.sb) */
+    /* Card 1: Direct WAN Before Proxy (Domestic myip.ipip.net Priority + ip.sb Fallback) */
     gfx_glass_card(g, 10, y, 300, 144, 16, 0);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "蜂窝直连出口 (ip.sb)", RGB(52, 211, 153), 255, ALIGN_LEFT);
-    if (busy) {
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "蜂窝直连出口", RGB(52, 211, 153), 255, ALIGN_LEFT);
+    if (direct_busy) {
         gfx_spinner(g, 248.0f, (float)(y + 21), 4.6f, 1.6f, now_ms, RGB(52, 211, 153));
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, "查询中", RGB(52, 211, 153), 235, ALIGN_RIGHT);
     }
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 48, "IPv4 地址", th->txt_muted, 235, ALIGN_LEFT);
-    if (busy) {
+    if (dv4_busy) {
         gfx_text_vcenter(g, FONT_UI, 13, 296, y + 48, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, "正在检测蜂窝直连出口与归属地", th->txt_muted, 215, ALIGN_RIGHT);
     } else {
@@ -4823,7 +5145,7 @@ static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
     }
 
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 98, "IPv6 地址", th->txt_muted, 235, ALIGN_LEFT);
-    if (busy) {
+    if (dv6_busy) {
         gfx_text_vcenter(g, FONT_UI, 13, 296, y + 98, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 118, "正在检测 IPv6 直连状态", th->txt_muted, 215, ALIGN_RIGHT);
     } else {
@@ -4834,36 +5156,38 @@ static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
     }
     y += 152;
 
-    /* Card 2: After Proxy via OpenClash (ip.sb) */
+    /* Card 2: After Proxy via OpenClash */
     gfx_glass_card(g, 10, y, 300, 144, 16, s->oc_running);
     gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "代理转发出口 (OpenClash)", RGB(96, 165, 250), 255, ALIGN_LEFT);
-    if (busy && s->oc_running) {
+    if (proxy_busy) {
         gfx_spinner(g, 248.0f, (float)(y + 21), 4.6f, 1.6f, now_ms, RGB(96, 165, 250));
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, "查询中", RGB(96, 165, 250), 235, ALIGN_RIGHT);
     }
-    if (!s->oc_running && (busy || !s->proxy_v4[0])) {
+    if (!s->oc_running && (proxy_busy || (!s->proxy_v4[0] && !s->proxy_v6[0]))) {
         gfx_text_vcenter(g, FONT_UI, 13, 160, y + 84, "OpenClash 未运行（当前为直连模式）", th->txt_muted, 240, ALIGN_CENTER);
-    } else if (busy) {
-        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 48, "IPv4 地址", th->txt_muted, 235, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 13, 296, y + 48, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
-        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, "正在检测当前代理节点出口", th->txt_muted, 215, ALIGN_RIGHT);
-
-        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 98, "IPv6 地址", th->txt_muted, 235, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 13, 296, y + 98, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
-        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 118, "正在检测代理 IPv6 状态", th->txt_muted, 215, ALIGN_RIGHT);
     } else {
         gfx_text_vcenter(g, FONT_UI, 11, 22, y + 48, "IPv4 地址", th->txt_muted, 235, ALIGN_LEFT);
-        gfx_text_vcenter(g, s->proxy_v4[0] ? FONT_NUM : FONT_UI, s->proxy_v4[0] ? 14 : 13, 296, y + 48,
-                         s->proxy_v4[0] ? s->proxy_v4 : "未获取",
-                         th->txt_main, 255, ALIGN_RIGHT);
-        utf8_fit_px(buf, sizeof(buf), s->proxy_v4_loc[0] ? s->proxy_v4_loc : "代理节点归属地", FONT_UI, 11, 274);
-        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, buf, th->txt_sub, 230, ALIGN_RIGHT);
+        if (pv4_busy) {
+            gfx_text_vcenter(g, FONT_UI, 13, 296, y + 48, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
+            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, "正在检测当前代理节点出口", th->txt_muted, 215, ALIGN_RIGHT);
+        } else {
+            gfx_text_vcenter(g, s->proxy_v4[0] ? FONT_NUM : FONT_UI, s->proxy_v4[0] ? 14 : 13, 296, y + 48,
+                             s->proxy_v4[0] ? s->proxy_v4 : "未获取",
+                             th->txt_main, 255, ALIGN_RIGHT);
+            utf8_fit_px(buf, sizeof(buf), s->proxy_v4_loc[0] ? s->proxy_v4_loc : "代理节点归属地", FONT_UI, 11, 274);
+            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, buf, th->txt_sub, 230, ALIGN_RIGHT);
+        }
 
         gfx_text_vcenter(g, FONT_UI, 11, 22, y + 98, "IPv6 地址", th->txt_muted, 235, ALIGN_LEFT);
-        utf8_fit_px(buf, sizeof(buf), s->proxy_v6[0] ? s->proxy_v6 : "无 IPv6", s->proxy_v6[0] ? FONT_NUM : FONT_UI, 12, 208);
-        gfx_text_vcenter(g, s->proxy_v6[0] ? FONT_NUM : FONT_UI, 12, 296, y + 98, buf, th->txt_main, 255, ALIGN_RIGHT);
-        utf8_fit_px(buf, sizeof(buf), s->proxy_v6_loc[0] ? s->proxy_v6_loc : "--", FONT_UI, 11, 274);
-        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 118, buf, th->txt_sub, 230, ALIGN_RIGHT);
+        if (pv6_busy) {
+            gfx_text_vcenter(g, FONT_UI, 13, 296, y + 98, "正在获取...", th->txt_sub, 240, ALIGN_RIGHT);
+            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 118, "正在检测代理 IPv6 状态", th->txt_muted, 215, ALIGN_RIGHT);
+        } else {
+            utf8_fit_px(buf, sizeof(buf), s->proxy_v6[0] ? s->proxy_v6 : "无 IPv6", s->proxy_v6[0] ? FONT_NUM : FONT_UI, 12, 208);
+            gfx_text_vcenter(g, s->proxy_v6[0] ? FONT_NUM : FONT_UI, 12, 296, y + 98, buf, th->txt_main, 255, ALIGN_RIGHT);
+            utf8_fit_px(buf, sizeof(buf), s->proxy_v6_loc[0] ? s->proxy_v6_loc : "--", FONT_UI, 11, 274);
+            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 118, buf, th->txt_sub, 230, ALIGN_RIGHT);
+        }
     }
     y += 156;
 
@@ -4881,6 +5205,175 @@ static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
         gfx_hit_add(g, 8, y - 3, 304, 54, ACT_IPCHK_REFRESH, 0);
     }
     return y + 60;
+}
+
+static int draw_sub_latency(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    static const char *const names[LATENCY_ITEM_CNT] = {
+        "小红书", "B站", "王者荣耀", "和平精英", "Google", "YouTube"
+    };
+    static const gfx_col_t brand_cols[LATENCY_ITEM_CNT] = {
+        RGB(251, 113, 133), /* 小红书 */
+        RGB(56, 189, 248),  /* B站 */
+        RGB(251, 191, 36),  /* 王者荣耀 */
+        RGB(52, 211, 153),  /* 和平精英 */
+        RGB(96, 165, 250),  /* Google */
+        RGB(248, 113, 113), /* YouTube */
+    };
+
+    char buf[96], fit[96];
+    int busy = s->lat_loading && ms_before(now_ms, s->lat_pend_until);
+    int done_cnt = 0, ok_cnt = 0, sum_ms = 0;
+    for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+        if (s->lat_done[i]) {
+            done_cnt++;
+            if (s->lat_ms[i] > 0) {
+                ok_cnt++;
+                sum_ms += s->lat_ms[i];
+            }
+        }
+    }
+    int avg_ms = (ok_cnt > 0) ? ((sum_ms + ok_cnt / 2) / ok_cnt) : 0;
+
+    /* 1. Top Overview Summary Banner (y=68, h=54) */
+    int y = 68;
+    gfx_glass_card(g, 10, y, 300, 54, 15, busy || ok_cnt == LATENCY_ITEM_CNT);
+
+    const char *pill_txt = "待测";
+    gfx_col_t   pill_col = th->txt_muted;
+    if (busy) {
+        snprintf(buf, sizeof(buf), "正在并发检测 (%d/6)...", done_cnt);
+        pill_txt = "检测中";
+        pill_col = RGB(96, 165, 250);
+    } else if (ok_cnt > 0) {
+        snprintf(buf, sizeof(buf), "连通 %d/6 · 平均 %d ms", ok_cnt, avg_ms);
+        if (ok_cnt == LATENCY_ITEM_CNT && avg_ms <= 90) {
+            pill_txt = "极佳";
+            pill_col = th->ok;
+        } else if (ok_cnt >= 4 && avg_ms <= 180) {
+            pill_txt = "良好";
+            pill_col = th->ok;
+        } else {
+            pill_txt = (ok_cnt == LATENCY_ITEM_CNT) ? "一般" : "部分连通";
+            pill_col = th->warn;
+        }
+    } else if (done_cnt > 0) {
+        snprintf(buf, sizeof(buf), "全部目标连接超时");
+        pill_txt = "异常";
+        pill_col = th->bad;
+    } else {
+        snprintf(buf, sizeof(buf), "点击下方按钮检测实时延迟");
+    }
+
+    int pw = gfx_text_width(FONT_UI, 10, pill_txt) + 18;
+    gfx_round_rect(g, 298 - pw, y + 10, pw, 18, 9, pill_col, 42, pill_col, 72);
+    gfx_text_vcenter(g, FONT_UI, 10, 298 - pw / 2, y + 19, pill_txt, pill_col, 255, ALIGN_CENTER);
+
+    utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 13, 268 - pw);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 19, fit, th->txt_main, 255, ALIGN_LEFT);
+
+    {
+        int oc_used = (done_cnt > 0 || busy) ? s->lat_oc_on : s->oc_running;
+        const char *oc_m = (done_cnt > 0 || busy) ? s->lat_oc_mode : s->oc_mode;
+        if (s->airplane_mode && !s->rep_connected) {
+            snprintf(buf, sizeof(buf), "飞行模式已开启 · 蜂窝网络已断开");
+        } else if (oc_used) {
+            const char *m_zh = !strcmp(oc_m, "global") ? "全局代理" :
+                               (!strcmp(oc_m, "direct") ? "全局直连" : "规则分流");
+            snprintf(buf, sizeof(buf), "路径：OpenClash (%s) · 零流量 1-RTT", m_zh);
+        } else if (s->rep_enabled && s->rep_connected) {
+            snprintf(buf, sizeof(buf), "路径：无线中继直连 · 零流量 1-RTT");
+        } else {
+            snprintf(buf, sizeof(buf), "路径：蜂窝网络直连 · 零流量 1-RTT");
+        }
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 276);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 39, fit, th->txt_muted, 235, ALIGN_LEFT);
+    }
+    y += 60;
+
+    /* 2. 2x3 Bento Grid: Social/Video | Mobile Games | Overseas Services */
+    for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        int cx = (col == 0) ? 10 : 164;
+        int cy = y + row * 90;
+        int cw = 146, ch = 84;
+        int is_game = (i == 2 || i == 3);
+        int item_done = s->lat_done[i];
+        int item_busy = busy && !item_done;
+        int ms = s->lat_ms[i];
+
+        gfx_glass_card(g, cx, cy, cw, ch, 14, item_busy);
+        gfx_disc(g, (float)(cx + 15), (float)(cy + 19), 3.6f, brand_cols[i], 245);
+        gfx_text_vcenter(g, FONT_UI, 13, cx + 24, cy + 19, names[i], th->txt_main, 255, ALIGN_LEFT);
+
+        gfx_col_t q_col = th->txt_muted;
+        const char *q_lbl = "待测";
+        int bar_pct = 0;
+
+        if (item_busy) {
+            gfx_spinner(g, (float)(cx + cw - 16), (float)(cy + 19), 4.6f, 1.5f, now_ms, RGB(96, 165, 250));
+            gfx_text_vcenter(g, FONT_UI, 12, cx + 12, cy + 49, "检测中...", RGB(118, 182, 255), 240, ALIGN_LEFT);
+        } else if (item_done && ms > 0) {
+            int fast_th = is_game ? 50 : 80;
+            int good_th = is_game ? 95 : 160;
+            int warn_th = is_game ? 160 : 280;
+            if (ms <= fast_th) {
+                q_col = th->ok;
+                q_lbl = "极速";
+            } else if (ms <= good_th) {
+                q_col = th->is_light ? RGB(5, 150, 105) : RGB(52, 211, 153);
+                q_lbl = "流畅";
+            } else if (ms <= warn_th) {
+                q_col = th->warn;
+                q_lbl = "一般";
+            } else {
+                q_col = th->bad;
+                q_lbl = is_game ? "跳ping" : "较慢";
+            }
+            gfx_text_vcenter(g, FONT_UI, 10, cx + cw - 12, cy + 19, q_lbl, q_col, 245, ALIGN_RIGHT);
+
+            char ms_s[16];
+            snprintf(ms_s, sizeof(ms_s), "%d", ms);
+            gfx_val_unit(g, cx + 12, cy + 57, ms_s, 22, q_col, 3, "ms", 11, th->txt_muted, ALIGN_LEFT);
+
+            if (ms <= 25) bar_pct = 100;
+            else if (ms >= 320) bar_pct = 16;
+            else bar_pct = 100 - ((ms - 25) * 84) / 295;
+        } else if (item_done) {
+            q_col = th->bad;
+            gfx_text_vcenter(g, FONT_UI, 10, cx + cw - 12, cy + 19, "不可达", th->bad, 245, ALIGN_RIGHT);
+            gfx_text_vcenter(g, FONT_UI, 14, cx + 12, cy + 49, "连接超时", th->bad, 245, ALIGN_LEFT);
+            bar_pct = 100;
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 10, cx + cw - 12, cy + 19, q_lbl, th->txt_muted, 210, ALIGN_RIGHT);
+            gfx_text_vcenter(g, FONT_NUM, 20, cx + 12, cy + 49, "--", th->txt_muted, 195, ALIGN_LEFT);
+        }
+
+        gfx_bar(g, cx + 12, cy + 71, cw - 24, 4, bar_pct,
+                (item_done && ms <= 0) ? th->bad : q_col,
+                th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                th->is_light ? 20 : 26);
+
+        if (!busy)
+            gfx_hit_add(g, cx, cy, cw, ch, ACT_LATENCY_REFRESH, 0);
+    }
+    y += 274;
+
+    /* 3. Bottom Full-Width Re-Test Action Button (y=402, h=46) */
+    gfx_round_rect(g, 10, y, 300, 46, 15,
+                   busy ? RGB(51, 65, 85) : RGB(37, 99, 235),
+                   busy ? 228 : 238,
+                   busy ? RGB(96, 165, 250) : RGB(147, 197, 253),
+                   busy ? 75 : 85);
+    if (busy) {
+        gfx_spinner(g, 100.0f, (float)(y + 23), 5.8f, 1.8f, now_ms, RGB(147, 197, 253));
+        gfx_text_vcenter(g, FONT_UI, 14, 170, y + 23, "正在检测网络延迟...", RGB(241, 245, 249), 255, ALIGN_CENTER);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 15, 160, y + 23, "重新检测延迟", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 8, y - 3, 304, 52, ACT_LATENCY_REFRESH, 0);
+    }
+    return y + 56;
 }
 
 static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
@@ -5226,10 +5719,17 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_SCREEN:    title = "屏幕与外观"; break;
     case SUB_NBR:       title = "邻区信号监测"; break;
     case SUB_BANDLOCK:  title = "频段锁定"; break;
-    case SUB_NETMODE:   title = "网络制式"; break;
+    case SUB_NETMODE:   title = "网络设置"; break;
     case SUB_NETCTL:    title = "网络控制"; break;
     case SUB_OPENCLASH: title = "OpenClash"; rtag = "测延迟"; ract = ACT_OC_TEST; break;
     case SUB_WIFI_CFG:  title = "功率与国家地区"; break;
+    case SUB_WIFI_CHAN:
+        title = "信道探测";
+        if (!s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until)) {
+            rtag = "重扫";
+            ract = ACT_CHPROBE_SCAN;
+        }
+        break;
     case SUB_BATTERY:   title = "电池与供电管理"; break;
     case SUB_CARRIERS:  title = "基带与载波信息"; break;
     case SUB_CLIENTS:   title = "接入终端列表"; break;
@@ -5256,6 +5756,13 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CHARTS:    title = "系统状态监控"; break;
     case SUB_TRAFFIC:   title = "流量统计与限额"; break;
     case SUB_IPCHECK:   title = "出口 IP 查询"; break;
+    case SUB_LATENCY:
+        title = "网络延迟检测";
+        if (!(s->lat_loading && ms_before(now_ms, s->lat_pend_until))) {
+            rtag = "重测";
+            ract = ACT_LATENCY_REFRESH;
+        }
+        break;
     case SUB_BARK:      title = "消息推送"; break;
     case SUB_TOOLS:     title = "应用"; break;
     case SUB_SETTINGS:  title = "设置"; break;
@@ -5280,6 +5787,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETCTL:    end_y = draw_sub_netctl(g, s, now_ms, th); break;
     case SUB_OPENCLASH: end_y = draw_sub_openclash(g, s, now_ms, th); break;
     case SUB_WIFI_CFG:  end_y = draw_sub_wifi_cfg(g, s, now_ms, th); break;
+    case SUB_WIFI_CHAN: end_y = draw_sub_wifi_chan(g, s, nv, now_ms, th); break;
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
     case SUB_CARRIERS:  end_y = draw_sub_carriers(g, s, th); break;
     case SUB_CLIENTS:   end_y = draw_sub_clients(g, s, th); break;
@@ -5289,6 +5797,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CHARTS:     end_y = draw_sub_charts(g, s, th); break;
     case SUB_TRAFFIC:    end_y = draw_sub_traffic(g, s, th); break;
     case SUB_IPCHECK:    end_y = draw_sub_ipcheck(g, s, now_ms, th); break;
+    case SUB_LATENCY:    end_y = draw_sub_latency(g, s, now_ms, th); break;
     case SUB_BARK:       end_y = draw_sub_bark(g, s, now_ms, th); break;
     case SUB_TOOLS:      end_y = draw_sub_tools(g, s, nv, now_ms, th); break;
     case SUB_SETTINGS:   end_y = draw_sub_settings(g, s, th); break;
@@ -5626,8 +6135,11 @@ static void navigate_packed_target(ui_nav_t *nv, u60_state_t *s, int param, uint
         } else if (sub == SUB_SMS || sub == SUB_SMS_DETAIL) {
             s->sms_pend_until = ms_deadline(now_ms, 1800);
             state_request_sms_refresh();
-        } else if (sub == SUB_IPCHECK && !s->direct_v4[0] && !s->ipchk_loading) {
+        } else if (sub == SUB_IPCHECK && !s->ipchk_loading &&
+                   ((!s->direct_v4[0] && !s->direct_v6[0]) || (s->oc_running && !s->proxy_v4[0]))) {
             state_act_ip_check(s, now_ms);
+        } else if (sub == SUB_LATENCY && !(s->lat_loading && ms_before(now_ms, s->lat_pend_until))) {
+            state_act_latency_check(s, now_ms);
         }
     } else if (param >= 0 && param < NUM_PAGES) {
         nv->page = param;
@@ -5863,7 +6375,19 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
                                    ms_before(now_ms, s->plmn_scan_pend_until) || s->plmn_n > 0) ? 1 : 0;
         else if (param == SUB_OPENCLASH || param == SUB_TOOLS) state_request_oc_refresh();
         if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();
-        if (param == SUB_IPCHECK && !s->direct_v4[0] && !s->ipchk_loading) state_act_ip_check(s, now_ms);
+        if (param == SUB_IPCHECK && !s->ipchk_loading &&
+            ((!s->direct_v4[0] && !s->direct_v6[0]) || (s->oc_running && !s->proxy_v4[0])))
+            state_act_ip_check(s, now_ms);
+        if (param == SUB_LATENCY && !(s->lat_loading && ms_before(now_ms, s->lat_pend_until)))
+            state_act_latency_check(s, now_ms);
+        if (param == SUB_WIFI_CHAN) {
+            int btab = nv->wifi_band_tab;
+            int en_bands[3];
+            (void)get_enabled_wifi_bands(s, en_bands, &btab);
+            nv->chprobe_band_tab = btab;
+            if (s->chprobe_n == 0 && !s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until))
+                state_act_wifi_chan_probe(s, now_ms);
+        }
         break;
     case ACT_BACK_MAIN:
         if (nv->subpage == SUB_SMS_DETAIL) {
@@ -6224,6 +6748,40 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     case ACT_APN_KB_CANCEL:
         nv->apn_kb_open = 0;
         break;
+    case ACT_CHPROBE_SCAN:
+        state_act_wifi_chan_probe(s, now_ms);
+        show_toast(nv, "正在重新扫描周边信道干扰...", now_ms);
+        break;
+    case ACT_CHPROBE_TAB:
+        if (param >= 0 && param <= 2) {
+            nv->chprobe_band_tab = param;
+            nv->scroll_y = 0;
+        }
+        break;
+    case ACT_CHPROBE_APPLY_BEST:
+        if (param >= 0 && param <= 2 && s->chprobe_best[param] > 0) {
+            int bch = s->chprobe_best[param];
+            state_act_wifi_set_channel(s, param, bch, now_ms);
+            char msg[64];
+            snprintf(msg, sizeof(msg), s->wf_en[param] ? "正在优化切换至 CH %d..." : "已预设最优信道 CH %d", bch);
+            show_toast(nv, msg, now_ms);
+        }
+        break;
+    case ACT_CHPROBE_SELECT_CH: {
+        int bt = (param >> 16) & 0x03;
+        int ch = param & 0xFFFF;
+        if (bt >= 0 && bt <= 2 && ch > 0) {
+            if (s->wf_ch[bt] == ch && (!s->wf_en[bt] || !s->wf_pend_ch[bt])) {
+                show_toast(nv, "当前已处于该信道", now_ms);
+            } else {
+                state_act_wifi_set_channel(s, bt, ch, now_ms);
+                char msg[64];
+                snprintf(msg, sizeof(msg), s->wf_en[bt] ? "正在切换至 CH %d..." : "已预设信道为 CH %d", ch);
+                show_toast(nv, msg, now_ms);
+            }
+        }
+        break;
+    }
     case ACT_APN_KB_CASE:
         nv->apn_kb_upper = !nv->apn_kb_upper;
         break;
@@ -6324,6 +6882,9 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         break;
     case ACT_IPCHK_REFRESH:
         state_act_ip_check(s, now_ms);
+        break;
+    case ACT_LATENCY_REFRESH:
+        state_act_latency_check(s, now_ms);
         break;
     case ACT_BARK_TEST:
         state_act_bark_test(s, now_ms);
@@ -6695,6 +7256,7 @@ static void wake_screen_now(gfx_ctx_t *g, drm_disp_t *disp, ui_nav_t *nv, u60_st
         }
     }
     backlight_set(st->brightness);
+    sysfs_write_fast(SITRONIX_TS_DIR "/gesture", st->dt2w ? "1\n" : "0\n");
     if (was_off)
         sysfs_write_fast(SITRONIX_STMT, "1\n");
 }
@@ -6730,6 +7292,10 @@ int main(int argc, char **argv)
     static u60_state_t st;
     static ui_nav_t nv;
 
+    if (!demo_mode) {
+        /* Silence routine ZTE battery cycles KERN_INFO spam before initial sysfs poll */
+        sysfs_write_fast("/sys/module/zte_power_class/parameters/debug_level", "4\n");
+    }
     gfx_sync_custom_themes();
     state_init(&st);
     state_poll(&st, mono_ms());
@@ -6887,10 +7453,12 @@ int main(int argc, char **argv)
     uint32_t wms_node = 0, wms_port = 0;
     uint16_t wms_txn = 1;
     int uev_fd = uevent_open();
+    int pm_genl_fd = zte_pm_genl_open();
     int prev_usb_attached = probe_usb_hw_attached();
 #else
     int wms_fd = -1;
     int uev_fd = -1;
+    int pm_genl_fd = -1;
     int prev_usb_attached = 0;
 #endif
     int usb_plug_wake_ev = 0;
@@ -6898,6 +7466,7 @@ int main(int argc, char **argv)
     drm_disp_t disp;
     if (drm_disp_open_alloc(&disp) != 0) {
         fprintf(stderr, "u60-screen-ui: drm_disp_open_alloc failed\n");
+        if (pm_genl_fd >= 0) close(pm_genl_fd);
         if (uev_fd >= 0) close(uev_fd);
         if (wms_fd >= 0) close(wms_fd);
         if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
@@ -6930,6 +7499,7 @@ int main(int argc, char **argv)
     if (drm_disp_activate(&disp) != 0) {
         fprintf(stderr, "u60-screen-ui: drm_disp_activate failed\n");
         drm_disp_close(&disp);
+        if (pm_genl_fd >= 0) close(pm_genl_fd);
         if (uev_fd >= 0) close(uev_fd);
         if (wms_fd >= 0) close(wms_fd);
         if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
@@ -7197,13 +7767,14 @@ int main(int argc, char **argv)
             dirty = 0;
         }
 
-        struct pollfd pfds[5];
-        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1;
+        struct pollfd pfds[6];
+        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1;
         if (has_touch) { idx_t = nfds; pfds[nfds].fd = touch.fd; pfds[nfds].events = POLLIN; nfds++; }
         if (has_key)   { pfds[nfds].fd = pkey.fd;  pfds[nfds].events = POLLIN; nfds++; }
         if (g_wake_pipe[0] >= 0) { idx_wp  = nfds; pfds[nfds].fd = g_wake_pipe[0]; pfds[nfds].events = POLLIN; nfds++; }
         if (wms_fd >= 0)         { idx_wms = nfds; pfds[nfds].fd = wms_fd;         pfds[nfds].events = POLLIN; nfds++; }
         if (uev_fd >= 0)         { idx_uev = nfds; pfds[nfds].fd = uev_fd;         pfds[nfds].events = POLLIN; nfds++; }
+        if (screen_on && pm_genl_fd >= 0) { idx_pmg = nfds; pfds[nfds].fd = pm_genl_fd; pfds[nfds].events = POLLIN; nfds++; }
 
         int anim_60fps = t_active || (nv.in_cover && nv.cover_anim != 0) || (nv.shade_anim != 0);
         uint32_t render_elapsed = mono_ms() - now;
@@ -7228,6 +7799,8 @@ int main(int argc, char **argv)
                 enter_deep_sleep_hw(&disp, st.dt2w);
         }
 #ifdef __linux__
+        zte_pm_genl_drain(pm_genl_fd);
+        (void)idx_pmg;
         if (pr > 0 && idx_wms >= 0 && (pfds[idx_wms].revents & POLLIN)) {
             wms_qrtr_on_readable(wms_fd, &wms_node, &wms_port, &wms_txn);
         }
@@ -7244,6 +7817,7 @@ int main(int argc, char **argv)
         (void)prev_usb_attached;
         (void)idx_uev;
         (void)idx_wms;
+        (void)idx_pmg;
 #endif
 
         if (has_key) {
@@ -7687,6 +8261,7 @@ int main(int argc, char **argv)
     if (screen_on)
         set_touch_hw_suspend(0, st.dt2w);
     set_screen_power_vote(0);
+    if (pm_genl_fd >= 0) close(pm_genl_fd);
     if (uev_fd >= 0) close(uev_fd);
     if (wms_fd >= 0) close(wms_fd);
     if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);

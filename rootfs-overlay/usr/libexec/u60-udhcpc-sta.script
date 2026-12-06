@@ -151,8 +151,21 @@ EOF
 			ip -4 route del default dev "$IFACE" 2>/dev/null || :
 			ip -4 addr flush dev "$IFACE" 2>/dev/null || :
 			restore_5g_dns
+			_c_gw=""
+			set -f
+			for _g in ${router:-}; do
+				case "$_g" in *[!0-9.]*|""|*..*) ;; *) _c_gw="$_g"; break ;; esac
+			done
+			_c_dns=""
+			for _ns in ${dns:-}; do
+				case "$_ns" in
+					*[!0-9a-fA-F.:]*|""|*..*|*:::*|.*) continue ;;
+					*.*|*:*) _c_dns="${_c_dns:+$_c_dns }$_ns" ;;
+				esac
+			done
+			set +f
 			cat > "${STATE_JSON}.tmp" <<EOF
-{"active":false,"iface":"$IFACE","ip":"$ip","gw":"${router:-}","dns":"${dns:-}","subnet_conflict":true}
+{"active":false,"iface":"$IFACE","ip":"$ip","gw":"$_c_gw","dns":"$_c_dns","subnet_conflict":true}
 EOF
 			mv "${STATE_JSON}.tmp" "$STATE_JSON"
 			echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
@@ -187,13 +200,24 @@ EOF
 			cp -f "$RESOLV_AUTO" "$RESOLV_5G_BAK" 2>/dev/null || :
 		fi
 
-		DNS_LIST="${CUSTOM_DNS:-${dns:-}}"
+		RAW_DNS_LIST="${CUSTOM_DNS:-${dns:-}}"
+		DNS_LIST=""
+		set -f
+		for _ns in $RAW_DNS_LIST; do
+			case "$_ns" in
+				*[!0-9a-fA-F.:]*|""|*..*|*:::*|.*) continue ;;
+				*.*|*:*) DNS_LIST="${DNS_LIST:+$DNS_LIST }$_ns" ;;
+			esac
+		done
+		set +f
 		if [ -n "$DNS_LIST" ]; then
 			{
-				echo "# u60-repeater"
+				printf '# u60-repeater\n'
+				set -f
 				for ns in $DNS_LIST; do
-					echo "nameserver $ns"
+					printf 'nameserver %s\n' "$ns"
 				done
+				set +f
 			} > "${RESOLV_AUTO}.tmp"
 			mv "${RESOLV_AUTO}.tmp" "$RESOLV_AUTO"
 		fi
@@ -201,8 +225,11 @@ EOF
 		suppress_cellular_ipv6_for_repeater
 
 		TS="$(date +%s 2>/dev/null || echo 0)"
+		LEASE_VAL="${lease:-3600}"
+		case "$LEASE_VAL" in ''|*[!0-9]*) LEASE_VAL=3600 ;; esac
+		SAFE_DNS="$(printf '%s' "$DNS_LIST" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n')"
 		cat > "${STATE_JSON}.tmp" <<EOF
-{"active":true,"iface":"$IFACE","ip":"$ip","mask":"$PREFIX","gw":"$GW_FIRST","dns":"$DNS_LIST","lease":${lease:-3600},"ts":$TS,"subnet_conflict":false}
+{"active":true,"iface":"$IFACE","ip":"$ip","mask":"$PREFIX","gw":"$GW_FIRST","dns":"$SAFE_DNS","lease":$LEASE_VAL,"ts":$TS,"subnet_conflict":false}
 EOF
 		mv "${STATE_JSON}.tmp" "$STATE_JSON"
 		echo 1 > /tmp/.u60-force-slow 2>/dev/null || :

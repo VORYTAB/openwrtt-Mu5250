@@ -881,7 +881,9 @@ static void on_set_pref_ready(GObject *src, GAsyncResult *res, gpointer user_dat
     QmiMessageNasSetSystemSelectionPreferenceOutput *out =
         qmi_client_nas_set_system_selection_preference_finish(QMI_CLIENT_NAS(src), res, &err);
     if (!out || !qmi_message_nas_set_system_selection_preference_output_get_result(out, &err)) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", err ? err->message : "set_system_selection_preference failed");
+        printf("{\"ok\":false,\"error\":");
+        json_print_escaped(err ? err->message : "set_system_selection_preference failed");
+        printf("}\n");
         g_clear_error(&err);
         if (out) qmi_message_nas_set_system_selection_preference_output_unref(out);
         finish(ctx, 1);
@@ -1288,7 +1290,9 @@ static void on_alloc_nas(GObject *src, GAsyncResult *res, gpointer user_data) {
     GError *err = NULL;
     QmiClient *cli = qmi_device_allocate_client_finish(QMI_DEVICE(src), res, &err);
     if (!cli) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", err ? err->message : "allocate NAS failed");
+        printf("{\"ok\":false,\"error\":");
+        json_print_escaped(err ? err->message : "allocate NAS failed");
+        printf("}\n");
         g_clear_error(&err);
         finish(ctx, 1);
         return;
@@ -1301,7 +1305,9 @@ static void on_dev_open(GObject *src, GAsyncResult *res, gpointer user_data) {
     NasCtx *ctx = user_data;
     GError *err = NULL;
     if (!qmi_device_open_finish(QMI_DEVICE(src), res, &err)) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", err ? err->message : "qmi_device_open failed");
+        printf("{\"ok\":false,\"error\":");
+        json_print_escaped(err ? err->message : "qmi_device_open failed");
+        printf("}\n");
         g_clear_error(&err);
         finish(ctx, 1);
         return;
@@ -1315,7 +1321,9 @@ static void on_dev_new(GObject *src, GAsyncResult *res, gpointer user_data) {
     GError *err = NULL;
     ctx->dev = qmi_device_new_finish(res, &err);
     if (!ctx->dev) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", err ? err->message : "qmi_device_new failed");
+        printf("{\"ok\":false,\"error\":");
+        json_print_escaped(err ? err->message : "qmi_device_new failed");
+        printf("}\n");
         g_clear_error(&err);
         finish(ctx, 1);
         return;
@@ -1329,7 +1337,9 @@ static void on_bus_new(GObject *src, GAsyncResult *res, gpointer user_data) {
     GError *err = NULL;
     ctx->bus = qrtr_bus_new_finish(res, &err);
     if (!ctx->bus) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", err ? err->message : "qrtr_bus_new failed");
+        printf("{\"ok\":false,\"error\":");
+        json_print_escaped(err ? err->message : "qrtr_bus_new failed");
+        printf("}\n");
         g_clear_error(&err);
         finish(ctx, 1);
         return;
@@ -1344,48 +1354,11 @@ static void on_bus_new(GObject *src, GAsyncResult *res, gpointer user_data) {
     qmi_device_new_from_node(ctx->node, NULL, on_dev_new, ctx);
 }
 
-static int run_at_command(const char *cmd) {
-    const char *devs[] = { "/dev/smd11", "/dev/smd7", NULL };
-    int fd = -1;
-    char req[280];
-    int rlen = snprintf(req, sizeof(req), "%s\r\n", cmd);
-    if (rlen <= 2 || rlen >= (int)sizeof(req)) {
-        printf("{\"ok\":false,\"error\":\"AT 指令长度不合法\"}\n");
-        return 1;
-    }
-
-    alarm(3);
-    for (int di = 0; devs[di] != NULL; di++) {
-        /* Open WITHOUT O_NONBLOCK so Qualcomm glink_pkt completes its 2ms GLINK_LOCAL_OPEN handshake */
-        int cfd = open(devs[di], O_RDWR | O_NOCTTY);
-        if (cfd < 0) continue;
-
-        /* Drain any queued unsolicited packets reported by poll() */
-        char drain[512];
-        struct pollfd dpfd = { .fd = cfd, .events = POLLIN };
-        while (poll(&dpfd, 1, 5) > 0 && (dpfd.revents & POLLIN)) {
-            if (read(cfd, drain, sizeof(drain)) <= 0) break;
-        }
-
-        ssize_t wn = write(cfd, req, (size_t)rlen);
-        if (wn == rlen) {
-            fd = cfd;
-            break;
-        }
-        close(cfd);
-    }
-    alarm(0);
-
-    if (fd < 0) {
-        printf("{\"ok\":false,\"error\":\"无法打开或写入基带 AT 通道 (/dev/smd11)\"}\n");
-        return 1;
-    }
-
-    char out[4096];
+static void read_at_response(int fd, char *out, size_t capacity, unsigned timeout_ms) {
     size_t pos = 0;
     out[0] = '\0';
-    gint64 deadline = g_get_monotonic_time() + 1800 * 1000;
-    while (pos + 1 < sizeof(out)) {
+    gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
+    while (pos + 1 < capacity) {
         gint64 rem_us = deadline - g_get_monotonic_time();
         if (rem_us <= 0) break;
         int wait_ms = (int)(rem_us / 1000);
@@ -1393,7 +1366,7 @@ static int run_at_command(const char *cmd) {
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         int pr = poll(&pfd, 1, wait_ms);
         if (pr > 0 && (pfd.revents & POLLIN)) {
-            ssize_t n = read(fd, out + pos, sizeof(out) - 1 - pos);
+            ssize_t n = read(fd, out + pos, capacity - 1 - pos);
             if (n > 0) {
                 pos += (size_t)n;
                 out[pos] = '\0';
@@ -1406,12 +1379,75 @@ static int run_at_command(const char *cmd) {
             }
         }
     }
+}
+
+static int run_at_command(const char *cmd) {
+    const char *devs[] = { "/dev/smd11", "/dev/smd7", NULL };
+    const char probe[] = "AT\r\n";
+    char req[280];
+    int rlen = snprintf(req, sizeof(req), "%s\r\n", cmd);
+    if (rlen <= 2 || rlen >= (int)sizeof(req)) {
+        printf("{\"ok\":false,\"error\":\"AT 指令长度不合法\"}\n");
+        return 1;
+    }
+
+    char out[4096];
+    unsigned timeout_ms =
+        (g_str_has_prefix(cmd, "AT+COPS=1,2,") || !strcmp(cmd, "AT+COPS=0") || !strcmp(cmd, "AT+COPS=2"))
+            ? 180000 : 1800;
+    int fd = -1;
+    for (int di = 0; devs[di] != NULL; di++) {
+        /* Open WITHOUT O_NONBLOCK so Qualcomm glink_pkt completes its 2ms GLINK_LOCAL_OPEN handshake */
+        alarm(3);
+        int cfd = open(devs[di], O_RDWR | O_NOCTTY);
+        if (cfd < 0) {
+            alarm(0);
+            continue;
+        }
+
+        /* Drain any queued unsolicited packets reported by poll() */
+        char drain[512];
+        struct pollfd dpfd = { .fd = cfd, .events = POLLIN };
+        while (poll(&dpfd, 1, 5) > 0 && (dpfd.revents & POLLIN)) {
+            if (read(cfd, drain, sizeof(drain)) <= 0) break;
+        }
+
+        ssize_t sent = write(cfd, probe, sizeof(probe) - 1);
+        alarm(0);
+        if (sent == (ssize_t)(sizeof(probe) - 1)) {
+            read_at_response(cfd, out, sizeof(out), 600);
+            /* Verify channel actively answers before sending real command */
+            if (strncmp(out, "OK\r\n", 4) == 0 || strstr(out, "\nOK\r") ||
+                strcmp(out, "0\r") == 0 || strstr(out, "\r0\r") || strstr(out, "\n0\r")) {
+                fd = cfd;
+                break;
+            }
+        }
+        close(cfd);
+    }
+
+    if (fd < 0) {
+        printf("{\"ok\":false,\"error\":\"基带 AT 通道无有效响应\"}\n");
+        return 1;
+    }
+
+    if (g_ascii_strcasecmp(cmd, "AT") != 0) {
+        alarm(3);
+        ssize_t sent = write(fd, req, (size_t)rlen);
+        alarm(0);
+        if (sent != rlen) {
+            close(fd);
+            printf("{\"ok\":false,\"error\":\"写入基带 AT 通道失败\"}\n");
+            return 1;
+        }
+        read_at_response(fd, out, sizeof(out), timeout_ms);
+    }
     close(fd);
 
     /* Normalize CRLF -> LF and trim outer whitespace */
     char clean_out[4096];
     size_t ci = 0;
-    for (size_t i = 0; i < pos && ci + 1 < sizeof(clean_out); i++) {
+    for (size_t i = 0; out[i] && ci + 1 < sizeof(clean_out); i++) {
         if (out[i] == '\r') continue;
         clean_out[ci++] = out[i];
     }
@@ -1419,6 +1455,11 @@ static int run_at_command(const char *cmd) {
     clean_out[ci] = '\0';
     const char *start = clean_out;
     while (*start == '\n' || *start == ' ') start++;
+
+    if (!*start || g_ascii_strcasecmp(start, cmd) == 0) {
+        printf("{\"ok\":false,\"error\":\"基带未返回 AT 命令结果\"}\n");
+        return 1;
+    }
 
     printf("{\"ok\":true,\"cmd\":");
     json_print_escaped(cmd);

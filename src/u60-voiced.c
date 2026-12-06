@@ -11,7 +11,9 @@
  *   /usr/libexec/u60-voiced ctl '{"cmd":"status"}'
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -356,13 +358,13 @@ static void sha1_ws_accept(const char *ws_key, char out_b64[32]) {
 /* -------------------- ITU-T G.711 PCMU (PT=0) & PCMA (PT=8) Codec -------------------- */
 static uint8_t pcm16_to_ulaw(int16_t pcm) {
     int mask = 0xFF;
-    int seg = 0;
     int s = pcm;
     if (s < 0) { s = -s; mask = 0x7F; }
     if (s > 32635) s = 32635;
     s += 0x84;
-    for (int t = 0x100; seg < 8 && s >= t; seg++, t <<= 1) {}
-    uint8_t uval = (uint8_t)(((seg - 1) << 4) | ((s >> (seg + 3)) & 0x0F));
+    int seg = 0;
+    for (int t = 0x100; seg < 7 && s >= t; seg++, t <<= 1) {}
+    uint8_t uval = (uint8_t)((seg << 4) | ((s >> (seg + 3)) & 0x0F));
     return (uint8_t)(uval ^ mask);
 }
 
@@ -378,10 +380,10 @@ static uint8_t pcm16_to_alaw(int16_t pcm) {
     if (s < 0) { s = -s - 1; mask = 0x55; }
     if (s > 32767) s = 32767;
     int seg = 0;
-    for (int t = 0x100; seg < 8 && s >= t; seg++, t <<= 1) {}
+    for (int t = 0x100; seg < 7 && s >= t; seg++, t <<= 1) {}
     uint8_t aval;
-    if (seg <= 1) aval = (uint8_t)((s >> 4) & 0x0F);
-    else          aval = (uint8_t)(((seg - 1) << 4) | ((s >> (seg + 3)) & 0x0F));
+    if (seg == 0) aval = (uint8_t)((s >> 4) & 0x0F);
+    else          aval = (uint8_t)((seg << 4) | ((s >> (seg + 3)) & 0x0F));
     return (uint8_t)(aval ^ mask);
 }
 
@@ -503,7 +505,7 @@ static time_t   g_call_ans_ts = 0;
 static bool     g_call_ever_answered = false;
 static bool     g_call_local_ended = false;
 static bool     g_bark_incoming_sent = false;
-static bool     g_muted = false;
+static volatile bool g_muted = false;
 static uint64_t g_dtmf_stop_ms = 0;
 static uint8_t  g_dtmf_call_id = 0;
 
@@ -577,7 +579,8 @@ static socklen_t g_sip_dlg_alen = 0;
 
 static struct sockaddr_storage g_rtp_peer_addr;
 static socklen_t g_rtp_peer_alen = 0;
-static int      g_rtp_pt = 0; /* 0=PCMU, 8=PCMA */
+static int      g_rtp_pt = 8; /* 8=PCMA, 0=PCMU */
+static bool     g_rtp_marker_next = true;
 static uint16_t g_rtp_seq = 1;
 static uint32_t g_rtp_ts = 160;
 static uint32_t g_rtp_ssrc = 0x55363050;
@@ -589,7 +592,8 @@ static int16_t  g_ul_ring[UL_RING_CAP];
 static size_t   g_ul_r = 0, g_ul_w = 0, g_ul_cnt = 0;
 static bool     g_ul_primed = false;
 
-/* QAHW DSP Session */
+/* QAHW DSP Session (lock hierarchy: g_dsp_lock -> g_lock; never acquire g_dsp_lock while holding g_lock) */
+static pthread_mutex_t g_dsp_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     void *dl;
     qahw_load_module_fn             load_module;
@@ -1505,18 +1509,28 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
     socklen_t alen = g_rtp_peer_alen;
     struct sockaddr_storage dst = g_rtp_peer_addr;
     int pt = g_rtp_pt;
-    uint16_t seq = g_rtp_seq++;
-    uint32_t ts = g_rtp_ts;
-    g_rtp_ts += PCM_FRAME_SAMPLES;
-    uint32_t ssrc = g_rtp_ssrc;
     bool active = (g_sip_dlg == SIP_DLG_ACTIVE || g_sip_dlg == SIP_DLG_UAS_RINGING || g_sip_dlg == SIP_DLG_UAC_RINGING);
+    bool can_send = active && rfd >= 0 && alen > 0;
+    uint16_t seq = 0;
+    uint32_t ts = 0;
+    uint32_t ssrc = g_rtp_ssrc;
+    bool marker = false;
+    if (can_send) {
+        seq = g_rtp_seq++;
+        ts = g_rtp_ts;
+        g_rtp_ts += PCM_FRAME_SAMPLES;
+        if (g_rtp_marker_next) {
+            marker = true;
+            g_rtp_marker_next = false;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
 
-    if (!active || rfd < 0 || alen == 0) return;
+    if (!can_send) return;
 
     uint8_t pkt[12 + PCM_FRAME_SAMPLES];
     pkt[0] = 0x80; /* RTP v2 */
-    pkt[1] = (uint8_t)(pt & 0x7F);
+    pkt[1] = (uint8_t)((pt & 0x7F) | (marker ? 0x80 : 0));
     pkt[2] = (uint8_t)(seq >> 8);
     pkt[3] = (uint8_t)(seq & 0xFF);
     pkt[4] = (uint8_t)(ts >> 24);
@@ -1566,17 +1580,39 @@ static bool dsp_init_syms(void) {
     return g_dsp.syms_ok;
 }
 
-static void dsp_apply_volume_locked(void) {
+static void dsp_apply_volume_dsp_locked(int vol) {
     if (!g_dsp.voice_hdl || !g_dsp.stream_set_volume) return;
-    struct qahw_channel_vol_abi vp = { .channel = 0, .vol = (float)g_cfg.volume / 100.0f };
+    struct qahw_channel_vol_abi vp = { .channel = 0, .vol = (float)vol / 100.0f };
     struct qahw_volume_data_abi vd = { .num_of_channels = 1, .vol_pair = &vp };
     g_dsp.stream_set_volume(g_dsp.voice_hdl, vd);
 }
 
-static void dsp_apply_mute_locked(void) {
+static void dsp_apply_mute_dsp_locked(bool muted) {
     if (!g_dsp.voice_hdl || !g_dsp.stream_set_mute) return;
-    struct qahw_mute_data_abi md = { .enable = g_muted, .direction = QAHW_STREAM_INPUT };
+    struct qahw_mute_data_abi md = { .enable = muted, .direction = QAHW_STREAM_INPUT };
     g_dsp.stream_set_mute(g_dsp.voice_hdl, md);
+}
+
+static void dsp_sync_volume(void) {
+    pthread_mutex_lock(&g_dsp_lock);
+    if (g_dsp.voice_hdl && g_dsp.stream_set_volume) {
+        pthread_mutex_lock(&g_lock);
+        int vol = g_cfg.volume;
+        pthread_mutex_unlock(&g_lock);
+        dsp_apply_volume_dsp_locked(vol);
+    }
+    pthread_mutex_unlock(&g_dsp_lock);
+}
+
+static void dsp_sync_mute(void) {
+    pthread_mutex_lock(&g_dsp_lock);
+    if (g_dsp.voice_hdl && g_dsp.stream_set_mute) {
+        pthread_mutex_lock(&g_lock);
+        bool muted = g_muted;
+        pthread_mutex_unlock(&g_lock);
+        dsp_apply_mute_dsp_locked(muted);
+    }
+    pthread_mutex_unlock(&g_dsp_lock);
 }
 
 static void *dsp_rx_thread_fn(void *arg) {
@@ -1628,6 +1664,8 @@ static void *dsp_rx_thread_fn(void *arg) {
         return NULL;
     }
 
+    uint8_t rx8k_frame[PCM_FRAME_BYTES];
+    size_t rx8k_pos = 0;
     int16_t ds_frame[PCM_FRAME_SAMPLES];
     int ds_pos = 0;
     int32_t acc6 = 0;
@@ -1644,11 +1682,27 @@ static void *dsp_rx_thread_fn(void *arg) {
             continue;
         }
         size_t valid = ((size_t)nr <= in_sz) ? (size_t)nr : in_sz;
+        valid &= ~(size_t)1; /* keep 16-bit sample alignment */
         if (rx_rate == PCM_RATE) {
-            for (size_t off = 0; off + PCM_FRAME_BYTES <= valid; off += PCM_FRAME_BYTES) {
-                vm_write_rx_pcm_20ms(buf + off, PCM_FRAME_BYTES);
-                rtp_send_dl_20ms((const int16_t *)(buf + off));
-                ws_broadcast_pcm(buf + off, PCM_FRAME_BYTES);
+            size_t off = 0;
+            while (off < valid) {
+                size_t need = PCM_FRAME_BYTES - rx8k_pos;
+                size_t take = (valid - off < need) ? (valid - off) : need;
+                if (rx8k_pos == 0 && take == PCM_FRAME_BYTES) {
+                    vm_write_rx_pcm_20ms(buf + off, PCM_FRAME_BYTES);
+                    rtp_send_dl_20ms((const int16_t *)(buf + off));
+                    ws_broadcast_pcm(buf + off, PCM_FRAME_BYTES);
+                } else {
+                    memcpy(rx8k_frame + rx8k_pos, buf + off, take);
+                    rx8k_pos += take;
+                    if (rx8k_pos == PCM_FRAME_BYTES) {
+                        vm_write_rx_pcm_20ms(rx8k_frame, PCM_FRAME_BYTES);
+                        rtp_send_dl_20ms((const int16_t *)rx8k_frame);
+                        ws_broadcast_pcm(rx8k_frame, PCM_FRAME_BYTES);
+                        rx8k_pos = 0;
+                    }
+                }
+                off += take;
             }
         } else {
             /* 48000 Hz -> 8000 Hz 6:1 box-filter decimation */
@@ -1778,8 +1832,15 @@ static void *dsp_tx_thread_fn(void *arg) {
 }
 
 static void dsp_start_session(void) {
-    if (g_dsp.running) return;
-    if (!dsp_init_syms()) return;
+    pthread_mutex_lock(&g_dsp_lock);
+    if (g_dsp.running) {
+        pthread_mutex_unlock(&g_dsp_lock);
+        return;
+    }
+    if (!dsp_init_syms()) {
+        pthread_mutex_unlock(&g_dsp_lock);
+        return;
+    }
 
     /* Load audio.primary once per daemon lifetime — never call qahw_unload_module
      * (libpal.so C++ global teardown crashes if unloaded & reloaded in-process). */
@@ -1787,6 +1848,7 @@ static void dsp_start_session(void) {
         g_dsp.mod = g_dsp.load_module("audio.primary");
         if (!g_dsp.mod) {
             fprintf(stderr, "[u60-voiced] qahw_load_module(audio.primary) failed\n");
+            pthread_mutex_unlock(&g_dsp_lock);
             return;
         }
     }
@@ -1801,6 +1863,7 @@ static void dsp_start_session(void) {
     g_dsp.voice_hdl = NULL;
     if (g_dsp.stream_open(g_dsp.mod, vattr, 1, out_dev, 0, NULL, NULL, NULL, &g_dsp.voice_hdl) != 0 || !g_dsp.voice_hdl) {
         fprintf(stderr, "[u60-voiced] qahw_stream_open(QAHW_VOICE_CALL) failed\n");
+        pthread_mutex_unlock(&g_dsp_lock);
         return;
     }
 
@@ -1808,21 +1871,33 @@ static void dsp_start_session(void) {
         fprintf(stderr, "[u60-voiced] qahw_stream_start(QAHW_VOICE_CALL) failed\n");
         g_dsp.stream_close(g_dsp.voice_hdl);
         g_dsp.voice_hdl = NULL;
+        pthread_mutex_unlock(&g_dsp_lock);
         return;
     }
 
-    dsp_apply_volume_locked();
-    dsp_apply_mute_locked();
+    pthread_mutex_lock(&g_lock);
+    int vol = g_cfg.volume;
+    bool muted = g_muted;
+    g_rtp_marker_next = true;
+    pthread_mutex_unlock(&g_lock);
+
+    dsp_apply_volume_dsp_locked(vol);
+    dsp_apply_mute_dsp_locked(muted);
     ul_ring_reset();
 
     g_dsp.running = true;
     g_dsp.rx_joined = (pthread_create(&g_dsp.rx_tid, NULL, dsp_rx_thread_fn, NULL) != 0);
     g_dsp.tx_joined = (pthread_create(&g_dsp.tx_tid, NULL, dsp_tx_thread_fn, NULL) != 0);
+    pthread_mutex_unlock(&g_dsp_lock);
     fprintf(stderr, "[u60-voiced] AudioReach DSP voice session + RX/TX PCM bridge ACTIVE\n");
 }
 
 static void dsp_stop_session(void) {
-    if (!g_dsp.running && !g_dsp.voice_hdl) return;
+    pthread_mutex_lock(&g_dsp_lock);
+    if (!g_dsp.running && !g_dsp.voice_hdl) {
+        pthread_mutex_unlock(&g_dsp_lock);
+        return;
+    }
     g_dsp.running = false;
     if (!g_dsp.rx_joined) { pthread_join(g_dsp.rx_tid, NULL); g_dsp.rx_joined = true; }
     if (!g_dsp.tx_joined) { pthread_join(g_dsp.tx_tid, NULL); g_dsp.tx_joined = true; }
@@ -1833,6 +1908,7 @@ static void dsp_stop_session(void) {
         g_dsp.voice_hdl = NULL;
     }
     ul_ring_reset();
+    pthread_mutex_unlock(&g_dsp_lock);
     fprintf(stderr, "[u60-voiced] AudioReach DSP voice session CLOSED\n");
 }
 
@@ -2965,26 +3041,30 @@ static int build_local_sdp_locked(const struct sockaddr_storage *peer, socklen_t
     bool v6 = false;
     discover_local_ip_for_peer(peer, plen, lip, sizeof(lip), &v6);
     const char *af = v6 ? "IP6" : "IP4";
+    int pt1 = (g_rtp_pt == 0) ? 0 : 8;
+    int pt2 = (pt1 == 8) ? 0 : 8;
+    const char *n1 = (pt1 == 8) ? "PCMA" : "PCMU";
+    const char *n2 = (pt2 == 8) ? "PCMA" : "PCMU";
     return snprintf(sdp, cap,
         "v=0\r\n"
         "o=u60voiced 1000 1000 IN %s %s\r\n"
         "s=U60Pro VoNR\r\n"
         "c=IN %s %s\r\n"
         "t=0 0\r\n"
-        "m=audio %d RTP/AVP 0 8 101\r\n"
-        "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:8 PCMA/8000\r\n"
+        "m=audio %d RTP/AVP %d %d 101\r\n"
+        "a=rtpmap:%d %s/8000\r\n"
+        "a=rtpmap:%d %s/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n"
         "a=fmtp:101 0-15\r\n"
         "a=ptime:20\r\n"
         "a=sendrecv\r\n",
-        af, lip, af, lip, g_cfg.rtp_port);
+        af, lip, af, lip, g_cfg.rtp_port, pt1, pt2, pt1, n1, pt2, n2);
 }
 
-static void parse_remote_sdp_locked(const char *body, const struct sockaddr_storage *fallback_peer, socklen_t fplen) {
-    if (!body) return;
+static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_storage *fallback_peer, socklen_t fplen) {
+    if (!body) return false;
     int rport = 0;
-    int pt = 0;
+    int chosen_pt = -1;
     char cip[64] = "";
     bool is_ip6 = false;
 
@@ -3006,28 +3086,49 @@ static void parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
         cip[i] = '\0';
     }
 
-    const char *m_line = strstr(body, "m=audio ");
-    if (m_line) {
-        rport = atoi(m_line + 8);
+    /* Scan all m=audio lines so dual SRTP+RTP offers (RTP/SAVP + RTP/AVP) pick cleartext RTP/AVP */
+    const char *scan = body;
+    bool saw_audio = false;
+    while ((scan = strstr(scan, "m=audio ")) != NULL) {
+        saw_audio = true;
+        const char *m_line = scan;
+        const char *eol = strpbrk(m_line, "\r\n");
+        scan = eol ? (eol + 1) : (m_line + strlen(m_line));
+
+        int cand_port = atoi(m_line + 8);
+        if (cand_port <= 0 || cand_port > 65535) continue;
+
+        /* Reject SRTP (RTP/SAVP); accept RTP/AVP and RTP/AVPF */
         const char *avp = strstr(m_line, "RTP/AVP");
-        const char *eol = strstr(m_line, "\r\n");
-        if (avp && (!eol || avp < eol)) {
-            avp += 7;
-            bool has0 = false, has8 = false;
-            while (*avp && *avp != '\r' && *avp != '\n') {
-                while (*avp == ' ') avp++;
-                if (!isdigit((unsigned char)*avp)) break;
-                int p = atoi(avp);
-                if (p == 0) has0 = true;
-                if (p == 8) has8 = true;
-                while (isdigit((unsigned char)*avp)) avp++;
+        if (!avp || (eol && avp >= eol)) continue;
+
+        const char *p = avp + 7;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+
+        int first_pt = -1;
+        while (*p && *p != '\r' && *p != '\n') {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!isdigit((unsigned char)*p)) {
+                while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+                continue;
             }
-            if (!has0 && has8) pt = 8;
+            int pt_num = atoi(p);
+            if (first_pt < 0 && (pt_num == 0 || pt_num == 8))
+                first_pt = pt_num;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        if (first_pt >= 0) {
+            rport = cand_port;
+            chosen_pt = first_pt;
+            break;
         }
     }
 
-    if (rport <= 0 || rport > 65535) return;
-    g_rtp_pt = pt;
+    if (rport <= 0 || rport > 65535 || chosen_pt < 0)
+        return !saw_audio;
+
+    g_rtp_pt = chosen_pt;
+    g_rtp_marker_next = true;
 
     /* Use symmetric source IP from SIP peer if SDP had RFC1918/NAT mismatch, else SDP c= */
     if (fallback_peer && fplen > 0) {
@@ -3037,7 +3138,7 @@ static void parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
             ((struct sockaddr_in6 *)&g_rtp_peer_addr)->sin6_port = htons((uint16_t)rport);
         else if (g_rtp_peer_addr.ss_family == AF_INET)
             ((struct sockaddr_in *)&g_rtp_peer_addr)->sin_port = htons((uint16_t)rport);
-        return;
+        return true;
     }
 
     if (cip[0] != '\0') {
@@ -3058,6 +3159,7 @@ static void parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
                 g_rtp_peer_alen = sizeof(*s6);
         }
     }
+    return true;
 }
 
 static void sip_send_raw(const struct sockaddr_storage *dst, socklen_t dlen, const char *pkt) {
@@ -3159,6 +3261,8 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
 
         char sdp[512], pkt[2048], branch[24];
         gen_random_alnum(branch, 14);
+        g_rtp_pt = 8;
+        g_rtp_marker_next = true;
         build_local_sdp_locked(&g_sip_dlg_addr, g_sip_dlg_alen, sdp, sizeof(sdp));
         snprintf(pkt, sizeof(pkt),
             "INVITE %s SIP/2.0\r\n"
@@ -3338,6 +3442,48 @@ static void sip_on_readable(void) {
             pthread_mutex_unlock(&g_lock);
             return;
         }
+        /* Handle INVITE retransmission / in-dialog re-INVITE / concurrent call before mutating RTP state or dialing */
+        if (g_sip_dlg != SIP_DLG_NONE && g_sip_callid[0] != '\0' &&
+            strcmp(callid, g_sip_callid) == 0 && sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
+            char to_resp[320];
+            if (strcasestr(to_h, ";tag="))
+                snprintf(to_resp, sizeof(to_resp), "%s", to_h);
+            else if (g_sip_to_hdr[0] != '\0')
+                snprintf(to_resp, sizeof(to_resp), "%s", g_sip_to_hdr);
+            else
+                snprintf(to_resp, sizeof(to_resp), "%s;tag=%s", to_h, g_sip_local_tag);
+
+            if (g_qmi_state == QMI_CALL_STATE_CONVERSATION) {
+                if (body && body[0] && !parse_remote_sdp_locked(body, &from, flen)) {
+                    sip_send_response_locked(&from, flen, 488, "Not Acceptable Here", via, from_h, to_resp, callid, cseq, NULL, NULL);
+                    pthread_mutex_unlock(&g_lock);
+                    return;
+                }
+                g_sip_dlg = SIP_DLG_ACTIVE;
+                g_sip_dlg_addr = from;
+                g_sip_dlg_alen = flen;
+                char sdp[512];
+                build_local_sdp_locked(&from, flen, sdp, sizeof(sdp));
+                sip_send_response_locked(&from, flen, 200, "OK", via, from_h, to_resp, callid, cseq, NULL, sdp);
+            } else {
+                sip_send_response_locked(&from, flen, 100, "Trying", via, from_h, to_resp, callid, cseq, NULL, NULL);
+                if (g_qmi_state == QMI_CALL_STATE_ALERTING)
+                    sip_send_response_locked(&from, flen, 180, "Ringing", via, from_h, to_resp, callid, cseq, NULL, NULL);
+            }
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+        if ((g_qmi_state != 0 && g_qmi_state != QMI_CALL_STATE_END) || g_sip_dlg != SIP_DLG_NONE) {
+            char busy_tag[16], busy_to[200];
+            gen_random_alnum(busy_tag, 12);
+            if (strcasestr(to_h, ";tag="))
+                snprintf(busy_to, sizeof(busy_to), "%s", to_h);
+            else
+                snprintf(busy_to, sizeof(busy_to), "%s;tag=%s", to_h, busy_tag);
+            sip_send_response_locked(&from, flen, 486, "Busy Here", via, from_h, busy_to, callid, cseq, NULL, NULL);
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
         /* Extract target phone number from Request-URI: INVITE sip:10086@... */
         const char *u = strstr(buf + 7, "sip:");
         char target[40] = "";
@@ -3353,15 +3499,20 @@ static void sip_on_readable(void) {
         if (strcasestr(to_h, ";tag=")) snprintf(to_with_tag, sizeof(to_with_tag), "%s", to_h);
         else snprintf(to_with_tag, sizeof(to_with_tag), "%s;tag=%s", to_h, g_sip_local_tag);
 
+        if (body && body[0] && !parse_remote_sdp_locked(body, &from, flen)) {
+            sip_send_response_locked(&from, flen, 488, "Not Acceptable Here", via, from_h, to_with_tag, callid, cseq, NULL, NULL);
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
         sip_send_response_locked(&from, flen, 100, "Trying", via, from_h, to_with_tag, callid, cseq, NULL, NULL);
 
         char err[96];
         if (!modem_dial_locked(target, err, sizeof(err))) {
+            g_rtp_peer_alen = 0;
             sip_send_response_locked(&from, flen, 503, "Service Unavailable", via, from_h, to_with_tag, callid, cseq, NULL, NULL);
             pthread_mutex_unlock(&g_lock);
             return;
         }
-        parse_remote_sdp_locked(body, &from, flen);
         g_sip_dlg = SIP_DLG_UAS_RINGING;
         g_sip_dlg_addr = from;
         g_sip_dlg_alen = flen;
@@ -3414,57 +3565,60 @@ static void sip_on_readable(void) {
 }
 
 static void rtp_on_readable(void) {
-    uint8_t pkt[1500];
-    struct sockaddr_storage from;
-    socklen_t flen = sizeof(from);
-    ssize_t n = recvfrom(g_rtp_fd, pkt, sizeof(pkt), MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
-    if (n < 12) return;
-    if ((pkt[0] >> 6) != 2) return;
+    for (int iter = 0; iter < 16; iter++) {
+        uint8_t pkt[1500];
+        struct sockaddr_storage from;
+        socklen_t flen = sizeof(from);
+        ssize_t n = recvfrom(g_rtp_fd, pkt, sizeof(pkt), MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
+        if (n < 0) break;
+        if (n < 12) continue;
+        if ((pkt[0] >> 6) != 2) continue;
 
-    int cc = pkt[0] & 0x0F;
-    bool ext = (pkt[0] & 0x10) != 0;
-    size_t hdr_len = 12 + (size_t)cc * 4;
-    if (ext && hdr_len + 4 <= (size_t)n) {
-        uint16_t elen = ((uint16_t)pkt[hdr_len + 2] << 8) | pkt[hdr_len + 3];
-        hdr_len += 4 + (size_t)elen * 4;
-    }
-    if (hdr_len >= (size_t)n) return;
+        int cc = pkt[0] & 0x0F;
+        bool ext = (pkt[0] & 0x10) != 0;
+        size_t hdr_len = 12 + (size_t)cc * 4;
+        if (ext && hdr_len + 4 <= (size_t)n) {
+            uint16_t elen = ((uint16_t)pkt[hdr_len + 2] << 8) | pkt[hdr_len + 3];
+            hdr_len += 4 + (size_t)elen * 4;
+        }
+        if (hdr_len >= (size_t)n) continue;
 
-    uint8_t pt = pkt[1] & 0x7F;
-    uint32_t ts = ((uint32_t)pkt[4]<<24) | ((uint32_t)pkt[5]<<16) | ((uint32_t)pkt[6]<<8) | pkt[7];
-    const uint8_t *payload = pkt + hdr_len;
-    size_t plen = (size_t)n - hdr_len;
+        uint8_t pt = pkt[1] & 0x7F;
+        uint32_t ts = ((uint32_t)pkt[4]<<24) | ((uint32_t)pkt[5]<<16) | ((uint32_t)pkt[6]<<8) | pkt[7];
+        const uint8_t *payload = pkt + hdr_len;
+        size_t plen = (size_t)n - hdr_len;
 
-    /* Authenticate RTP source IP against the active SIP dialog before accepting peer port or audio */
-    pthread_mutex_lock(&g_lock);
-    if (g_sip_dlg == SIP_DLG_NONE || !sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
-        pthread_mutex_unlock(&g_lock);
-        return;
-    }
-    g_rtp_peer_addr = from;
-    g_rtp_peer_alen = flen;
-    if (pt == 101 && plen >= 4) {
-        /* RFC 2833 / 4733 telephone-event */
-        if (ts != g_last_rfc2833_ts) {
-            g_last_rfc2833_ts = ts;
-            static const char ev_map[16] = "0123456789*#ABCD";
-            uint8_t ev = payload[0];
-            if (ev < 16) modem_send_dtmf_locked(ev_map[ev]);
+        /* Authenticate RTP source IP against the active SIP dialog before accepting peer port or audio */
+        pthread_mutex_lock(&g_lock);
+        if (g_sip_dlg == SIP_DLG_NONE || !sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
+            pthread_mutex_unlock(&g_lock);
+            continue;
+        }
+        g_rtp_peer_addr = from;
+        g_rtp_peer_alen = flen;
+        if (pt == 101 && plen >= 4) {
+            /* RFC 2833 / 4733 telephone-event */
+            if (ts != g_last_rfc2833_ts) {
+                g_last_rfc2833_ts = ts;
+                static const char ev_map[16] = "0123456789*#ABCD";
+                uint8_t ev = payload[0];
+                if (ev < 16) modem_send_dtmf_locked(ev_map[ev]);
+            }
+            pthread_mutex_unlock(&g_lock);
+            continue;
         }
         pthread_mutex_unlock(&g_lock);
-        return;
-    }
-    pthread_mutex_unlock(&g_lock);
 
-    if (pt != 0 && pt != 8) return;
-    if (plen > 640) plen = 640;
-    int16_t pcm[640];
-    if (pt == 8) {
-        for (size_t i = 0; i < plen; i++) pcm[i] = alaw_to_pcm16(payload[i]);
-    } else {
-        for (size_t i = 0; i < plen; i++) pcm[i] = ulaw_to_pcm16(payload[i]);
+        if (pt != 0 && pt != 8) continue;
+        if (plen > 640) plen = 640;
+        int16_t pcm[640];
+        if (pt == 8) {
+            for (size_t i = 0; i < plen; i++) pcm[i] = alaw_to_pcm16(payload[i]);
+        } else {
+            for (size_t i = 0; i < plen; i++) pcm[i] = ulaw_to_pcm16(payload[i]);
+        }
+        ul_ring_push(pcm, plen);
     }
-    ul_ring_push(pcm, plen);
 }
 
 /* -------------------- TLS / HTTPS Reverse Proxy (:443) + Native WSS/WS (/ws-voice) -------------------- */
@@ -3869,6 +4023,28 @@ out_cleanup:
 }
 
 static void proxy_http_to_uhttpd(int cfd, SSL *ssl, const uint8_t *initial_buf, size_t initial_len) {
+    const uint8_t *hdr_end = (const uint8_t *)memmem(initial_buf, initial_len, "\r\n\r\n", 4);
+    bool has_cl = false;
+    size_t want_body = 0;
+    if (hdr_end) {
+        char cl_str[32];
+        if (sip_get_hdr((const char *)initial_buf, "Content-Length", NULL, cl_str, sizeof(cl_str))) {
+            unsigned long long cl_val = strtoull(cl_str, NULL, 10);
+            if (cl_val > 67108864ULL) {
+                const char *too_large =
+                    "HTTP/1.1 413 Payload Too Large\r\n"
+                    "Content-Type: text/plain; charset=utf-8\r\n"
+                    "Content-Length: 17\r\n"
+                    "Connection: close\r\n\r\n"
+                    "Payload Too Large";
+                io_write_all(cfd, ssl, too_large, strlen(too_large));
+                return;
+            }
+            want_body = (size_t)cl_val;
+            has_cl = true;
+        }
+    }
+
     int ufd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (ufd < 0) return;
     struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(80) };
@@ -3882,9 +4058,9 @@ static void proxy_http_to_uhttpd(int cfd, SSL *ssl, const uint8_t *initial_buf, 
     }
 
     /* Neutralize incoming Connection: keep-alive and inject Connection: close so uhttpd closes cleanly */
-    const uint8_t *hdr_end = (const uint8_t *)memmem(initial_buf, initial_len, "\r\n\r\n", 4);
     if (hdr_end) {
         size_t h_part = (size_t)(hdr_end - initial_buf);
+        bool write_ok = true;
         uint8_t *hcopy = malloc(h_part + 1);
         if (hcopy) {
             memcpy(hcopy, initial_buf, h_part);
@@ -3894,33 +4070,40 @@ static void proxy_http_to_uhttpd(int cfd, SSL *ssl, const uint8_t *initial_buf, 
                 memcpy(cp + 2, "X-Orig-Con", 10);
                 cp += 13;
             }
-            send(ufd, hcopy, h_part, MSG_NOSIGNAL);
+            write_ok = io_write_all(ufd, NULL, hcopy, h_part);
             free(hcopy);
         } else {
-            send(ufd, initial_buf, h_part, MSG_NOSIGNAL);
+            write_ok = io_write_all(ufd, NULL, initial_buf, h_part);
         }
         const char *inj = "\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n";
-        send(ufd, inj, strlen(inj), MSG_NOSIGNAL);
+        if (write_ok)
+            write_ok = io_write_all(ufd, NULL, inj, strlen(inj));
         size_t rem_body = initial_len - (h_part + 4);
-        if (rem_body > 0)
-            send(ufd, hdr_end + 4, rem_body, MSG_NOSIGNAL);
+        if (write_ok && rem_body > 0) {
+            size_t init_send = (has_cl && rem_body > want_body) ? want_body : rem_body;
+            write_ok = io_write_all(ufd, NULL, hdr_end + 4, init_send);
+            rem_body = init_send;
+        }
 
-        /* Check if POST Content-Length exceeds already-read body bytes */
-        char cl_str[32];
-        if (sip_get_hdr((const char *)initial_buf, "Content-Length", NULL, cl_str, sizeof(cl_str))) {
-            size_t want_body = (size_t)strtoul(cl_str, NULL, 10);
-            uint8_t tmp[4096];
-            while (rem_body < want_body && want_body <= 1048576) {
+        /* Stream remaining POST/PUT body bytes in chunks up to want_body (up to 64 MiB) */
+        if (write_ok && has_cl && rem_body < want_body) {
+            uint8_t tmp[8192];
+            while (rem_body < want_body) {
                 size_t chunk = want_body - rem_body;
                 if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
                 ssize_t nr = io_read(cfd, ssl, tmp, chunk);
-                if (nr <= 0) break;
-                send(ufd, tmp, (size_t)nr, MSG_NOSIGNAL);
+                if (nr <= 0) {
+                    if (!ssl && errno == EINTR) continue;
+                    close(ufd);
+                    return;
+                }
+                if (!io_write_all(ufd, NULL, tmp, (size_t)nr))
+                    break;
                 rem_body += (size_t)nr;
             }
         }
     } else {
-        send(ufd, initial_buf, initial_len, MSG_NOSIGNAL);
+        io_write_all(ufd, NULL, initial_buf, initial_len);
     }
 
     uint8_t rbuf[8192];
@@ -4118,9 +4301,9 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
         bool m = !g_muted;
         jget_bool(req_json, "muted", &m);
         g_muted = m;
-        dsp_apply_mute_locked();
         publish_state_locked(true);
         pthread_mutex_unlock(&g_lock);
+        dsp_sync_mute();
         snprintf(resp_json, resp_cap, "{\"ok\":true,\"muted\":%s}\n", m ? "true" : "false");
         return;
     }
@@ -4143,9 +4326,9 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
             pthread_mutex_lock(&g_lock);
             g_cfg.volume = vol;
             save_config_locked();
-            dsp_apply_volume_locked();
             publish_state_locked(true);
             pthread_mutex_unlock(&g_lock);
+            dsp_sync_volume();
         }
         snprintf(resp_json, resp_cap, "{\"ok\":true,\"volume\":%d}\n", vol);
         return;
@@ -4248,10 +4431,11 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
         }
         if (jget_str(req_json, "vm_carrier_num", vcnum, sizeof(vcnum)))
             sanitize_phone_number(vcnum, g_cfg.vm_carrier_num, sizeof(g_cfg.vm_carrier_num));
+        bool vol_changed = false;
         if (jget_int(req_json, "volume", &g_cfg.volume)) {
             if (g_cfg.volume < 5) g_cfg.volume = 5;
             if (g_cfg.volume > 100) g_cfg.volume = 100;
-            dsp_apply_volume_locked();
+            vol_changed = true;
         }
         if (g_cfg.sip_port < 1024 || g_cfg.sip_port > 65530) g_cfg.sip_port = 5060;
         if (g_cfg.rtp_port < 1024 || g_cfg.rtp_port > 65530) g_cfg.rtp_port = 16384;
@@ -4266,6 +4450,8 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
         publish_state_locked(true);
         pthread_mutex_unlock(&g_lock);
 
+        if (vol_changed && new_en)
+            dsp_sync_volume();
         if (new_en != prev_en)
             apply_voice_master_state(new_en);
 

@@ -29,8 +29,12 @@
 #define OC_CACHE     "/tmp/u60-scr-oc.json"
 #define IPCHK_PATH   "/tmp/u60-ipcheck.json"
 #define IPCHK_DONE   "/tmp/u60-ipcheck-done"
+#define LATENCY_PATH "/tmp/u60-latency.json"
+#define LATENCY_DONE "/tmp/u60-latency-done"
 #define PLMN_PATH    "/tmp/u60-plmn-scan.json"
 #define PLMN_DONE    "/tmp/u60-plmn-scan-done"
+#define CHPROBE_PATH "/tmp/u60-chan-probe.json"
+#define CHPROBE_DONE "/tmp/u60-chan-probe-done"
 #define PREFS_PATH   "/data/openwrt-custom/state/screen.conf"
 #define TRAFFIC_PATH "/data/openwrt-custom/state/traffic.dat"
 #define BARK_CFG_PATH "/data/openwrt-custom/state/bark.json"
@@ -65,10 +69,17 @@ static uint32_t g_nbr_left_ms = 0;
 static int      g_nbr_requested = 0;
 static uint32_t g_st_sample_ms = 0;
 static uint64_t g_st_prev_rx = 0;
+static ino_t    g_ip_ino = 0;
 static time_t   g_ip_sec = 0;
 static long     g_ip_nsec = -1;
+static ino_t    g_lat_ino = 0;
+static time_t   g_lat_sec = 0;
+static long     g_lat_nsec = -1;
 static time_t   g_plmn_sec = 0;
 static long     g_plmn_nsec = -1;
+static ino_t    g_chp_ino = 0;
+static time_t   g_chp_sec = 0;
+static long     g_chp_nsec = -1;
 
 static void shell_sq_escape(char *dst, size_t cap, const char *src)
 {
@@ -379,9 +390,11 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->plmn_reg_pend_until)) return 1;
     if (ms_before(now_ms, s->apn_pend_until)) return 1;
     if (s->plmn_scanning || ms_before(now_ms, s->plmn_scan_pend_until)) return 1;
+    if (s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until)) return 1;
     if (ms_before(now_ms, s->reconn_pend_until)) return 1;
     if (ms_before(now_ms, s->ambr_pend_until)) return 1;
     if (s->ipchk_loading && ms_before(now_ms, s->ipchk_pend_until)) return 1;
+    if (s->lat_loading && ms_before(now_ms, s->lat_pend_until)) return 1;
     if (ms_before(now_ms, s->bark_test_pend_until)) return 1;
     if (ms_before(now_ms, s->sms_pend_until)) return 1;
     if (ms_before(now_ms, s->voice_pend_until)) return 1;
@@ -389,13 +402,18 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     return 0;
 }
 
+static int mode_pref_code(const char *m)
+{
+    if (!m) return 0;
+    if (!strcmp(m, "nr_only") || !strcmp(m, "5g_sa")) return 1;
+    if (!strcmp(m, "lte_only") || !strcmp(m, "4g_only") || !strcmp(m, "lte")) return 2;
+    if (!strcmp(m, "5g_4g") || !strcmp(m, "5g_nsa")) return 3;
+    return 0;
+}
+
 static int same_mode_pref(const char *a, const char *b)
 {
-    int ca = (!strcmp(a, "nr_only") || !strcmp(a, "5g_sa")) ? 1 :
-             ((!strcmp(a, "lte_only") || !strcmp(a, "4g_only")) ? 2 : 0);
-    int cb = (!strcmp(b, "nr_only") || !strcmp(b, "5g_sa")) ? 1 :
-             ((!strcmp(b, "lte_only") || !strcmp(b, "4g_only")) ? 2 : 0);
-    return ca == cb;
+    return mode_pref_code(a) == mode_pref_code(b);
 }
 
 static void parse_wifi_radio(const char *radios_js, const char *key, u60_state_t *s, int idx, uint32_t now_ms)
@@ -410,10 +428,15 @@ static void parse_wifi_radio(const char *radios_js, const char *key, u60_state_t
     json_get(rbuf, "ssid", s->wf_ssid[idx], sizeof(s->wf_ssid[idx]));
     json_get(rbuf, "key",  s->wf_key[idx],  sizeof(s->wf_key[idx]));
     json_get(rbuf, "encryption", s->wf_enc[idx], sizeof(s->wf_enc[idx]));
-    s->wf_ch[idx] = (int)json_get_int(rbuf, "channel", idx == 0 ? 11 : (idx == 1 ? 36 : 37));
+    int live_ch = (int)json_get_int(rbuf, "channel", idx == 0 ? 11 : (idx == 1 ? 36 : 37));
     int live_txp  = (int)json_get_int(rbuf, "txpower", 20);
     if (ms_before(now_ms, s->wf_cfg_pend_until) && s->wf_pend_txp > 0) {
-        s->wf_txp[idx] = s->wf_pend_txp;
+        if ((now_ms - s->wf_cfg_cmd_ms) >= 3200 && live_txp == s->wf_pend_txp) {
+            s->wf_pend_txp = 0;
+            s->wf_txp[idx] = live_txp;
+        } else {
+            s->wf_txp[idx] = s->wf_pend_txp;
+        }
     } else {
         s->wf_txp[idx] = live_txp;
     }
@@ -426,8 +449,19 @@ static void parse_wifi_radio(const char *radios_js, const char *key, u60_state_t
         else s->wf_bw[idx] = 20;
     }
     if (json_get(rbuf, "live", lbuf, sizeof(lbuf)) && strcmp(lbuf, "null") != 0) {
-        s->wf_ch[idx] = (int)json_get_int(lbuf, "channel", s->wf_ch[idx]);
+        live_ch = (int)json_get_int(lbuf, "channel", live_ch);
         s->wf_bw[idx] = (int)json_get_int(lbuf, "width_mhz", s->wf_bw[idx]);
+    }
+    if (ms_before(now_ms, s->wf_cfg_pend_until) && s->wf_pend_ch[idx] > 0) {
+        if ((now_ms - s->wf_cfg_cmd_ms) >= 2000 && live_ch == s->wf_pend_ch[idx]) {
+            s->wf_pend_ch[idx] = 0;
+            s->wf_ch[idx] = live_ch;
+        } else {
+            s->wf_ch[idx] = s->wf_pend_ch[idx];
+        }
+    } else {
+        s->wf_pend_ch[idx] = 0;
+        s->wf_ch[idx] = live_ch;
     }
 
     if (ms_before(now_ms, s->wf_pend_until[idx])) {
@@ -768,6 +802,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         if (stat(PREFS_PATH, &pst) == 0 &&
             (pst.st_mtim.tv_sec != g_prefs_sec || pst.st_mtim.tv_nsec != g_prefs_nsec)) {
             load_prefs_file(s);
+            sync_hw_dt2w(s->dt2w);
             int tc = gfx_theme_count();
             if (s->theme_idx < 0 || s->theme_idx >= tc)
                 s->theme_idx = 0;
@@ -775,15 +810,23 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         }
     }
 
-    /* Fast mtime-gated IP check result sync (<33ms instant completion once u60-ctl ip-check finishes) */
+    /* Fast inode/mtime-gated progressive IP check sync (<33ms per-slot update) */
     {
         struct stat ist;
         if (stat(IPCHK_PATH, &ist) == 0 &&
-            (ist.st_mtim.tv_sec != g_ip_sec || ist.st_mtim.tv_nsec != g_ip_nsec)) {
+            (ist.st_ino != g_ip_ino || ist.st_mtim.tv_sec != g_ip_sec || ist.st_mtim.tv_nsec != g_ip_nsec)) {
+            g_ip_ino  = ist.st_ino;
             g_ip_sec  = ist.st_mtim.tv_sec;
             g_ip_nsec = ist.st_mtim.tv_nsec;
-            char ibuf[2048];
+            char ibuf[2560];
             if (read_file_buf(IPCHK_PATH, ibuf, sizeof(ibuf)) > 10) {
+                char oc_b[16];
+                if (s->ipchk_loading && json_get(ibuf, "oc_running", oc_b, sizeof(oc_b)))
+                    s->oc_running = (oc_b[0] == 't' || oc_b[0] == '1') ? 1 : 0;
+                s->dv4_done = (int)json_get_int(ibuf, "dv4_done", 1);
+                s->dv6_done = (int)json_get_int(ibuf, "dv6_done", 1);
+                s->pv4_done = (int)json_get_int(ibuf, "pv4_done", 1);
+                s->pv6_done = (int)json_get_int(ibuf, "pv6_done", 1);
                 s->direct_v4[0] = s->direct_v4_loc[0] = '\0';
                 s->direct_v6[0] = s->direct_v6_loc[0] = '\0';
                 s->proxy_v4[0]  = s->proxy_v4_loc[0]  = '\0';
@@ -796,14 +839,67 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 json_get(ibuf, "proxy_v4_loc", s->proxy_v4_loc, sizeof(s->proxy_v4_loc));
                 json_get(ibuf, "proxy_v6", s->proxy_v6, sizeof(s->proxy_v6));
                 json_get(ibuf, "proxy_v6_loc", s->proxy_v6_loc, sizeof(s->proxy_v6_loc));
+                if (s->ipchk_loading && json_get_int(ibuf, "all_done", 0) == 1) {
+                    s->ipchk_loading = 0;
+                    s->ipchk_pend_until = 0;
+                    unlink(IPCHK_DONE);
+                }
                 changed = 1;
             }
         }
         if (s->ipchk_loading && (access(IPCHK_DONE, F_OK) == 0 || !ms_before(now_ms, s->ipchk_pend_until))) {
             s->ipchk_loading = 0;
             s->ipchk_pend_until = 0;
+            s->dv4_done = s->dv6_done = s->pv4_done = s->pv6_done = 1;
             unlink(IPCHK_DONE);
             changed = 1;
+        } else if (!s->ipchk_loading && access(IPCHK_DONE, F_OK) == 0) {
+            unlink(IPCHK_DONE);
+        }
+    }
+
+    /* Fast inode/mtime-gated progressive latency probe sync (<33ms per-item live update) */
+    {
+        struct stat lst;
+        if (stat(LATENCY_PATH, &lst) == 0 &&
+            (lst.st_ino != g_lat_ino || lst.st_mtim.tv_sec != g_lat_sec || lst.st_mtim.tv_nsec != g_lat_nsec)) {
+            g_lat_ino  = lst.st_ino;
+            g_lat_sec  = lst.st_mtim.tv_sec;
+            g_lat_nsec = lst.st_mtim.tv_nsec;
+            char lbuf[1024];
+            if (read_file_buf(LATENCY_PATH, lbuf, sizeof(lbuf)) > 10) {
+                char oc_b[16];
+                if (json_get(lbuf, "oc_running", oc_b, sizeof(oc_b)))
+                    s->lat_oc_on = (oc_b[0] == 't' || oc_b[0] == '1') ? 1 : 0;
+                json_get(lbuf, "oc_mode", s->lat_oc_mode, sizeof(s->lat_oc_mode));
+                for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+                    char dk[8], mk[8];
+                    snprintf(dk, sizeof(dk), "d%d", i);
+                    snprintf(mk, sizeof(mk), "ms%d", i);
+                    s->lat_done[i] = (int)json_get_int(lbuf, dk, 0);
+                    s->lat_ms[i]   = (int)json_get_int(lbuf, mk, 0);
+                }
+                if (s->lat_loading && json_get_int(lbuf, "all_done", 0) == 1) {
+                    s->lat_loading = 0;
+                    s->lat_pend_until = 0;
+                    unlink(LATENCY_DONE);
+                }
+                changed = 1;
+            }
+        }
+        if (s->lat_loading && (access(LATENCY_DONE, F_OK) == 0 || !ms_before(now_ms, s->lat_pend_until))) {
+            s->lat_loading = 0;
+            s->lat_pend_until = 0;
+            for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+                if (!s->lat_done[i]) {
+                    s->lat_done[i] = 1;
+                    s->lat_ms[i] = -1;
+                }
+            }
+            unlink(LATENCY_DONE);
+            changed = 1;
+        } else if (!s->lat_loading && access(LATENCY_DONE, F_OK) == 0) {
+            unlink(LATENCY_DONE);
         }
     }
 
@@ -858,6 +954,60 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             s->plmn_scan_pend_until = 0;
             unlink(PLMN_DONE);
             changed = 1;
+        }
+    }
+
+    /* Fast inode/mtime-gated Wi-Fi channel spectrum probe sync (<33ms instant completion) */
+    {
+        struct stat cst;
+        if (stat(CHPROBE_PATH, &cst) == 0 &&
+            (cst.st_ino != g_chp_ino || cst.st_mtim.tv_sec != g_chp_sec || cst.st_mtim.tv_nsec != g_chp_nsec)) {
+            g_chp_ino  = cst.st_ino;
+            g_chp_sec  = cst.st_mtim.tv_sec;
+            g_chp_nsec = cst.st_mtim.tv_nsec;
+            static char cbuf[8192];
+            if (read_file_buf(CHPROBE_PATH, cbuf, sizeof(cbuf)) > 10) {
+                char carr[7168];
+                s->chprobe_best[0] = (int)json_get_int(cbuf, "best_2g", 11);
+                s->chprobe_best[1] = (int)json_get_int(cbuf, "best_5g", 36);
+                s->chprobe_best[2] = (int)json_get_int(cbuf, "best_6g", 37);
+                s->chprobe_bss[0]  = (int)json_get_int(cbuf, "bss_2g", 0);
+                s->chprobe_bss[1]  = (int)json_get_int(cbuf, "bss_5g", 0);
+                s->chprobe_bss[2]  = (int)json_get_int(cbuf, "bss_6g", 0);
+                if (json_get(cbuf, "items", carr, sizeof(carr))) {
+                    s->chprobe_n = 0;
+                    const char *p = carr, *lim = carr + strlen(carr);
+                    while (s->chprobe_n < MAX_CHPROBE_ITEMS && (p = next_obj(p, lim)) != NULL) {
+                        const char *e = find_obj_end(p);
+                        if (!e) break;
+                        char item[256];
+                        size_t l = (size_t)(e - p + 1);
+                        if (l >= sizeof(item)) l = sizeof(item) - 1;
+                        memcpy(item, p, l);
+                        item[l] = 0;
+                        u60_chan_item_t *it = &s->chprobe_items[s->chprobe_n];
+                        it->band  = (int)json_get_int(item, "band", 0);
+                        it->ch    = (int)json_get_int(item, "ch", 0);
+                        it->aps   = (int)json_get_int(item, "aps", 0);
+                        it->busy  = (int)json_get_int(item, "busy", 0);
+                        it->score = (int)json_get_int(item, "score", 2);
+                        it->noise = (int)json_get_int(item, "noise", -95);
+                        if (it->ch > 0 && it->band >= 0 && it->band <= 2)
+                            s->chprobe_n++;
+                        p = e + 1;
+                    }
+                }
+                changed = 1;
+            }
+        }
+        if ((s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until)) &&
+            (access(CHPROBE_DONE, F_OK) == 0 || !ms_before(now_ms, s->chprobe_pend_until))) {
+            s->chprobe_scanning = 0;
+            s->chprobe_pend_until = 0;
+            unlink(CHPROBE_DONE);
+            changed = 1;
+        } else if (!s->chprobe_scanning && access(CHPROBE_DONE, F_OK) == 0) {
+            unlink(CHPROBE_DONE);
         }
     }
 
@@ -1184,7 +1334,12 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             s->rssi = (int)json_get_int(sec, "rssi", -75);
             json_get(sec, "tac", s->tac, sizeof(s->tac));
             json_get(sec, "cell_id", s->cell_id, sizeof(s->cell_id));
-            json_get(sec, "dnn", s->dnn, sizeof(s->dnn));
+            if (!ms_before(now_ms, s->apn_pend_until)) {
+                s->dnn[0] = '\0';
+                json_get(sec, "dnn", s->dnn, sizeof(s->dnn));
+                if (!strcmp(s->dnn, "null") || !strcmp(s->dnn, "--"))
+                    s->dnn[0] = '\0';
+            }
             json_get(sec, "iccid", s->iccid, sizeof(s->iccid));
             json_get(sec, "imsi", s->imsi, sizeof(s->imsi));
             json_get(sec, "mcc", s->mcc, sizeof(s->mcc));
@@ -1256,15 +1411,21 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             char live_cc[8] = "";
             json_get(sec, "country_code", live_cc, sizeof(live_cc));
             if (ms_before(now_ms, s->wf_cfg_pend_until)) {
-                if ((now_ms - s->wf_cfg_cmd_ms) >= 3200 &&
-                    (!s->wf_pend_cc[0] || !strcmp(live_cc, s->wf_pend_cc))) {
-                    s->wf_cfg_pend_until = 0;
+                if (s->wf_pend_cc[0]) {
+                    if ((now_ms - s->wf_cfg_cmd_ms) >= 3200 && !strcmp(live_cc, s->wf_pend_cc)) {
+                        s->wf_pend_cc[0] = '\0';
+                        if (live_cc[0]) snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", live_cc);
+                    } else {
+                        snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", s->wf_pend_cc);
+                    }
+                } else {
                     if (live_cc[0]) snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", live_cc);
-                } else if (s->wf_pend_cc[0]) {
-                    snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", s->wf_pend_cc);
                 }
             } else {
                 s->wf_cfg_pend_until = 0;
+                s->wf_pend_cc[0] = '\0';
+                s->wf_pend_txp = 0;
+                s->wf_pend_ch[0] = s->wf_pend_ch[1] = s->wf_pend_ch[2] = 0;
                 if (live_cc[0]) snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", live_cc);
             }
 
@@ -1314,6 +1475,11 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 parse_wifi_radio(sub, "2g", s, 0, now_ms);
                 parse_wifi_radio(sub, "5g", s, 1, now_ms);
                 parse_wifi_radio(sub, "6g", s, 2, now_ms);
+                if (!ms_before(now_ms, s->wf_cfg_pend_until) ||
+                    (s->wf_pend_cc[0] == '\0' && s->wf_pend_txp == 0 &&
+                     s->wf_pend_ch[0] == 0 && s->wf_pend_ch[1] == 0 && s->wf_pend_ch[2] == 0)) {
+                    s->wf_cfg_pend_until = 0;
+                }
                 if (!s->rep_enabled) {
                     int msk = (s->wf_en[0] ? 1 : 0) | (s->wf_en[1] ? 2 : 0) | (s->wf_en[2] ? 4 : 0);
                     if (msk != 0) g_saved_wf_mask = msk;
@@ -1699,6 +1865,8 @@ void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms)
     if (dbm > 25) dbm = 25;
     s->wf_txp[0] = s->wf_txp[1] = s->wf_txp[2] = dbm;
     s->wf_pend_txp = dbm;
+    s->wf_pend_cc[0] = '\0';
+    memset(s->wf_pend_ch, 0, sizeof(s->wf_pend_ch));
     s->wf_cfg_cmd_ms = now_ms;
     s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
     char cmd[256];
@@ -1712,6 +1880,8 @@ void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms)
 {
     snprintf(s->wifi_country, sizeof(s->wifi_country), "%s", cc);
     snprintf(s->wf_pend_cc, sizeof(s->wf_pend_cc), "%s", cc);
+    s->wf_pend_txp = 0;
+    memset(s->wf_pend_ch, 0, sizeof(s->wf_pend_ch));
     s->wf_cfg_cmd_ms = now_ms;
     s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
     if (!strcmp(cc, "CN") && s->wf_en[2]) {
@@ -1727,6 +1897,37 @@ void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms)
     snprintf(cmd, sizeof(cmd),
              "uci set u60_wifi.global.country_code=%s; %suci commit u60_wifi; /usr/sbin/u60-wifi-mgr apply",
              sq_cc, (!strcmp(cc, "CN")) ? "uci set u60_wifi.radio_6g.enabled=0; " : "");
+    run_bg(cmd);
+}
+
+void state_act_wifi_chan_probe(u60_state_t *s, uint32_t now_ms)
+{
+    if (!s || (s->chprobe_scanning && ms_before(now_ms, s->chprobe_pend_until))) return;
+    s->chprobe_scanning = 1;
+    s->chprobe_pend_until = ms_deadline(now_ms, 10000);
+    unlink(CHPROBE_DONE);
+    run_bg("/usr/bin/u60-ctl wifi-chan-probe >/dev/null");
+}
+
+void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t now_ms)
+{
+    if (!s || band_idx < 0 || band_idx > 2 || ch <= 0) return;
+    static const char *const bkeys[3] = { "2g", "5g", "6g" };
+    s->wf_ch[band_idx] = ch;
+    if (band_idx == 1 && ch >= 149 && s->wf_bw[1] > 80)
+        s->wf_bw[1] = 80;
+    if (s->wf_en[band_idx]) {
+        s->wf_pend_ch[band_idx] = ch;
+        s->wf_pend_txp = 0;
+        s->wf_pend_cc[0] = '\0';
+        s->wf_cfg_cmd_ms = now_ms;
+        s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
+    } else {
+        s->wf_pend_ch[band_idx] = 0;
+    }
+    build_wifi_qr_payload(s);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-set-channel %s %d", bkeys[band_idx], ch);
     run_bg(cmd);
 }
 
@@ -1850,6 +2051,8 @@ void state_act_apn_set(u60_state_t *s, const char *mode, const char *apn, const 
     snprintf(s->apn_pend_pdp, sizeof(s->apn_pend_pdp), "%s", eff_pdp);
     if (clean_apn[0])
         snprintf(s->dnn, sizeof(s->dnn), "%.23s", clean_apn);
+    else
+        s->dnn[0] = '\0';
     s->apn_cmd_ms = now_ms;
     s->apn_pend_until = ms_deadline(now_ms, 9500);
 
@@ -1917,7 +2120,11 @@ void state_act_ip_check(u60_state_t *s, uint32_t now_ms)
 {
     if (!s || (s->ipchk_loading && ms_before(now_ms, s->ipchk_pend_until))) return;
     s->ipchk_loading = 1;
-    s->ipchk_pend_until = ms_deadline(now_ms, 16000);
+    s->ipchk_pend_until = ms_deadline(now_ms, 14000);
+    s->dv4_done = 0;
+    s->dv6_done = 0;
+    s->pv4_done = s->oc_running ? 0 : 1;
+    s->pv6_done = s->oc_running ? 0 : 1;
     /* Clear stale previous results immediately so UI shows active querying state */
     s->direct_v4[0] = '\0';
     s->direct_v4_loc[0] = '\0';
@@ -1927,11 +2134,31 @@ void state_act_ip_check(u60_state_t *s, uint32_t now_ms)
     s->proxy_v4_loc[0] = '\0';
     s->proxy_v6[0] = '\0';
     s->proxy_v6_loc[0] = '\0';
+    g_ip_ino = 0;
     g_ip_sec = 0;
     g_ip_nsec = -1;
     unlink(IPCHK_DONE);
     unlink(IPCHK_PATH);
     run_bg("/usr/bin/u60-ctl ip-check >/dev/null; touch " IPCHK_DONE);
+}
+
+void state_act_latency_check(u60_state_t *s, uint32_t now_ms)
+{
+    if (!s || (s->lat_loading && ms_before(now_ms, s->lat_pend_until))) return;
+    s->lat_loading = 1;
+    s->lat_pend_until = ms_deadline(now_ms, 8000);
+    s->lat_oc_on = s->oc_running;
+    snprintf(s->lat_oc_mode, sizeof(s->lat_oc_mode), "%s", s->oc_mode[0] ? s->oc_mode : "rule");
+    for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+        s->lat_done[i] = 0;
+        s->lat_ms[i]   = 0;
+    }
+    g_lat_ino = 0;
+    g_lat_sec = 0;
+    g_lat_nsec = -1;
+    unlink(LATENCY_DONE);
+    unlink(LATENCY_PATH);
+    run_bg("flock -n /tmp/u60-latency.flock /usr/bin/u60-ctl latency-check >/dev/null");
 }
 
 void state_act_traffic_cfg(u60_state_t *s, int quota_gb, int reset_day, int warn_pct, int reset_used, uint32_t now_ms)
@@ -2355,6 +2582,15 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->oc_mode, sizeof(s->oc_mode), "rule");
     snprintf(s->oc_group, sizeof(s->oc_group), "默认代理");
     snprintf(s->oc_now, sizeof(s->oc_now), "HKG · IEPL 01");
+    s->lat_oc_on = 1;
+    snprintf(s->lat_oc_mode, sizeof(s->lat_oc_mode), "rule");
+    {
+        static const int demo_lat[LATENCY_ITEM_CNT] = { 46, 32, 29, 34, 98, 86 };
+        for (int i = 0; i < LATENCY_ITEM_CNT; i++) {
+            s->lat_done[i] = 1;
+            s->lat_ms[i]   = demo_lat[i];
+        }
+    }
 
     s->cpu_pct = 18;
     s->mem_total_mb = 1590;

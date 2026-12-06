@@ -162,6 +162,7 @@ REQUIRED_BINS = {
     "usr/sbin/u60-bootsplash": BIN_DIR / "u60-bootsplash",
     "usr/libexec/u60-qmi-diag": BIN_DIR / "u60-qmi-diag",
     "usr/libexec/u60-voiced": BIN_DIR / "u60-voiced",
+    "usr/libexec/u60-lpac": BIN_DIR / "u60-lpac",
     "usr/bin/unshare": BIN_DIR / "unshare",
 }
 
@@ -282,11 +283,14 @@ def main():
         "etc/rc.d/K50ttyd": "../init.d/ttyd",
         "usr/bin/u60-bootctl": "/data/openwrt-custom/bin/u60-bootctl",
     }
+    excluded_exact = set(EXCLUDED_EXACT)
     if "usr/bin/mihomo" in bin_injections:
         new_symlinks["etc/rc.d/S99openclash"] = "../init.d/openclash"
         new_symlinks["etc/rc.d/K15openclash"] = "../init.d/openclash"
         new_symlinks["etc/openclash/core/clash_meta"] = "/usr/bin/mihomo"
         new_symlinks["etc/openclash/clash"] = "/etc/openclash/core/clash_meta"
+    else:
+        excluded_exact.update({"etc/rc.d/S99openclash", "etc/rc.d/K15openclash"})
 
     sanitized_overrides = {
         "etc/shadow": SANITIZED_SHADOW,
@@ -343,7 +347,7 @@ def main():
                     continue
                 if any(rel == px or rel.startswith(f"{px}/") for px in EXCLUDED_PREFIXES):
                     continue
-                if rel in EXCLUDED_EXACT or rel in replaced_paths:
+                if rel in excluded_exact or rel in replaced_paths:
                     continue
                 mc = copy.copy(m)
                 mc.name = f"./rootfs/{rel}"
@@ -366,6 +370,7 @@ def main():
                 "etc/openclash/core",
                 "etc/openclash/config",
                 "etc/openclash/rules",
+                "etc/openclash/rule_provider",
             }
             for d in sorted(extra_dirs):
                 if d not in seen_rootfs_dirs:

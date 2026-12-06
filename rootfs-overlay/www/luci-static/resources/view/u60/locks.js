@@ -36,6 +36,7 @@ var LOCKS_CSS = [
 	'.u60-band-pill.is-camped .u60-band-dot { background:#a7f3d0; box-shadow:0 0 0 3px rgba(255,255,255,0.28); }',
 	'.u60-carrier-chip { display:inline-flex; align-items:center; gap:5px; padding:5px 12px; border-radius:999px; font-size:12px; font-weight:600; line-height:1.3; border:1px solid rgba(59,130,246,0.38); background:rgba(59,130,246,0.10); cursor:pointer; user-select:none; transition:all 0.15s ease; }',
 	'.u60-carrier-chip:hover { background:rgba(59,130,246,0.20); border-color:#3b82f6; }',
+	'.u60-carrier-chip.is-active { background:#2563eb; border-color:#2563eb; color:#ffffff !important; box-shadow:0 2px 6px rgba(37,99,235,0.22); }',
 	'.u60-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:14px; align-items:end; }',
 	'.u60-lock-alert { padding:10px 14px; border-radius:10px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.42); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; }'
 ].join('\n');
@@ -139,8 +140,178 @@ return view.extend({
 		});
 	},
 
+	fetchApnCfg: function() {
+		return fs.exec('/usr/bin/u60-ctl', [ 'apn-get' ]).then(function(res) {
+			try { return JSON.parse((res && res.stdout) || '{}') || {}; }
+			catch (e) { return {}; }
+		}).catch(function() { return {}; });
+	},
+
 	load: function() {
-		return this.fetchState();
+		return Promise.all([ this.fetchState(), this.fetchApnCfg() ]);
+	},
+
+	buildOperatorSection: function() {
+		var self = this;
+		var writable = L.hasViewPermission();
+		var statusEl = E('p', { 'class': 'u60-lk-sub', 'aria-live': 'polite' }, [
+			'用于国际/港澳台漫游或边境多网覆盖场景下手动扫描并指定驻留运营商；若所选运营商拒绝注册，基带将自动回滚恢复原网络配置。'
+		]);
+		var stateEl = E('span', { 'style': 'font-size:12px;opacity:0.84;' });
+		var choiceEl = E('select', {
+			'class': 'cbi-input-select',
+			'id': 'u60-operator-plmn',
+			'style': 'width:100%;'
+		}, [ E('option', { 'value': '' }, [ '请先点击「扫描周边运营商」获取可用基站列表' ]) ]);
+
+		var scanBtn = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral' }, [ '扫描周边运营商' ]);
+		var lockBtn = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-save' }, [ '锁定所选运营商' ]);
+		var autoBtn = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral' }, [ '恢复自动选网' ]);
+		var pending = false, loadedScan = '', expectedSlot = '', reported = '';
+
+		function invoke(args) {
+			return fs.exec('/usr/bin/u60-ctl', args).then(function(res) {
+				return JSON.parse((res && res.stdout) || '{}');
+			});
+		}
+		function currentSlot() {
+			var latest = self.lastState || {};
+			return (latest.modem || {}).current_sim || latest.current_sim || 'external';
+		}
+		function syncControls(busy) {
+			scanBtn.disabled = autoBtn.disabled = choiceEl.disabled = !!(busy || !writable);
+			lockBtn.disabled = !!(busy || !writable || !choiceEl.value || expectedSlot !== currentSlot());
+		}
+		function refreshPlmn() {
+			return invoke([ 'plmn-scan', 'status' ]).then(function(found) {
+				var job = found.selection || {}, slot = currentSlot();
+				var busy = !!(pending || found.scanning || job.selecting || found.confirming);
+				var serving = found.serving;
+				var reportKey = [ job.ts, serving && serving.plmn ].join('/');
+				self.operatorServing = serving || null;
+				self.operatorChecking = !!(job.selecting || found.confirming);
+				var heroName = document.getElementById('u60-lk-serving-name');
+				if (heroName) heroName.textContent = self.servingNetworkLabel(self.lastState || {});
+
+				var marker = [ found.ts, found.scanning, found.slot, slot, serving && serving.plmn ].join('/');
+				if (marker !== loadedScan && !found.scanning) {
+					loadedScan = marker;
+					var selected = expectedSlot === slot ? choiceEl.value : '';
+					expectedSlot = found.ok && (!found.slot || found.slot === slot) ? slot : '';
+					var entries = expectedSlot && Array.isArray(found.items) ? found.items : [];
+					dom.content(choiceEl, [ E('option', { 'value': '' }, [
+						entries.length ? ('请选择目标运营商（共扫到 ' + entries.length + ' 个网络）') : '请先点击「扫描周边运营商」获取可用基站列表'
+					]) ].concat(
+						entries.filter(function(item) {
+							return /^[0-9]{3}$/.test(item.mcc) && /^[0-9]{2,3}$/.test(item.mnc);
+						}).map(function(item) {
+							var plmn = item.mcc + item.mnc;
+							var name = item.name ? (item.name + ' · ') : '';
+							var ratTag = item.rat ? (' (' + item.rat + ')') : '';
+							var note = item.forbidden ? ' [禁止注册]' : (item.current ? ' [当前驻留]' : '');
+							var option = E('option', { 'value': plmn }, [ name + plmn + ratTag + note ]);
+							option.disabled = !!item.forbidden;
+							return option;
+						})
+					));
+					if (selected) choiceEl.value = selected;
+					if (found.ts && found.ok === false)
+						statusEl.textContent = '运营商基站扫描未成功，请确认未开启飞行模式后重试。';
+				}
+
+				if (found.scanning) {
+					statusEl.textContent = '⏳ 正在全频段扫描周边运营商基站（约需 15～45 秒，期间蜂窝数据短暂挂起，扫描结束后自动恢复）…';
+				} else if (job.selecting || found.confirming) {
+					statusEl.textContent = '⏳ 正在向所选运营商发起注册并等待 NAS 驻留确认（若被拒将自动回滚恢复原网络）…';
+				} else if (job.ts && reported !== reportKey && (!job.slot || job.slot === slot)) {
+					reported = reportKey;
+					if (!job.ok) {
+						statusEl.textContent = job.restored
+							? '⚠ 目标运营商拒绝注册或选网超时，已自动回滚恢复原网络配置。'
+							: '⚠ 无法确认选网结果，请点击「恢复自动选网」重试。';
+					} else if (job.mode === 'auto') {
+						statusEl.textContent = '✓ 已恢复自动选网模式。';
+					} else if (serving && serving.plmn === job.plmn) {
+						statusEl.textContent = '✓ 已成功锁定并驻留至 ' + (serving.name ? (serving.name + ' (' + job.plmn + ')') : job.plmn) + '。';
+					} else {
+						statusEl.textContent = '⚠ 尚未确认驻留于所选运营商，请稍候查看驻留状态。';
+					}
+				} else if (statusEl.textContent.indexOf('正在全频段扫描') >= 0) {
+					statusEl.textContent = choiceEl.options.length > 1
+						? '✓ 周边运营商扫描完成，可在下拉框中选择目标网络进行锁定。'
+						: '扫描完成，未发现可用的运营商网络。';
+				}
+
+				var modem = (self.lastState || {}).modem || {};
+				var manual = modem.net_sel_mode === 'manual' || (job.ok && job.mode === 'manual' && !job.selecting);
+				var regTxt = serving ? [ serving.name, serving.plmn ].filter(Boolean).join(' · ') : '';
+				stateEl.textContent = (manual ? '手动锁网' : '自动选网') + ' · ' +
+					(regTxt ? ('当前驻留：' + regTxt) : (busy ? '正在确认驻网…' : '暂未驻留'));
+				syncControls(busy);
+			}).catch(function() {
+				syncControls(pending);
+			});
+		}
+		function submitPlmn(args, hintMsg) {
+			pending = true;
+			syncControls(true);
+			if (hintMsg) toastInfo(hintMsg);
+			return invoke(args).then(function(result) {
+				if (!result || !result.ok) {
+					var msg = (result && result.error === 'busy')
+						? '当前正在执行扫描或选网操作，请稍候完成后再试'
+						: '无法启动运营商选网操作';
+					statusEl.textContent = '⚠ ' + msg;
+					ui.addNotification(null, E('p', msg), 'warning');
+				}
+			}).catch(function() {
+				statusEl.textContent = '⚠ 请求发送异常，无法启动操作。';
+			}).finally(function() {
+				pending = false;
+				return refreshPlmn();
+			});
+		}
+
+		scanBtn.addEventListener('click', function() {
+			return submitPlmn([ 'plmn-scan' ], '已启动周边运营商扫描，请等待 15～45 秒...');
+		});
+		lockBtn.addEventListener('click', function() {
+			var plmn = choiceEl.value;
+			if (/^[0-9]{5,6}$/.test(plmn) && expectedSlot === currentSlot())
+				return submitPlmn([ 'plmn-select', 'manual', plmn.slice(0, 3), plmn.slice(3), expectedSlot ],
+					'正在锁定运营商 ' + plmn + ' 并验证驻留...');
+		});
+		autoBtn.addEventListener('click', function() {
+			return submitPlmn([ 'plmn-select', 'auto', '', '', currentSlot() ], '正在恢复自动选网模式...');
+		});
+		choiceEl.addEventListener('change', function() { syncControls(false); });
+		syncControls(true);
+		poll.add(refreshPlmn, 3);
+
+		return E('div', { 'class': 'cbi-section u60-lk-sec', 'id': 'u60-operator-lock' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ '运营商搜索与手动锁定 (PLMN)' ]),
+				stateEl
+			]),
+			E('div', { 'class': 'u60-form-grid' }, [
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '周边可用运营商 (MCC / MNC)' ]),
+					choiceEl
+				]),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [ scanBtn, lockBtn, autoBtn ])
+			]),
+			statusEl
+		]);
+	},
+
+	servingNetworkLabel: function(st) {
+		var m = (st && st.modem) || {};
+		if (st && st.airplane_mode) return '蜂窝射频已关闭';
+		if (this.operatorChecking) return '正在确认驻网…';
+		if (m.operator_zh) return m.operator_zh;
+		if (this.operatorServing) return this.operatorServing.name || this.operatorServing.plmn;
+		if (m.registered) return m.serving_name || m.registered_plmn || m.plmn || '已注册';
+		return '搜索网络中';
 	},
 
 	buildHeroContent: function(st) {
@@ -153,14 +324,18 @@ return view.extend({
 		var rsrp = Number(m.rsrp != null ? m.rsrp : -110);
 		var ratCol = airMode ? '#f59e0b' : (!m.registered ? '#64748b' : ((rsrp >= -85) ? '#10b981' : ((rsrp >= -100) ? '#3b82f6' : '#f59e0b')));
 
+		var netTitle = this.servingNetworkLabel(st);
 		var badges = [
 			E('span', {
 				'style': 'padding:4px 12px;border-radius:999px;font-weight:700;font-size:12.5px;color:#fff;background:' + ratCol
 			}, [ airMode ? '飞行模式' : (m.rat || '5G') ]),
-			E('span', { 'style': 'font-size:20px;font-weight:800;' }, [
-				airMode ? '蜂窝射频已关闭' : (m.operator_zh || '搜索网络中')
-			])
+			E('span', { 'id': 'u60-lk-serving-name', 'style': 'font-size:20px;font-weight:800;' }, [ netTitle ])
 		];
+		if (!airMode && m.spn && netTitle.indexOf(m.spn) < 0) {
+			badges.push(E('span', {
+				'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.32);'
+			}, [ 'SIM 品牌：' + m.spn ]));
+		}
 
 		if (hasIntSim) {
 			var simTxt = self.simPending
@@ -458,6 +633,13 @@ return view.extend({
 			campMeta.textContent = (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)';
 		}
 
+		var apnLiveEl = document.getElementById('u60-apn-live-meta');
+		if (apnLiveEl) {
+			var curPdp = (m.cfg_pdp || st.cfg_pdp || 'IPV4V6').toUpperCase();
+			var pdpZh = (curPdp === 'IP' || curPdp === 'IPV4') ? '仅 IPv4' : ((curPdp === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
+			apnLiveEl.textContent = (m.data_apn || m.dnn || '自动默认') + ' · ' + pdpZh;
+		}
+
 		var lockBanner = document.getElementById('u60-lk-cell-banner');
 		if (lockBanner) dom.content(lockBanner, this.buildCellLockBanner(st));
 
@@ -488,9 +670,12 @@ return view.extend({
 		});
 	},
 
-	render: function(st) {
+	render: function(loadData) {
 		var self = this;
+		var st = Array.isArray(loadData) ? (loadData[0] || {}) : (loadData || {});
+		var apnCfg = Array.isArray(loadData) ? (loadData[1] || {}) : {};
 		this.lastState = st;
+		this.apnHasPassword = !!apnCfg.has_password;
 		var m = st.modem || {};
 		var cl = m.cell_lock || {};
 		var curMode = m.mode_pref || 'auto';
@@ -563,6 +748,260 @@ return view.extend({
 		});
 		modeSec.appendChild(modeGrid);
 		body.appendChild(modeSec);
+		body.appendChild(this.buildOperatorSection());
+
+		// 1.5 APN Access Point & PDP IP Protocol Stack
+		var initApnMode = (apnCfg.mode || m.apn_mode || st.apn_mode || 'auto') === 'manual' ? 'manual' : 'auto';
+		var initApnVal  = String(apnCfg.apn != null ? apnCfg.apn : (m.cfg_apn || st.cfg_apn || ''));
+		var initPdpVal  = String(apnCfg.pdp_type || m.cfg_pdp || st.cfg_pdp || 'IPV4V6').toUpperCase();
+		if (initPdpVal === 'IPV4') initPdpVal = 'IP';
+		if (initPdpVal !== 'IP' && initPdpVal !== 'IPV6' && initPdpVal !== 'IPV4V6') initPdpVal = 'IPV4V6';
+		var initAuthVal = String(apnCfg.auth || 'NONE').toUpperCase();
+		if (initAuthVal !== 'PAP' && initAuthVal !== 'CHAP' && initAuthVal !== 'BOTH') initAuthVal = 'NONE';
+		var initUserVal = String(apnCfg.username || '');
+		var livePdpZh   = (initPdpVal === 'IP') ? '仅 IPv4' : ((initPdpVal === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
+
+		var apnPresets = [
+			[ '',      '自动默认 (随卡匹配)' ],
+			[ 'cmnet', '移动 cmnet' ],
+			[ '3gnet', '联通 3gnet' ],
+			[ 'ctnet', '电信 ctnet' ],
+			[ 'cbnet', '广电 cbnet' ],
+			[ 'cmiot', '物联卡 cmiot' ]
+		];
+
+		var syncApnUi = function() {
+			var modeEl = document.getElementById('u60-apn-mode');
+			var nameEl = document.getElementById('u60-apn-name');
+			var authEl = document.getElementById('u60-apn-auth');
+			var authRow = document.getElementById('u60-apn-auth-row');
+			var md = modeEl ? modeEl.value : 'auto';
+			var nm = nameEl ? nameEl.value.trim().toLowerCase() : '';
+			if (nameEl) {
+				nameEl.placeholder = (md === 'auto') ? '自动匹配当前运营商默认 APN' : '例如 cmnet / 3gnet / ctnet / 专网 APN';
+			}
+			if (authRow && authEl) {
+				authRow.style.display = (authEl.value === 'NONE') ? 'none' : '';
+			}
+			document.querySelectorAll('.u60-apn-preset').forEach(function(chip) {
+				var pv = chip.getAttribute('data-apn') || '';
+				var on = (pv === '') ? (md === 'auto') : (md === 'manual' && nm === pv);
+				chip.classList.toggle('is-active', on);
+			});
+		};
+
+		var presetRow = E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
+			E('span', { 'style': 'font-size:12.5px;opacity:0.75;font-weight:600;' }, [ '快捷预设：' ])
+		]);
+		apnPresets.forEach(function(pr) {
+			var pv = pr[0];
+			var isAct = (pv === '') ? (initApnMode === 'auto') : (initApnMode === 'manual' && initApnVal.toLowerCase() === pv);
+			presetRow.appendChild(E('span', {
+				'role': 'button',
+				'tabindex': '0',
+				'class': 'u60-carrier-chip u60-apn-preset' + (isAct ? ' is-active' : ''),
+				'data-apn': pv,
+				'click': function() {
+					var modeEl = document.getElementById('u60-apn-mode');
+					var nameEl = document.getElementById('u60-apn-name');
+					if (pv === '') {
+						if (modeEl) modeEl.value = 'auto';
+						if (nameEl) nameEl.value = '';
+					} else {
+						if (modeEl) modeEl.value = 'manual';
+						if (nameEl) nameEl.value = pv;
+					}
+					syncApnUi();
+				}
+			}, [ pr[1] ]));
+		});
+
+		var submitApnConfig = function(payload, msgStart) {
+			toastInfo(msgStart || '正在保存 APN 与 PDP 承载配置并重拨蜂窝网络...');
+			return fs.exec('/usr/bin/u60-ctl', [ 'apn-set', JSON.stringify(payload) ]).then(function(res) {
+				var j = {};
+				try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+				if (j && j.ok) {
+					self.apnHasPassword = !!j.has_password;
+					var passEl = document.getElementById('u60-apn-pass');
+					if (passEl) {
+						passEl.value = '';
+						passEl.placeholder = self.apnHasPassword ? '已保存密码（留空保持不变）' : '无密码可留空';
+					}
+					var pdpTxt = (j.pdp_type === 'IP') ? '仅 IPv4' : ((j.pdp_type === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
+					var apnTxt = (j.mode === 'manual' && j.apn) ? j.apn : '自动默认';
+					if (j.apply === 'unchanged') {
+						toastInfo('APN 与承载配置未变更，保持当前连接无需重拨');
+					} else if (j.apply === 'deferred') {
+						toastInfo('APN [' + apnTxt + '] 已保存，将在恢复移动数据后自动应用');
+					} else {
+						toastInfo('已应用 APN [' + apnTxt + '] · 承载协议 [' + pdpTxt + ']，正在重新拨号...');
+						window.setTimeout(function() { self.refreshAllFromState(false); }, 3200);
+					}
+				} else {
+					ui.addNotification(null, E('p', 'APN / PDP 配置保存失败：' + ((j && j.error) || (res && res.stderr) || '')), 'warning');
+				}
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', 'APN / PDP 请求异常：' + (err && err.message ? err.message : err)), 'danger');
+			});
+		};
+
+		var apnSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ 'APN 接入点与 PDP 承载协议' ]),
+				E('span', { 'style': 'font-size:12px;opacity:0.84;' }, [
+					'当前生效：',
+					E('b', { 'id': 'u60-apn-live-meta' }, [ (m.data_apn || apnCfg.live_apn || m.dnn || '自动默认') + ' · ' + livePdpZh ])
+				])
+			]),
+			presetRow,
+			E('div', { 'class': 'u60-form-grid' }, [
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ 'APN 匹配模式' ]),
+					E('select', {
+						'id': 'u60-apn-mode',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': function() {
+							var nameEl = document.getElementById('u60-apn-name');
+							if (this.value === 'auto' && nameEl) nameEl.value = '';
+							syncApnUi();
+						}
+					}, [
+						E('option', { 'value': 'auto',   'selected': initApnMode === 'auto'   ? '' : null }, [ '自动默认 (随 SIM 卡匹配)' ]),
+						E('option', { 'value': 'manual', 'selected': initApnMode === 'manual' ? '' : null }, [ '手动指定自定义 APN' ])
+					])
+				]),
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '接入点名称 (APN)' ]),
+					E('input', {
+						'id': 'u60-apn-name',
+						'type': 'text',
+						'class': 'cbi-input-text',
+						'style': 'width:100%;',
+						'placeholder': initApnMode === 'auto' ? '自动匹配当前运营商默认 APN' : '例如 cmnet / 3gnet / ctnet / 专网 APN',
+						'value': initApnMode === 'manual' ? initApnVal : '',
+						'input': function() {
+							var modeEl = document.getElementById('u60-apn-mode');
+							if (this.value.trim() !== '' && modeEl && modeEl.value !== 'manual') {
+								modeEl.value = 'manual';
+							}
+							syncApnUi();
+						}
+					})
+				]),
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ 'PDP 承载协议 (IP 栈)' ]),
+					E('select', {
+						'id': 'u60-apn-pdp',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;'
+					}, [
+						E('option', { 'value': 'IPV4V6', 'selected': initPdpVal === 'IPV4V6' ? '' : null }, [ 'IPv4 / IPv6 双栈 (推荐)' ]),
+						E('option', { 'value': 'IP',     'selected': initPdpVal === 'IP'     ? '' : null }, [ '仅 IPv4 (单栈)' ]),
+						E('option', { 'value': 'IPV6',   'selected': initPdpVal === 'IPV6'   ? '' : null }, [ '仅 IPv6 (单栈)' ])
+					])
+				]),
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '专网鉴权方式' ]),
+					E('select', {
+						'id': 'u60-apn-auth',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': syncApnUi
+					}, [
+						E('option', { 'value': 'NONE', 'selected': initAuthVal === 'NONE' ? '' : null }, [ '无鉴权 (NONE · 常规手机卡)' ]),
+						E('option', { 'value': 'PAP',  'selected': initAuthVal === 'PAP'  ? '' : null }, [ 'PAP 鉴权' ]),
+						E('option', { 'value': 'CHAP', 'selected': initAuthVal === 'CHAP' ? '' : null }, [ 'CHAP 鉴权' ]),
+						E('option', { 'value': 'BOTH', 'selected': initAuthVal === 'BOTH' ? '' : null }, [ 'PAP / CHAP 自动' ])
+					])
+				])
+			]),
+			E('div', {
+				'id': 'u60-apn-auth-row',
+				'class': 'u60-form-grid',
+				'style': (initAuthVal === 'NONE') ? 'display:none;' : ''
+			}, [
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '鉴权用户名 (Username)' ]),
+					E('input', {
+						'id': 'u60-apn-user',
+						'type': 'text',
+						'class': 'cbi-input-text',
+						'style': 'width:100%;',
+						'placeholder': '专网 / 物联卡 APN 用户名',
+						'value': initUserVal
+					})
+				]),
+				E('div', {}, [
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ '鉴权密码 (Password)' ]),
+					E('input', {
+						'id': 'u60-apn-pass',
+						'type': 'password',
+						'class': 'cbi-input-text',
+						'style': 'width:100%;',
+						'placeholder': this.apnHasPassword ? '已保存密码（留空保持不变）' : '专网 / 物联卡 APN 密码',
+						'value': ''
+					})
+				])
+			]),
+			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:4px;' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-save',
+					'click': function() {
+						var mode = document.getElementById('u60-apn-mode').value;
+						var apn  = document.getElementById('u60-apn-name').value.trim();
+						var pdp  = document.getElementById('u60-apn-pdp').value;
+						var auth = document.getElementById('u60-apn-auth').value;
+						var user = document.getElementById('u60-apn-user').value.trim();
+						var pass = document.getElementById('u60-apn-pass').value;
+						if (mode === 'manual' && !apn) {
+							ui.addNotification(null, E('p', '手动指定模式下请填写接入点名称 (APN)，或切换回自动默认'), 'warning');
+							return;
+						}
+						if (apn && !/^[A-Za-z0-9._-]+$/.test(apn)) {
+							ui.addNotification(null, E('p', 'APN 名称仅允许包含字母、数字、点 (.)、下划线 (_) 与连字符 (-)'), 'warning');
+							return;
+						}
+						return submitApnConfig({
+							mode: mode,
+							apn: (mode === 'manual') ? apn : '',
+							pdp_type: pdp,
+							auth: auth,
+							username: (auth === 'NONE') ? '' : user,
+							password: (auth === 'NONE') ? '' : pass,
+							keep_password: (auth !== 'NONE' && pass === '' && self.apnHasPassword)
+						});
+					}
+				}, [ '应用 APN 与承载配置' ]),
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						document.getElementById('u60-apn-mode').value = 'auto';
+						document.getElementById('u60-apn-name').value = '';
+						document.getElementById('u60-apn-pdp').value  = 'IPV4V6';
+						document.getElementById('u60-apn-auth').value = 'NONE';
+						document.getElementById('u60-apn-user').value = '';
+						document.getElementById('u60-apn-pass').value = '';
+						syncApnUi();
+						return submitApnConfig({
+							mode: 'auto',
+							apn: '',
+							pdp_type: 'IPV4V6',
+							auth: 'NONE',
+							username: '',
+							password: ''
+						}, '正在恢复默认自动 APN 与 IPv4/IPv6 双栈承载...');
+					}
+				}, [ '恢复默认自动双栈' ])
+			]),
+			E('p', { 'class': 'u60-lk-sub' }, [
+				'修改 APN 或 PDP 承载协议后，蜂窝数据会话将自动重拨生效；即使保持「自动默认 APN」，也可单独将承载协议切换为仅 IPv4 或仅 IPv6。'
+			])
+		]);
+		body.appendChild(apnSec);
 
 		// 2. Interactive Band Lock
 		var makeBandPills = function(bands, prefix, activeMap, campedMap, clsName) {

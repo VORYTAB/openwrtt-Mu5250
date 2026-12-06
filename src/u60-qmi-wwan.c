@@ -165,9 +165,11 @@ static void write_state_and_hold(AppCtx *ctx)
     fflush(stdout);
     g_string_free(s, TRUE);
 
-    ctx->ind4_id = g_signal_connect(ctx->wds4, "packet-service-status",
-                                    G_CALLBACK(on_packet_service_status), ctx);
-    if (ctx->wds6) {
+    if (ctx->wds4 && ctx->pdh4) {
+        ctx->ind4_id = g_signal_connect(ctx->wds4, "packet-service-status",
+                                        G_CALLBACK(on_packet_service_status), ctx);
+    }
+    if (ctx->wds6 && ctx->pdh6) {
         ctx->ind6_id = g_signal_connect(ctx->wds6, "packet-service-status",
                                         G_CALLBACK(on_packet_service_status), ctx);
     }
@@ -255,7 +257,7 @@ static void on_v6_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *c
     qmi_message_wds_get_current_settings_input_unref(in);
 }
 
-/* Secondary manual APNs use call-local credentials on the bound WDS CID. */
+/* Manual data APNs use call-local credentials on the bound WDS CID. */
 static void configure_auth(QmiMessageWdsStartNetworkInput *in)
 {
     const gchar *auth = g_getenv("U60_CALL_AUTH");

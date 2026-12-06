@@ -17,7 +17,9 @@
  *                        CALLBACK_MODE (6) + 0x4B 0x44 0x9001 QSH live trace + QMI NAS 0x0043 fusion
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -30,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -232,6 +235,16 @@ typedef struct {
     char source[32];
 } AmbrInfo;
 
+static void json_escape_str(FILE *fp, const char *s) {
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') { fputc('\\', fp); fputc(*p, fp); }
+        else if (*p >= 0x20 && *p < 0x7f) fputc(*p, fp);
+        else if (*p >= 0x80) fputc(*p, fp);
+    }
+    fputc('"', fp);
+}
+
 static void decode_apn_labels(const uint8_t *tbody, int tlen, char *out_buf, size_t out_sz) {
     if (!out_buf || out_sz == 0) return;
     out_buf[0] = '\0';
@@ -245,14 +258,21 @@ static void decode_apn_labels(const uint8_t *tbody, int tlen, char *out_buf, siz
             if (di == 0) {
                 for (int k = 0; k < tlen && di + 1 < out_sz; k++) {
                     uint8_t ch = tbody[k];
-                    if (ch >= 0x21 && ch <= 0x7e) out_buf[di++] = (char)ch;
+                    if (ch >= 0x21 && ch < 0x7f) out_buf[di++] = (char)ch;
                 }
             }
             break;
         }
+        size_t prev_di = di;
         if (di > 0) out_buf[di++] = '.';
-        for (int c = 0; c < lbl && di + 1 < out_sz; c++)
-            out_buf[di++] = (char)tbody[ti++];
+        for (int c = 0; c < lbl; c++) {
+            uint8_t ch = tbody[ti++];
+            if (ch < 0x20 || ch >= 0x7f) continue;
+            if (di + 1 < out_sz)
+                out_buf[di++] = (char)ch;
+        }
+        if (prev_di > 0 && di == prev_di + 1)
+            di = prev_di;
     }
     out_buf[di] = '\0';
 }
@@ -457,23 +477,49 @@ static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
     return true;
 }
 
-static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+static int zte_arm_zlog_ids_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
+                                const uint16_t *ids, size_t count) {
+    if (!ids || count == 0 || count > 64) return -1;
     uint8_t req[0x408];
     uint8_t resp[0x40c];
     memset(req, 0, sizeof(req));
     memset(resp, 0, sizeof(resp));
-    /* Exact layout from zte_topsw_data 0x26ffc..0x25588:
-     * subcmd = 0x12, buflen = 0x400, data = { count=2, 0xB800 (5G NAS), 0xB0E2 (LTE ESM) } */
+    /* Exact layout from zte_topsw_data: subcmd 0x12, buflen 0x400,
+     * byte 8 is the log count, followed by unaligned uint16 LE log IDs. */
     uint32_t subcmd = 0x12;
     uint32_t buflen = 0x400;
-    uint8_t sw[5] = { 0x02, 0x00, 0xB8, 0xE2, 0xB0 };
     memcpy(req + 0, &subcmd, 4);
     memcpy(req + 4, &buflen, 4);
-    memcpy(req + 8, sw, 5);
+    req[8] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++)
+        memcpy(req + 9 + i * 2, &ids[i], 2);
     int rc = fn_send(cli, 0x000D, req, 0x408, resp, 0x40c, 4000);
     uint16_t qres = 0;
     memcpy(&qres, resp + 0x404, 2);
     return (rc == 0 && qres == 0) ? 0 : -1;
+}
+
+static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+    /* Preserve the stock AMBR sources whenever a signalling capture is not active. */
+    const uint16_t ids[2] = { 0xB800, 0xB0E2 };
+    return zte_arm_zlog_ids_cli(cli, fn_send, ids, 2);
+}
+
+#define SIG_CAPTURE_LOCK   "/tmp/u60-signaling.lock"
+#define SIG_CLIENT_ACTIVE  "/tmp/u60-signaling.active"
+
+static int zte_arm_ambr_if_idle(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+    /* The capture's mask already includes both AMBR IDs. An independent
+     * AMBR refresh must not replace it while the capture holds this lock. */
+    int fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int rc;
+    if (flock(fd, LOCK_SH | LOCK_NB) == 0)
+        rc = zte_arm_zlog_switch_cli(cli, fn_send);
+    else
+        rc = errno == EWOULDBLOCK ? 0 : -1;
+    close(fd);
+    return rc;
 }
 
 static int cmd_arm_ambr(void) {
@@ -488,7 +534,7 @@ static int cmd_arm_ambr(void) {
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
-    int r = zte_arm_zlog_switch_cli(cli, fn_send);
+    int r = zte_arm_ambr_if_idle(cli, fn_send);
     fn_rel(cli);
     if (notif) fn_rel(notif);
     printf("{\"ok\":%s}\n", r == 0 ? "true" : "false");
@@ -585,7 +631,7 @@ static int cmd_ambr(void) {
 
         /* Always ensure zlog switch stays armed if MPSS had nothing buffered yet */
         if (!any_blob)
-            zte_arm_zlog_switch_cli(cli, fn_send);
+            zte_arm_ambr_if_idle(cli, fn_send);
 
         fn_rel(cli);
         if (notif) fn_rel(notif);
@@ -596,17 +642,33 @@ static int cmd_ambr(void) {
      * QCI/AMBR carry-over across SIM hot-swaps! */
 
     printf("{\"ok\":%s,\"qci\":%d,\"qci2\":%d,\"dl_mbps\":%.2f,\"ul_mbps\":%.2f,"
-           "\"pdu_session_id\":%d,\"dnn\":\"%s\",\"diag_ts\":\"%016llx\",\"source\":\"%s\"}\n",
+           "\"pdu_session_id\":%d,\"dnn\":",
            info.valid ? "true" : "false",
            info.qci, info.qci2, info.dl_mbps, info.ul_mbps,
-           info.pdu_session_id, info.dnn,
+           info.pdu_session_id);
+    json_escape_str(stdout, info.dnn);
+    printf(",\"diag_ts\":\"%016llx\",\"source\":\"%s\"}\n",
            (unsigned long long)info.diag_ts,
            info.source[0] ? info.source : "none");
     return 0;
 }
 
+static void print_json_opt_tenth(int32_t v10, int32_t min10, int32_t max10, bool allow_zero) {
+    if ((!allow_zero && v10 == 0) || v10 <= min10 || v10 > max10)
+        printf("null");
+    else
+        printf("%.1f", v10 / 10.0);
+}
+
+static void print_hex_bytes(const uint8_t *buf, size_t len) {
+    putchar('"');
+    for (size_t i = 0; i < len; i++)
+        printf("%02x", buf[i]);
+    putchar('"');
+}
+
 /* -------------------- 1b. Live 5G NR & 4G LTE Carrier Aggregation (SCCs) -------------------- */
-static int cmd_ca_info(void) {
+static int cmd_ca_info(bool dump_raw) {
     static const int nr_bw_tbl[17] = {
         5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 200, 400
     };
@@ -623,83 +685,159 @@ static int cmd_ca_info(void) {
     }
 
     uint8_t req[0x408];
-    uint8_t resp[0x40c];
+    uint8_t resp_nr[0x40c];
+    uint8_t resp_lte[0x40c];
 
-    /* 1. NR5G CA (msg 0x000B, subcmd 0x24 = 36, 139-byte payload at resp + 0x08) */
+    /* 1. NR5G CA (msg 0x000B, subcmd 0x24 = 36, 139-byte payload at resp + 0x08)
+     * Exact ZTE B31 struct layout (verified against zte_topsw_nwinfo 0x37728 & 0x1e580):
+     *   0x00: uint32_t pcc_band
+     *   0x04: uint32_t pcc_arfcn
+     *   0x08: int16_t  pcc_rsrp10, 0x0a: pcc_rsrq10, 0x0c: pcc_sinr10, 0x0e: pcc_rssi10
+     *   0x10: uint32_t scc_band[5]   (20B)
+     *   0x24: uint32_t scc_arfcn[5]  (20B)
+     *   0x38: int16_t  scc_rsrp10[5] (10B, 0.1 dBm)
+     *   0x42: int16_t  scc_rsrq10[5] (10B, 0.1 dB)
+     *   0x4c: int16_t  scc_sinr10[5] (10B, 0.1 dB)
+     *   0x56: int16_t  scc_rssi10[5] (10B, 0.1 dBm)
+     *   0x60: uint16_t scc_pci[5]    (10B)
+     *   0x74: uint8_t  scc_idx[5]    (5B)
+     *   0x79: uint8_t  scc_state[5]  (5B: 1=deactivated, 2=activated)
+     *   0x7e: uint8_t  scc_bw_enum[5](5B)
+     *   0x85: uint8_t  scc_ul_cfg[5] (5B)
+     *   0x8a: uint8_t  scc_num       (1B)
+     */
     memset(req, 0, sizeof(req));
-    memset(resp, 0, sizeof(resp));
+    memset(resp_nr, 0, sizeof(resp_nr));
     uint32_t subcmd = 0x24;
     memcpy(req, &subcmd, 4);
-    int rc_nr = fn_send(cli, 0x000B, req, 0x408, resp, 0x40c, 2500);
+    int rc_nr = fn_send(cli, 0x000B, req, 0x408, resp_nr, 0x40c, 2500);
     uint16_t qres_nr = 0;
     uint32_t rlen_nr = 0;
-    memcpy(&qres_nr, resp + 0x404, 2);
-    memcpy(&rlen_nr, resp + 0x04, 4);
+    memcpy(&qres_nr, resp_nr + 0x404, 2);
+    memcpy(&rlen_nr, resp_nr + 0x04, 4);
 
-    printf("{\"ok\":true,\"nr_sccs\":[");
+    int16_t nr_pcc_rssi10 = 0;
+    if (rc_nr == 0 && qres_nr == 0 && rlen_nr >= 0x8b)
+        memcpy(&nr_pcc_rssi10, resp_nr + 0x08 + 0x0e, 2);
+
+    printf("{\"ok\":true,\"nr_pcc_rssi\":");
+    print_json_opt_tenth(nr_pcc_rssi10, -1200, -200, false);
+    printf(",\"nr_sccs\":[");
     int nr_emitted = 0;
     if (rc_nr == 0 && qres_nr == 0 && rlen_nr >= 0x8b) {
-        const uint8_t *p = resp + 0x08;
+        const uint8_t *p = resp_nr + 0x08;
         int scc_num = p[0x8a];
         if (scc_num > 5) scc_num = 5;
         for (int i = 0; i < scc_num; i++) {
             uint32_t band = 0, arfcn = 0;
             uint16_t pci = 0;
-            int16_t rsrp10 = 0, sinr10 = 0;
+            int16_t rsrp10 = 0, rsrq10 = 0, sinr10 = 0, rssi10 = 0;
             memcpy(&band,   p + 0x10 + i * 4, 4);
             memcpy(&arfcn,  p + 0x24 + i * 4, 4);
             memcpy(&rsrp10, p + 0x38 + i * 2, 2);
-            memcpy(&sinr10, p + 0x56 + i * 2, 2);
+            memcpy(&rsrq10, p + 0x42 + i * 2, 2);
+            memcpy(&sinr10, p + 0x4c + i * 2, 2);
+            memcpy(&rssi10, p + 0x56 + i * 2, 2);
             memcpy(&pci,    p + 0x60 + i * 2, 2);
             uint8_t state   = p[0x79 + i];
             uint8_t bw_enum = p[0x7e + i];
             uint8_t ul_cfg  = p[0x85 + i];
             int bw_mhz = (bw_enum <= 16) ? nr_bw_tbl[bw_enum] : 0;
+            bool sig_present = (rsrp10 > -1400 && rsrp10 != 0) || (rssi10 > -1200 && rssi10 != 0);
             if (band > 0 && band < 512 && state > 0) {
                 if (nr_emitted++) putchar(',');
                 printf("{\"rat\":\"5gnr\",\"band\":\"n%u\",\"arfcn\":%u,\"pci\":%u,"
-                       "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u,\"rsrp\":%.1f,\"sinr\":%.1f}",
-                       band, arfcn, pci, bw_mhz, state, ul_cfg, rsrp10 / 10.0, sinr10 / 10.0);
+                       "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u,\"rsrp\":",
+                       band, arfcn, pci, bw_mhz, state, ul_cfg);
+                print_json_opt_tenth(sig_present ? rsrp10 : 0, -1400, -250, false);
+                printf(",\"rsrq\":");
+                print_json_opt_tenth(sig_present ? rsrq10 : 0, -430, -10, false);
+                printf(",\"sinr\":");
+                if (!sig_present || sinr10 <= -230 || sinr10 > 500)
+                    printf("null");
+                else
+                    printf("%.1f", sinr10 / 10.0);
+                printf(",\"rssi\":");
+                print_json_opt_tenth(sig_present ? rssi10 : 0, -1200, -200, false);
+                putchar('}');
             }
         }
     }
     printf("],\"lte_sccs\":[");
 
-    /* 2. LTE CA (msg 0x000B, subcmd 0x25 = 37, 181-byte payload at resp + 0x08) */
+    /* 2. LTE CA (msg 0x000B, subcmd 0x25 = 37, 181-byte payload at resp + 0x08)
+     * Exact ZTE B31 struct layout (verified against zte_topsw_nwinfo 0x36f74):
+     *   0x00: int32_t  scc_rsrp10[6] (24B, 0.1 dBm)
+     *   0x18: int32_t  scc_rsrq10[6] (24B, 0.1 dB)
+     *   0x30: int32_t  scc_rssi10[6] (24B, 0.1 dBm)
+     *   0x48: int32_t  scc_sinr10[6] (24B, 0.1 dB)
+     *   0x60: uint8_t  scc_num
+     *   0x67: uint8_t  scc_state[6]
+     *   0x6d: uint8_t  scc_ul_cfg[6]
+     *   0x73: uint32_t scc_band[6]
+     *   0x8b: uint32_t scc_earfcn[6]
+     *   0xa3: uint16_t scc_pci[6]
+     *   0xaf: uint8_t  scc_rbs[6]
+     */
     memset(req, 0, sizeof(req));
-    memset(resp, 0, sizeof(resp));
+    memset(resp_lte, 0, sizeof(resp_lte));
     subcmd = 0x25;
     memcpy(req, &subcmd, 4);
-    int rc_lte = fn_send(cli, 0x000B, req, 0x408, resp, 0x40c, 2500);
+    int rc_lte = fn_send(cli, 0x000B, req, 0x408, resp_lte, 0x40c, 2500);
     uint16_t qres_lte = 0;
     uint32_t rlen_lte = 0;
-    memcpy(&qres_lte, resp + 0x404, 2);
-    memcpy(&rlen_lte, resp + 0x04, 4);
+    memcpy(&qres_lte, resp_lte + 0x404, 2);
+    memcpy(&rlen_lte, resp_lte + 0x04, 4);
 
     int lte_emitted = 0;
     if (rc_lte == 0 && qres_lte == 0 && rlen_lte >= 0xb5) {
-        const uint8_t *p = resp + 0x08;
+        const uint8_t *p = resp_lte + 0x08;
         int scc_num = p[0x60];
         if (scc_num > 6) scc_num = 6;
         for (int i = 0; i < scc_num; i++) {
             uint32_t band = 0, earfcn = 0;
             uint16_t pci = 0;
+            int32_t rsrp10 = 0, rsrq10 = 0, rssi10 = 0, sinr10 = 0;
             uint8_t state = p[0x67 + i];
-            uint8_t ul_cfg = p[0x6c + i];
+            uint8_t ul_cfg = p[0x6d + i];
             uint8_t rbs = p[0xaf + i];
+            memcpy(&rsrp10, p + 0x00 + i * 4, 4);
+            memcpy(&rsrq10, p + 0x18 + i * 4, 4);
+            memcpy(&rssi10, p + 0x30 + i * 4, 4);
+            memcpy(&sinr10, p + 0x48 + i * 4, 4);
             memcpy(&band,   p + 0x73 + i * 4, 4);
             memcpy(&earfcn, p + 0x8b + i * 4, 4);
             memcpy(&pci,    p + 0xa3 + i * 2, 2);
             int bw_mhz = (rbs == 6) ? 1 : (rbs / 5);
+            bool sig_present = (rsrp10 > -1400 && rsrp10 != 0) || (rssi10 > -1200 && rssi10 != 0);
             if (band > 0 && band < 260 && state > 0) {
                 if (lte_emitted++) putchar(',');
                 printf("{\"rat\":\"lte\",\"band\":\"B%u\",\"arfcn\":%u,\"pci\":%u,"
-                       "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u}",
+                       "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u,\"rsrp\":",
                        band, earfcn, pci, bw_mhz, state, ul_cfg);
+                print_json_opt_tenth(sig_present ? rsrp10 : 0, -1400, -250, false);
+                printf(",\"rsrq\":");
+                print_json_opt_tenth(sig_present ? rsrq10 : 0, -430, -10, false);
+                printf(",\"sinr\":");
+                if (!sig_present || sinr10 <= -230 || sinr10 > 500)
+                    printf("null");
+                else
+                    printf("%.1f", sinr10 / 10.0);
+                printf(",\"rssi\":");
+                print_json_opt_tenth(sig_present ? rssi10 : 0, -1200, -200, false);
+                putchar('}');
             }
         }
     }
-    printf("]}\n");
+    if (dump_raw) {
+        printf("],\"nr_raw_len\":%u,\"nr_raw\":", rlen_nr);
+        print_hex_bytes(resp_nr + 0x08, (rlen_nr <= 0x8b && rlen_nr > 0) ? rlen_nr : 0x8b);
+        printf(",\"lte_raw_len\":%u,\"lte_raw\":", rlen_lte);
+        print_hex_bytes(resp_lte + 0x08, (rlen_lte <= 0xb5 && rlen_lte > 0) ? rlen_lte : 0xb5);
+        printf("}\n");
+    } else {
+        printf("]}\n");
+    }
 
     fn_rel(cli);
     if (notif) fn_rel(notif);
@@ -915,8 +1053,8 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
 
     int zrc = zfn_send(zcli, 0x000B, zreq, sizeof(zreq), zresp, sizeof(zresp), 4000);
     uint16_t zqres = 0, zqerr = 0;
-    memcpy(&zqres, zresp + 0x408, 2);
-    memcpy(&zqerr, zresp + 0x40a, 2);
+    memcpy(&zqres, zresp + 0x404, 2);
+    memcpy(&zqerr, zresp + 0x408, 2);
 
     zfn_rel(zcli);
     if (znotif) zfn_rel(znotif);
@@ -1065,12 +1203,14 @@ static void dci_noop_cb(void *b, int l, void *d) { (void)b; (void)l; (void)d; }
 static void dci_rsp_cb(void *buf, int len, void *data) {
     (void)data;
     if (!buf || len <= 0) {
+        g_dci_rsp_buf[0] = 0;
         g_dci_rsp_len = 0;
         g_dci_rsp_ready = 1;
         return;
     }
-    if (len > DIAG_RSP_MAX) len = DIAG_RSP_MAX;
-    memcpy(g_dci_rsp_buf, buf, (size_t)len);
+    if (len > DIAG_RSP_MAX - 1) len = DIAG_RSP_MAX - 1;
+    memmove(g_dci_rsp_buf, buf, (size_t)len);
+    g_dci_rsp_buf[len] = 0;
     g_dci_rsp_len = len;
     g_dci_rsp_ready = 1;
 }
@@ -1489,8 +1629,10 @@ static int efs_read_blob(diag_send_dci_async_req_fn pSend, int client_id,
         if (n - roff < 16 || get_le32(g_dci_rsp_buf + roff + 12) != 0)
             break;
         int nb = (int)get_le32(g_dci_rsp_buf + roff + 8);
-        if (nb <= 0) break;
-        if (total + nb > max_len) nb = max_len - total;
+        int avail = n - roff - 16;
+        if (nb <= 0 || avail <= 0) break;
+        if (nb > avail) nb = avail;
+        if (nb > max_len - total) nb = max_len - total;
         memcpy(out + total, g_dci_rsp_buf + roff + 16, (size_t)nb);
         total += nb;
     }
@@ -2671,13 +2813,15 @@ static int on_diag_stream_cb(unsigned char *buf, int len, void *ctx) {
     }
 
     /* Pass 2: Also scan raw non-HDLC 0x9D QSH frames (when peripheral/libdiag strips HDLC) */
-    for (int i = 0; i + 20 <= len; i++) {
-        if (buf[i] == 0x9d) {
-            int wc = (int)buf[i + 4] - 0x13;
-            int flen = (wc + 4) * 4;
-            if (wc > 0 && wc <= 236 && i + flen <= len) {
-                parse_qsh_9d_frame(buf + i, flen);
-                i += flen - 1;
+    if (!saw_7e) {
+        for (int i = 0; i + 20 <= len; i++) {
+            if (buf[i] == 0x9d) {
+                int wc = (int)buf[i + 4] - 0x13;
+                int flen = (wc + 4) * 4;
+                if (wc > 0 && wc <= 236 && i + flen <= len) {
+                    parse_qsh_9d_frame(buf + i, flen);
+                    i += flen - 1;
+                }
             }
         }
     }
@@ -2853,22 +2997,27 @@ static void poll_zte_ca_sccs(qmi_client_type cli, qmi_client_send_msg_sync_fn fn
             for (int i = 0; i < scc_num; i++) {
                 uint32_t band = 0, arfcn = 0;
                 uint16_t pci = 0;
-                int16_t rsrp10 = 0, sinr10 = 0;
+                int16_t rsrp10 = 0, rsrq10 = 0, sinr10 = 0, rssi10 = 0;
                 memcpy(&band,   p + 0x10 + i * 4, 4);
                 memcpy(&arfcn,  p + 0x24 + i * 4, 4);
                 memcpy(&rsrp10, p + 0x38 + i * 2, 2);
-                memcpy(&sinr10, p + 0x56 + i * 2, 2);
+                memcpy(&rsrq10, p + 0x42 + i * 2, 2);
+                memcpy(&sinr10, p + 0x4c + i * 2, 2);
+                memcpy(&rssi10, p + 0x56 + i * 2, 2);
                 memcpy(&pci,    p + 0x60 + i * 2, 2);
                 uint8_t state = p[0x79 + i];
                 if (band > 0 && band < 512 && state > 0 && pci <= 1007 && arfcn >= 100000) {
+                    bool sig_ok = (rsrp10 > -1400 && rsrp10 != 0) || (rssi10 > -1200 && rssi10 != 0);
                     double rsrp = rsrp10 / 10.0;
+                    double rsrq = rsrq10 / 10.0;
                     double sinr = sinr10 / 10.0;
-                    bool hrp = (rsrp >= -145.0 && rsrp <= -25.0);
-                    bool hsn = (sinr >= -25.0 && sinr <= 50.0);
+                    bool hrp = sig_ok && (rsrp10 > -1400 && rsrp10 != 0 && rsrp <= -25.0);
+                    bool hrq = sig_ok && (rsrq10 > -430 && rsrq10 != 0 && rsrq <= -1.0);
+                    bool hsn = sig_ok && (sinr10 > -230 && sinr <= 50.0);
                     push_candidate_locked(pci, arfcn, band, now_ms);
                     upsert_cell_locked(0, pci, arfcn, band, ARFCN_EXACT,
                                        (g_cur_nr_arfcn > 0 && arfcn != g_cur_nr_arfcn),
-                                       hrp, rsrp, false, 0, hsn, sinr, false, true, now_ms);
+                                       hrp, rsrp, hrq, rsrq, hsn, sinr, false, true, now_ms);
                     single_scc_arfcn = arfcn;
                     active_nr_sccs++;
                 }
@@ -2897,15 +3046,27 @@ static void poll_zte_ca_sccs(qmi_client_type cli, qmi_client_send_msg_sync_fn fn
             for (int i = 0; i < scc_num; i++) {
                 uint32_t band = 0, earfcn = 0;
                 uint16_t pci = 0;
+                int32_t rsrp10 = 0, rsrq10 = 0, rssi10 = 0, sinr10 = 0;
                 uint8_t state = p[0x67 + i];
+                memcpy(&rsrp10, p + 0x00 + i * 4, 4);
+                memcpy(&rsrq10, p + 0x18 + i * 4, 4);
+                memcpy(&rssi10, p + 0x30 + i * 4, 4);
+                memcpy(&sinr10, p + 0x48 + i * 4, 4);
                 memcpy(&band,   p + 0x73 + i * 4, 4);
                 memcpy(&earfcn, p + 0x8b + i * 4, 4);
                 memcpy(&pci,    p + 0xa3 + i * 2, 2);
                 if (band > 0 && band < 260 && state > 0 && pci <= 503 && earfcn > 0) {
+                    bool sig_ok = (rsrp10 > -1400 && rsrp10 != 0) || (rssi10 > -1200 && rssi10 != 0);
+                    double rsrp = rsrp10 / 10.0;
+                    double rsrq = rsrq10 / 10.0;
+                    double sinr = sinr10 / 10.0;
+                    bool hrp = sig_ok && (rsrp10 > -1400 && rsrp10 != 0 && rsrp <= -25.0);
+                    bool hrq = sig_ok && (rsrq10 > -430 && rsrq10 != 0 && rsrq <= -1.0);
+                    bool hsn = sig_ok && (sinr10 > -230 && sinr <= 50.0);
                     push_candidate_locked(pci, earfcn, band, now_ms);
                     upsert_cell_locked(1, pci, earfcn, band, ARFCN_EXACT,
                                        (g_cur_lte_arfcn > 0 && earfcn != g_cur_lte_arfcn),
-                                       false, 0, false, 0, false, 0, false, true, now_ms);
+                                       hrp, rsrp, hrq, rsrq, hsn, sinr, false, true, now_ms);
                 }
             }
             pthread_mutex_unlock(&g_nbr_lock);
@@ -2964,15 +3125,6 @@ static int cell_scope_rank_locked(const LiveNeighbor *c, uint64_t now_ms, const 
         if (out_scope) *out_scope = "intra";
         return 4;
     }
-}
-
-static void json_escape_str(FILE *fp, const char *s) {
-    fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') { fputc('\\', fp); fputc(*p, fp); }
-        else if (*p >= 0x20) fputc(*p, fp);
-    }
-    fputc('"', fp);
 }
 
 static void write_neighbors_json(const char *out_path, bool streaming_active) {
@@ -3324,6 +3476,772 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
     return 0;
 }
 
+/* -------------------- 7b. 4G/5G RRC & NAS signalling capture via ZTE zlog -------------------- */
+#define SIG_ZLOG_MAX      0x3f8
+#define SIG_JOIN_MAX      (SIG_ZLOG_MAX * 7)
+#define SIG_DEFAULT_LIMIT 2000
+#define SIG_DEDUP_RING    32
+
+typedef struct {
+    uint16_t log_id;
+    uint8_t log_type;
+    const char *rat;
+    const char *layer;
+    const char *direction;
+    size_t last_len;
+    uint8_t last_data[SIG_ZLOG_MAX];
+} SigSource;
+
+typedef struct {
+    uint8_t parts[6][SIG_ZLOG_MAX];
+    size_t part_len[6];
+    uint8_t joined[SIG_JOIN_MAX];
+    uint32_t pci;
+    uint32_t arfcn;
+    uint32_t pdu_id;
+    uint32_t version;
+} SigAssembler;
+
+typedef struct {
+    uint16_t log_id;
+    uint16_t rlen;
+    uint64_t qxdm_ts;
+    uint32_t fnv32;
+} SigDedupEntry;
+
+typedef struct {
+    const char *rat;
+    const char *layer;
+    const char *direction;
+    const char *channel;
+    const char *name;
+    const uint8_t *payload;
+    size_t payload_len;
+    uint32_t version;
+    uint32_t arfcn;
+    uint32_t pci;
+    uint32_t pdu_id;
+    int segment_id;
+    bool emit;
+} SigParsed;
+
+static uint16_t sig_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t sig_fnv1a32(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static void sig_json_escape_str(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (s) {
+        for (; *s; s++) {
+            unsigned char c = (unsigned char)*s;
+            if (c == '"' || c == '\\') {
+                fputc('\\', fp);
+                fputc((int)c, fp);
+            } else if (c == '\n') {
+                fputs("\\n", fp);
+            } else if (c == '\r') {
+                fputs("\\r", fp);
+            } else if (c == '\t') {
+                fputs("\\t", fp);
+            } else if (c < 0x20) {
+                fprintf(fp, "\\u%04x", (unsigned)c);
+            } else {
+                fputc((int)c, fp);
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
+static void sig_hex_json(FILE *fp, const uint8_t *p, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    fputc('"', fp);
+    for (size_t i = 0; i < n; i++) {
+        fputc(hex[p[i] >> 4], fp);
+        fputc(hex[p[i] & 0x0f], fp);
+    }
+    fputc('"', fp);
+}
+
+static const char *sig_nr_channel(uint32_t ver, uint32_t pdu) {
+    bool modern = (ver == 0x14 || ver == 0x17 || ver == 0x18 || ver == 0x1a || ver == 0x1c);
+    if (pdu == 1) return "BCCH_BCH";
+    if (pdu == 2) return "BCCH_DL_SCH";
+    if (pdu == 3) return "DL_CCCH";
+    if (pdu == 4) return "DL_DCCH";
+    if (modern && pdu == 5) return "MCCH";
+    if ((!modern && pdu == 5) || (modern && pdu == 6)) return "PCCH";
+    if ((!modern && pdu == 6) || (modern && pdu == 7)) return "UL_CCCH";
+    if ((!modern && pdu == 7) || (modern && pdu == 8)) return "UL_CCCH1";
+    if ((!modern && pdu == 8) || (modern && (pdu == 9 || (ver == 0x1c && pdu == 10)))) return "UL_DCCH";
+    if ((ver == 0x14 || ver == 0x17 || ver == 0x18) && pdu == 10) return "RRC_RECONF";
+    if ((ver == 0x14 || ver == 0x17 || ver == 0x18) && pdu == 11) return "RRC_RECONF_COMPLETE";
+    if ((ver == 0x1a || ver == 0x1c) && pdu == 11) return "RRC_RECONF";
+    if ((ver == 0x1a || ver == 0x1c) && pdu == 12) return "RRC_RECONF_COMPLETE";
+    if (!modern && pdu == 9) return "RRC_RECONF";
+    if (!modern && pdu == 10) return "RRC_RECONF_COMPLETE";
+    if (pdu == 36) return "RADIO_BEARER_CONFIG";
+    return NULL;
+}
+
+static const char *sig_lte_channel(uint32_t ver, uint32_t pdu) {
+    if (ver == 9 || ver == 12) {
+        static const char *const m[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            "BCCH_BCH", "BCCH_DL_SCH", "MCCH", "PCCH", "DL_CCCH", "DL_DCCH", "UL_CCCH", "UL_DCCH" };
+        return pdu < sizeof(m) / sizeof(m[0]) ? m[pdu] : NULL;
+    }
+    if (ver == 19 || ver == 26 || ver == 27 || ver == 29 || ver == 30 || ver == 31) {
+        switch (pdu) {
+            case 1: return "BCCH_BCH"; case 3: return "BCCH_DL_SCH";
+            case 6: return "MCCH"; case 7: return "PCCH";
+            case 8: return "DL_CCCH"; case 9: return "DL_DCCH";
+            case 10: return "UL_CCCH"; case 11: return "UL_DCCH";
+            case 45: return "BCCH_BCH_NB"; case 46: return "BCCH_DL_SCH_NB";
+            case 47: return "PCCH_NB"; case 48: return "DL_CCCH_NB";
+            case 49: return "DL_DCCH_NB"; case 50: return "UL_CCCH_NB";
+            case 52: return "UL_DCCH_NB";
+        }
+        return NULL;
+    }
+    if (ver == 14 || ver == 15 || ver == 16 || ver == 20 || ver == 24 || ver == 25) {
+        switch (pdu) {
+            case 1: return "BCCH_BCH"; case 2: return "BCCH_DL_SCH";
+            case 4: return "MCCH"; case 5: return "PCCH";
+            case 6: return "DL_CCCH"; case 7: return "DL_DCCH";
+            case 8: return "UL_CCCH"; case 9: return "UL_DCCH";
+        }
+        if (ver == 20 || ver == 24 || ver == 25) {
+            switch (pdu) {
+                case 54: return "BCCH_BCH_NB"; case 55: return "BCCH_DL_SCH_NB";
+                case 56: return "PCCH_NB"; case 57: return "DL_CCCH_NB";
+                case 58: return "DL_DCCH_NB"; case 59: return "UL_CCCH_NB";
+                case 61: return "UL_DCCH_NB";
+            }
+        }
+        return NULL;
+    }
+    if (ver == 2 || ver == 3 || ver == 4 || ver == 6 || ver == 7 || ver == 8 || ver == 13 || ver == 22) {
+        static const char *const m[] = { NULL, "BCCH_BCH", "BCCH_DL_SCH", "MCCH", "PCCH",
+            "DL_CCCH", "DL_DCCH", "UL_CCCH", "UL_DCCH" };
+        return pdu < sizeof(m) / sizeof(m[0]) ? m[pdu] : NULL;
+    }
+    return NULL;
+}
+
+static const char *sig_rrc_name(const char *rat, const char *channel) {
+    if (!channel) return "RRC OTA";
+    if (strstr(channel, "PCCH")) return "paging";
+    if (strstr(channel, "BCCH_BCH")) return strcmp(rat, "NR") == 0 ? "masterInformationBlock" : "mib";
+    if (strstr(channel, "BCCH_DL_SCH")) return "systemInformation";
+    if (strcmp(channel, "RRC_RECONF") == 0) return "rrcReconfiguration";
+    if (strcmp(channel, "RRC_RECONF_COMPLETE") == 0) return "rrcReconfigurationComplete";
+    if (strcmp(channel, "RADIO_BEARER_CONFIG") == 0) return "nr-RadioBearerConfig";
+    return channel;
+}
+
+static bool sig_channel_uplink(const char *channel) {
+    return channel && (strncmp(channel, "UL_", 3) == 0 || strcmp(channel, "RRC_RECONF_COMPLETE") == 0);
+}
+
+static bool sig_store_segment(SigAssembler *a, const SigParsed *p) {
+    if (p->segment_id < 1 || p->segment_id > 6 || p->payload_len > SIG_ZLOG_MAX) return false;
+    if (p->segment_id == 1 || a->pci != p->pci || a->arfcn != p->arfcn ||
+        a->pdu_id != p->pdu_id || a->version != p->version) {
+        memset(a->part_len, 0, sizeof(a->part_len));
+        a->pci = p->pci;
+        a->arfcn = p->arfcn;
+        a->pdu_id = p->pdu_id;
+        a->version = p->version;
+    }
+    memcpy(a->parts[p->segment_id - 1], p->payload, p->payload_len);
+    a->part_len[p->segment_id - 1] = p->payload_len;
+    return true;
+}
+
+static void sig_join_segments(SigAssembler *a, SigParsed *p) {
+    if (a->pci != p->pci || a->arfcn != p->arfcn ||
+        a->pdu_id != p->pdu_id || a->version != p->version) {
+        memset(a->part_len, 0, sizeof(a->part_len));
+        return;
+    }
+    size_t total = p->payload_len;
+    for (int i = 0; i < 6; i++) total += a->part_len[i];
+    if (total > p->payload_len && total <= SIG_JOIN_MAX) {
+        size_t pos = 0;
+        for (int i = 0; i < 6; i++) {
+            if (!a->part_len[i]) continue;
+            memcpy(a->joined + pos, a->parts[i], a->part_len[i]);
+            pos += a->part_len[i];
+        }
+        memcpy(a->joined + pos, p->payload, p->payload_len);
+        p->payload = a->joined;
+        p->payload_len = total;
+    }
+    memset(a->part_len, 0, sizeof(a->part_len));
+}
+
+static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_len,
+                          SigAssembler *assembler, SigParsed *p) {
+    p->rat = src->rat;
+    p->layer = "RRC";
+    p->payload = raw;
+    p->payload_len = raw_len;
+    p->channel = "RAW";
+    p->name = "RRC OTA (raw)";
+    p->segment_id = -1;
+    if (raw_len < 16) return;
+    const uint8_t *b = raw + 12;
+    size_t blen = raw_len - 12;
+    size_t off = 0;
+
+    if (src->log_id == 0xB821) {
+        if (blen < 4) return;
+        p->version = get_le32(b);
+        if (p->version == 0x09) off = 24;
+        else if (p->version == 0x0c || p->version == 0x0e) off = 23;
+        else if (p->version == 0x11) off = 31;
+        else if (p->version == 0x13 || p->version == 0x14 || p->version == 0x19) off = 32;
+        else if (p->version == 0x17 || p->version == 0x18 || p->version == 0x1a || p->version == 0x1c) off = 35;
+        else return;
+        if (blen < off) return;
+        p->pci = sig_le16(b + 7);
+        if (p->version >= 0x11) {
+            p->arfcn = get_le32(b + 17);
+            p->pdu_id = b[24];
+        } else if (p->version == 0x0c || p->version == 0x0e) {
+            p->arfcn = get_le32(b + 9);
+            p->pdu_id = b[16];
+        } else {
+            p->arfcn = get_le32(b + 9);
+            p->pdu_id = b[15];
+        }
+        size_t len_off = (p->version >= 0x11) ? 29 : ((p->version == 0x0c || p->version == 0x0e) ? 21 : 20);
+        uint16_t declared = sig_le16(b + len_off);
+        p->segment_id = (off == 35) ? b[34] : 0;
+        p->payload = b + off;
+        p->payload_len = blen - off;
+        if (declared <= p->payload_len) p->payload_len = declared;
+        p->channel = sig_nr_channel(p->version, p->pdu_id);
+    } else {
+        p->version = b[0];
+        if (p->version >= 30) off = 24;
+        else if (p->version >= 25) off = 21;
+        else if (p->version >= 8) off = 19;
+        else if (p->version >= 5) off = 17;
+        else off = 13;
+        if (blen < off) return;
+        if (p->version >= 25) {
+            p->pci = sig_le16(b + 6);
+            p->arfcn = get_le32(b + 8);
+            p->pdu_id = b[14];
+            p->segment_id = p->version >= 30 ? b[23] : 0;
+        } else {
+            p->pci = sig_le16(b + 4);
+            p->arfcn = p->version >= 8 ? get_le32(b + 6) : sig_le16(b + 6);
+            p->pdu_id = p->version >= 8 ? b[12] : b[10];
+            p->segment_id = 0;
+        }
+        size_t len_off = p->version >= 25 ? 19 : (p->version >= 8 ? 17 : (p->version >= 5 ? 15 : 11));
+        uint16_t declared = sig_le16(b + len_off);
+        p->payload = b + off;
+        p->payload_len = blen - off;
+        if (declared <= p->payload_len) p->payload_len = declared;
+        p->channel = sig_lte_channel(p->version, p->pdu_id);
+    }
+
+    if (!p->channel) {
+        p->channel = "UNKNOWN";
+        p->name = "RRC OTA (unsupported PDU/version)";
+        p->direction = "unknown";
+    } else {
+        p->name = sig_rrc_name(p->rat, p->channel);
+        p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
+    }
+    if (p->segment_id >= 1 && p->segment_id <= 6) {
+        if (sig_store_segment(assembler, p)) p->emit = false;
+    } else if (p->segment_id == 7) {
+        sig_join_segments(assembler, p);
+    }
+}
+
+static const char *sig_5gsm_direction(uint8_t mt) {
+    switch (mt) {
+        case 0xc1:
+        case 0xc6:
+        case 0xc9:
+        case 0xcc:
+        case 0xcd:
+        case 0xd1:
+        case 0xd4:
+            return "uplink";
+        case 0xc2:
+        case 0xc3:
+        case 0xc5:
+        case 0xc7:
+        case 0xca:
+        case 0xcb:
+        case 0xd2:
+        case 0xd3:
+            return "downlink";
+        default:
+            return NULL;
+    }
+}
+
+static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_len, SigParsed *p) {
+    p->rat = src->rat;
+    p->layer = "NAS";
+    p->direction = src->direction;
+    p->channel = src->layer;
+    p->name = src->layer;
+    p->payload = raw;
+    p->payload_len = raw_len;
+    p->segment_id = -1;
+    if (raw_len < 16) return;
+    const uint8_t *b = raw + 12;
+    size_t blen = raw_len - 12;
+    size_t off = strcmp(src->rat, "NR") == 0 ? 7 : 4;
+    if (blen < off) return;
+    p->version = strcmp(src->rat, "NR") == 0 ? get_le32(b) : b[0];
+    p->payload = b + off;
+    p->payload_len = blen - off;
+    if (strcmp(src->layer, "5GSM") == 0) {
+        if (p->payload_len < 4 || p->payload[0] != 0x2e) return;
+        uint8_t mt = p->payload[3];
+        p->pdu_id = mt;
+        switch (mt) {
+            case 0xc1: p->name = "PDU session establishment request"; break;
+            case 0xc2: p->name = "PDU session establishment accept"; break;
+            case 0xc3: p->name = "PDU session establishment reject"; break;
+            case 0xc5: p->name = "PDU session authentication command"; break;
+            case 0xc6: p->name = "PDU session authentication complete"; break;
+            case 0xc7: p->name = "PDU session authentication result"; break;
+            case 0xc9: p->name = "PDU session modification request"; break;
+            case 0xca: p->name = "PDU session modification reject"; break;
+            case 0xcb: p->name = "PDU session modification command"; break;
+            case 0xcc: p->name = "PDU session modification complete"; break;
+            case 0xcd: p->name = "PDU session modification command reject"; break;
+            case 0xd1: p->name = "PDU session release request"; break;
+            case 0xd2: p->name = "PDU session release reject"; break;
+            case 0xd3: p->name = "PDU session release command"; break;
+            case 0xd4: p->name = "PDU session release complete"; break;
+            case 0xd6: p->name = "5GSM status"; break;
+            default: p->name = "5GSM message"; break;
+        }
+        if (strcmp(p->direction, "unknown") == 0) {
+            const char *direction = sig_5gsm_direction(mt);
+            if (direction) p->direction = direction;
+        }
+        return;
+    }
+    if (strcmp(src->layer, "5GMM") == 0) {
+        if (p->payload_len < 2 || p->payload[0] != 0x7e) return;
+        if ((p->payload[1] & 0x0f) != 0) {
+            p->name = "Security protected 5GS NAS message";
+            return;
+        }
+        if (p->payload_len < 3) return;
+        uint8_t mt = p->payload[2];
+        p->pdu_id = mt;
+        switch (mt) {
+            case 0x41: p->name = "Registration request"; break;
+            case 0x42: p->name = "Registration accept"; break;
+            case 0x43: p->name = "Registration complete"; break;
+            case 0x44: p->name = "Registration reject"; break;
+            case 0x45: p->name = "Deregistration request from UE"; break;
+            case 0x46: p->name = "Deregistration accept to UE"; break;
+            case 0x47: p->name = "Deregistration request to UE"; break;
+            case 0x48: p->name = "Deregistration accept from UE"; break;
+            case 0x4c: p->name = "Service request"; break;
+            case 0x4d: p->name = "Service reject"; break;
+            case 0x4e: p->name = "Service accept"; break;
+            case 0x4f: p->name = "Control plane service request"; break;
+            case 0x54: p->name = "Configuration update command"; break;
+            case 0x55: p->name = "Configuration update complete"; break;
+            case 0x56: p->name = "Authentication request"; break;
+            case 0x57: p->name = "Authentication response"; break;
+            case 0x58: p->name = "Authentication reject"; break;
+            case 0x59: p->name = "Authentication failure"; break;
+            case 0x5a: p->name = "Authentication result"; break;
+            case 0x5b: p->name = "Identity request"; break;
+            case 0x5c: p->name = "Identity response"; break;
+            case 0x5d: p->name = "Security mode command"; break;
+            case 0x5e: p->name = "Security mode complete"; break;
+            case 0x5f: p->name = "Security mode reject"; break;
+            case 0x64: p->name = "5GMM status"; break;
+            case 0x65: p->name = "Notification"; break;
+            case 0x66: p->name = "Notification response"; break;
+            case 0x67: p->name = "UL NAS transport"; break;
+            case 0x68: p->name = "DL NAS transport"; break;
+            default: p->name = "5GMM message"; break;
+        }
+    } else if (strcmp(src->layer, "EMM") == 0) {
+        if (p->payload_len < 1 || (p->payload[0] & 0x0f) != 7) return;
+        if ((p->payload[0] >> 4) == 12) {
+            if (p->payload_len >= 4) p->name = "Service request";
+            return;
+        }
+        if ((p->payload[0] >> 4) != 0) {
+            p->name = "Security protected EMM NAS message";
+            return;
+        }
+        if (p->payload_len < 2) return;
+        p->pdu_id = p->payload[1];
+        switch (p->pdu_id) {
+            case 0x41: p->name = "Attach request"; break;
+            case 0x42: p->name = "Attach accept"; break;
+            case 0x43: p->name = "Attach complete"; break;
+            case 0x45: p->name = "Detach request"; break;
+            case 0x48: p->name = "Tracking area update request"; break;
+            case 0x49: p->name = "Tracking area update accept"; break;
+            case 0x4c: p->name = "Extended service request"; break;
+            default: p->name = "EMM message"; break;
+        }
+    } else {
+        if (p->payload_len < 3 || (p->payload[0] & 0x0f) != 2) return;
+        p->pdu_id = p->payload[2];
+        switch (p->pdu_id) {
+            case 0xc1: p->name = "Activate default EPS bearer context request"; break;
+            case 0xc2: p->name = "Activate default EPS bearer context accept"; break;
+            case 0xd0: p->name = "PDN connectivity request"; break;
+            default: p->name = "ESM message"; break;
+        }
+    }
+}
+
+static void sig_write_status(const char *path, bool running, time_t started, int duration,
+                             unsigned count, unsigned fragments, unsigned errors,
+                             unsigned long long raw_bytes, const char *reason) {
+    char tmp[280];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    time_t now = time(NULL);
+    long elapsed = started > 0 ? (long)(now - started) : 0;
+    if (elapsed < 0) elapsed = 0;
+    long remaining = duration > 0 ? (long)duration - elapsed : 0;
+    if (remaining < 0) remaining = 0;
+    fprintf(fp, "{\"ok\":true,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
+                "\"updated_ts\":%lld,\"duration_sec\":%d,\"remaining_sec\":%ld,"
+                "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"raw_bytes\":%llu,\"reason\":",
+            running ? "true" : "false", (int)getpid(), (long long)started, (long long)now,
+            duration, remaining, count, fragments, errors, raw_bytes);
+    sig_json_escape_str(fp, reason ? reason : "");
+    fprintf(fp, "}\n");
+    fclose(fp);
+    rename(tmp, path);
+}
+
+static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
+                          uint16_t log_id, uint8_t log_type, uint8_t *resp) {
+    uint8_t req[0x408];
+    memset(req, 0, sizeof(req));
+    memset(resp, 0, 0x40c);
+    uint32_t subcmd = 0x13, buflen = 0x400, rlen = 0;
+    memcpy(req + 0, &subcmd, 4);
+    memcpy(req + 4, &buflen, 4);
+    memcpy(req + 8, &log_id, 2);
+    req[10] = log_type;
+    int rc = fn_send(cli, 0x000D, req, sizeof(req), resp, 0x40c, 1000);
+    uint16_t qres = 0;
+    memcpy(&qres, resp + 0x404, 2);
+    memcpy(&rlen, resp + 4, 4);
+    if (rc != 0 || (qres == 0 && rlen > SIG_ZLOG_MAX)) return -1;
+    if (qres != 0 || rlen == 0) return 0;
+    return (int)rlen;
+}
+
+static SigSource *sig_actual_source(SigSource *sources, size_t nsrc, uint16_t log_id, uint8_t log_type) {
+    uint8_t effective_type = (log_id == 0xB800 || log_id == 0xB0E2) ? log_type : 0;
+    for (size_t i = 0; i < nsrc; i++) {
+        if (sources[i].log_id == log_id && sources[i].log_type == effective_type)
+            return &sources[i];
+    }
+    return NULL;
+}
+
+static void sig_prime_source(SigSource *src, const uint8_t *raw, size_t raw_len) {
+    if (!src || !raw || raw_len == 0 || raw_len > SIG_ZLOG_MAX) return;
+    memcpy(src->last_data, raw, raw_len);
+    src->last_len = raw_len;
+}
+
+static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
+                           uint16_t log_id, uint64_t qxdm_ts, const uint8_t *raw, size_t rlen) {
+    uint32_t fnv = sig_fnv1a32(raw, rlen);
+    for (size_t i = 0; i < SIG_DEDUP_RING; i++) {
+        if (ring[i].log_id == log_id && ring[i].rlen == (uint16_t)rlen &&
+            ring[i].qxdm_ts == qxdm_ts && ring[i].fnv32 == fnv)
+            return true;
+    }
+    ring[*ring_pos].log_id = log_id;
+    ring[*ring_pos].rlen = (uint16_t)rlen;
+    ring[*ring_pos].qxdm_ts = qxdm_ts;
+    ring[*ring_pos].fnv32 = fnv;
+    *ring_pos = (*ring_pos + 1) % SIG_DEDUP_RING;
+    return false;
+}
+
+static bool sig_status_is_running(const char *status_json) {
+    if (!status_json || !status_json[0]) return false;
+    FILE *sf = fopen(status_json, "r");
+    if (!sf) return false;
+    char sbuf[512] = {0};
+    size_t n = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+    fclose(sf);
+    if (n == 0) return false;
+    sbuf[n] = '\0';
+    return strstr(sbuf, "\"running\":true") != NULL || strstr(sbuf, "\"running\": true") != NULL;
+}
+
+static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
+                                int duration_sec, int max_records) {
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    setsid();
+    for (int fd = 3; fd < 64; fd++) close(fd);
+    g_stop = 0;
+    if (duration_sec < 0) duration_sec = 0;
+    if (duration_sec > 86400) duration_sec = 86400;
+    if (max_records <= 0 || max_records > 20000) max_records = SIG_DEFAULT_LIMIT;
+
+    int lock_fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
+        printf("{\"ok\":false,\"error\":\"signaling_capture_already_running\"}\n");
+        return 1;
+    }
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        bool locked = false;
+        if ((errno == EWOULDBLOCK || errno == EAGAIN) && !sig_status_is_running(status_json)) {
+            for (int r = 0; r < 16; r++) {
+                usleep(50000);
+                if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+                    locked = true;
+                    break;
+                }
+                if ((errno != EWOULDBLOCK && errno != EAGAIN) || sig_status_is_running(status_json))
+                    break;
+            }
+        }
+        if (!locked) {
+            close(lock_fd);
+            printf("{\"ok\":false,\"error\":\"signaling_capture_already_running\"}\n");
+            return 1;
+        }
+    }
+
+    static SigSource sources[] = {
+        { 0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0} },
+        { 0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0} },
+        { 0xB801, 0, "NR",  "5GSM", "uplink",   0, {0} },
+        { 0xB800, 0, "NR",  "5GSM", "unknown",  0, {0} },
+        { 0xB800, 1, "NR",  "5GSM", "unknown",  0, {0} },
+        { 0xB800, 2, "NR",  "5GSM", "unknown",  0, {0} },
+        { 0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0} },
+        { 0xB0EC, 0, "LTE", "EMM",  "downlink", 0, {0} },
+        { 0xB0E3, 0, "LTE", "ESM",  "uplink",   0, {0} },
+        { 0xB0E2, 0, "LTE", "ESM",  "downlink", 0, {0} },
+        { 0xB0E2, 5, "LTE", "ESM",  "downlink", 0, {0} },
+        { 0xB821, 0, "NR",  "RRC",  "unknown",  0, {0} },
+        { 0xB0C0, 0, "LTE", "RRC",  "unknown",  0, {0} }
+    };
+    const size_t nsrc = sizeof(sources) / sizeof(sources[0]);
+    for (size_t i = 0; i < nsrc; i++) {
+        sources[i].last_len = 0;
+        memset(sources[i].last_data, 0, sizeof(sources[i].last_data));
+    }
+
+    /* Distinct (log_id, log_type) queries: ZTE log_type=0 reads the single global
+     * latest slot regardless of log_id, so 2 global probes + typed slots capture
+     * every transition while cutting redundant QRTR QMI round-trips by >70%. */
+    static const struct { uint16_t id; uint8_t type; } poll_queries[] = {
+        { 0xB80B, 0 },
+        { 0xB800, 1 },
+        { 0xB800, 2 },
+        { 0xB0E2, 5 },
+        { 0xB821, 0 }
+    };
+    const size_t nqueries = sizeof(poll_queries) / sizeof(poll_queries[0]);
+
+    uint16_t arm_ids[16];
+    size_t arm_count = 0;
+    for (size_t i = 0; i < nsrc; i++) {
+        bool seen = false;
+        for (size_t j = 0; j < arm_count; j++) if (arm_ids[j] == sources[i].log_id) seen = true;
+        if (!seen && arm_count < sizeof(arm_ids) / sizeof(arm_ids[0])) arm_ids[arm_count++] = sources[i].log_id;
+    }
+
+    void *cci = NULL, *svc = NULL;
+    qmi_client_type notif = NULL, cli = NULL;
+    qmi_client_send_msg_sync_fn fn_send = NULL;
+    qmi_client_release_fn fn_rel = NULL;
+    char err[256] = {0};
+    time_t started = time(NULL);
+    if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
+                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel,
+                         err, sizeof(err)) != 0) {
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, err);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
+        return 1;
+    }
+    sig_write_status(status_json, true, started, duration_sec, 0, 0, 0, 0, "starting");
+    if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) {
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "zlog_arm_failed");
+        fn_rel(cli); if (notif) fn_rel(notif);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"zlog_arm_failed\"}\n");
+        return 1;
+    }
+
+    SigDedupEntry dedup_ring[SIG_DEDUP_RING];
+    size_t dedup_pos = 0;
+    memset(dedup_ring, 0, sizeof(dedup_ring));
+
+    /* Prime distinct query slots before opening output so stale pre-Start blobs are ignored. */
+    for (size_t i = 0; i < nqueries; i++) {
+        uint8_t resp[0x40c];
+        int n = sig_fetch_zlog(cli, fn_send, poll_queries[i].id, poll_queries[i].type, resp);
+        if (n < 12) continue;
+        const uint8_t *raw = resp + 8;
+        uint16_t aid = sig_le16(raw + 2);
+        uint64_t qts = 0;
+        memcpy(&qts, raw + 4, 8);
+        sig_dedup_seen(dedup_ring, &dedup_pos, aid, qts, raw, (size_t)n);
+        SigSource *actual = sig_actual_source(sources, nsrc, aid, poll_queries[i].type);
+        if (actual) sig_prime_source(actual, raw, (size_t)n);
+    }
+
+    FILE *out = fopen(out_jsonl, "w");
+    if (!out) {
+        zte_arm_zlog_switch_cli(cli, fn_send);
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "output_open_failed");
+        fn_rel(cli); if (notif) fn_rel(notif);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"output_open_failed\"}\n");
+        return 1;
+    }
+    setvbuf(out, NULL, _IOLBF, 0);
+
+    static SigAssembler nr_assembler, lte_assembler;
+    memset(&nr_assembler, 0, sizeof(nr_assembler));
+    memset(&lte_assembler, 0, sizeof(lte_assembler));
+    unsigned count = 0, fragments = 0, errors = 0;
+    unsigned long long raw_bytes = 0;
+    const char *reason = "completed";
+    uint64_t started_mono = monotonic_ms();
+    uint64_t last_status = 0, last_rearm = started_mono;
+    sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
+
+    while (!g_stop) {
+        uint64_t now_mono = monotonic_ms();
+        if (duration_sec > 0 && now_mono - started_mono >= (uint64_t)duration_sec * 1000ULL) {
+            reason = "duration";
+            break;
+        }
+        /* In continuous capture mode (duration_sec == 0), auto-stop if all UI clients
+         * have been closed for > 180 seconds so unplugged s2idle deep sleep is preserved. */
+        if (duration_sec == 0 && now_mono - started_mono >= 30000ULL) {
+            struct stat ast;
+            time_t now_s = time(NULL);
+            if (stat(SIG_CLIENT_ACTIVE, &ast) == 0 && now_s > ast.st_mtime && (now_s - ast.st_mtime) > 180) {
+                reason = "idle_client_timeout";
+                break;
+            }
+        }
+        if (now_mono - last_rearm >= 5000ULL) {
+            if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) errors++;
+            last_rearm = now_mono;
+        }
+
+        bool fresh = false;
+        for (size_t i = 0; i < nqueries && !g_stop; i++) {
+            uint8_t resp[0x40c];
+            int fetched = sig_fetch_zlog(cli, fn_send, poll_queries[i].id, poll_queries[i].type, resp);
+            if (fetched < 0) { errors++; continue; }
+            if (fetched < 12) continue;
+            size_t rlen = (size_t)fetched;
+            const uint8_t *raw = resp + 8;
+            uint16_t actual_id = sig_le16(raw + 2);
+            SigSource *src = sig_actual_source(sources, nsrc, actual_id, poll_queries[i].type);
+            if (!src) continue;
+            if (src->last_len == rlen && memcmp(src->last_data, raw, rlen) == 0) continue;
+            sig_prime_source(src, raw, rlen);
+
+            uint64_t qxdm_ts = 0;
+            memcpy(&qxdm_ts, raw + 4, 8);
+            if (sig_dedup_seen(dedup_ring, &dedup_pos, actual_id, qxdm_ts, raw, rlen)) continue;
+
+            fresh = true;
+            raw_bytes += rlen;
+
+            SigParsed p;
+            memset(&p, 0, sizeof(p));
+            p.emit = true;
+            if (src->log_id == 0xB821 || src->log_id == 0xB0C0) {
+                sig_parse_rrc(src, raw, rlen, src->log_id == 0xB821 ? &nr_assembler : &lte_assembler, &p);
+            } else {
+                sig_parse_nas(src, raw, rlen, &p);
+            }
+            if (!p.emit) { fragments++; continue; }
+            if (!p.rat) p.rat = src->rat;
+            if (!p.layer) p.layer = src->layer;
+            if (!p.direction) p.direction = src->direction;
+            if (!p.channel) p.channel = src->layer;
+            if (!p.name) p.name = src->layer;
+            if (!p.payload) { p.payload = raw; p.payload_len = rlen; }
+
+            struct timespec rt;
+            clock_gettime(CLOCK_REALTIME, &rt);
+            uint64_t ts_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
+            count++;
+            fprintf(out, "{\"seq\":%u,\"ts_ms\":%llu,\"qxdm_ts\":\"%016llx\","
+                         "\"log_id\":\"%04X\",\"log_type\":%u,\"rat\":\"%s\",\"layer\":\"%s\","
+                         "\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"%s\","
+                         "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
+                         "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
+                    count, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
+                    src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
+                    p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
+            sig_hex_json(out, p.payload, p.payload_len);
+            fprintf(out, ",\"raw_hex\":");
+            sig_hex_json(out, raw, rlen);
+            fprintf(out, "}\n");
+            fflush(out);
+            if ((int)count >= max_records) {
+                reason = "record_limit";
+                g_stop = 1;
+            }
+        }
+        if (monotonic_ms() - last_status >= 1000ULL) {
+            sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
+            last_status = monotonic_ms();
+        }
+        if (!g_stop) usleep(fresh ? 5000 : 40000);
+    }
+    if (g_stop && strcmp(reason, "record_limit") != 0) reason = "stopped";
+    fclose(out);
+    zte_arm_zlog_switch_cli(cli, fn_send);
+    sig_write_status(status_json, false, started, duration_sec, count, fragments, errors, raw_bytes, reason);
+    fn_rel(cli);
+    if (notif) fn_rel(notif);
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+    printf("{\"ok\":true,\"count\":%u,\"reason\":\"%s\"}\n", count, reason);
+    return 0;
+}
+
 /* -------------------- 8. Onboard FM11NT082C / NTAG I2C NFC Wi-Fi Tap-to-Connect -------------------- */
 
 #include <sys/ioctl.h>
@@ -3562,7 +4480,7 @@ static int cmd_nfc_set(bool enable, const char *ssid, const char *enc, const cha
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|nfc-set> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
@@ -3571,7 +4489,8 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "arm-ambr") == 0) {
         return cmd_arm_ambr();
     } else if (strcmp(cmd, "ca-info") == 0) {
-        return cmd_ca_info();
+        bool dump_raw = (argc >= 3 && strcmp(argv[2], "--raw") == 0);
+        return cmd_ca_info(dump_raw);
     } else if (strcmp(cmd, "lock-lte") == 0 && argc >= 4) {
         return cmd_cell_lock_lte(true, (uint16_t)strtoul(argv[2], NULL, 10), (uint32_t)strtoul(argv[3], NULL, 10));
     } else if (strcmp(cmd, "unlock-lte") == 0) {
@@ -3597,6 +4516,8 @@ int main(int argc, char **argv) {
         return cmd_nv_tool("nv-write", (uint16_t)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0));
     } else if (strcmp(cmd, "stream-neighbors") == 0 && argc >= 5) {
         return cmd_stream_neighbors(argv[2], argv[3], atoi(argv[4]));
+    } else if (strcmp(cmd, "stream-signaling") == 0 && argc >= 6) {
+        return cmd_stream_signaling(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     } else if (strcmp(cmd, "nfc-set") == 0 && argc >= 3) {
         bool en = (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "true") == 0);
         const char *ssid = (argc >= 4) ? argv[3] : "ZTE_U60Pro";

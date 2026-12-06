@@ -86,7 +86,7 @@ return baseclass.extend({
 					'class': 'cbi-button',
 					'href': L.url('admin/modem/neighbors'),
 					'style': 'text-decoration:none;'
-				}, [ '邻区信号监测' ]),
+				}, [ '邻区信号与信令' ]),
 				E('a', {
 					'class': 'cbi-button',
 					'href': L.url('admin/network/u60wifi'),

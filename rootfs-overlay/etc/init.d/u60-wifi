@@ -36,9 +36,10 @@ start_service() {
 
 stop_service() {
 	for c in /proc/[0-9]*/cmdline; do
-		if grep -qaE "/proc/1/root/usr/sbin/(hostapd|wpa_supplicant)" "$c" 2>/dev/null; then
+		if grep -qaE "/var/run/hostapd-u60/|/proc/1/root/usr/sbin/(hostapd|wpa_supplicant)|/usr/sbin/(hostapd|wpa_supplicant)" "$c" 2>/dev/null; then
 			p="${c%/cmdline}"
-			kill "${p#/proc/}" 2>/dev/null || :
+			pid="${p#/proc/}"
+			[ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || :
 		fi
 	done
 	rm -f /var/run/hostapd/wlan0 /var/run/hostapd/wlan2 /var/run/wpa_supplicant/wlan0 2>/dev/null || :

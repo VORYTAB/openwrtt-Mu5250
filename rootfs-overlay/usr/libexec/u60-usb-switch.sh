@@ -11,6 +11,7 @@
 
 LOG_FILE="/tmp/usb.log"
 USB_LOCK="/dev/.u60-usb-bind.lock"
+USB_FLOCK="/dev/.u60-usb-bind.flock"
 G1="/sys/kernel/config/usb_gadget/g1"
 SYMLINK_F1="$G1/configs/c.1/f1"
 
@@ -54,8 +55,13 @@ quiesce_usb_netdevs() {
 # keep USB Gadget UDC unbound so VBUS power delivery runs cleanly with USB network paused.
 if [ -f /tmp/.u60-offmode-charger ] || [ -f /proc/1/root/tmp/.u60-offmode-charger ] || \
    [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ]; then
+	exec 9>"$USB_FLOCK"
+	flock -n 9 || exit 0
+	echo "$$" > "$USB_LOCK"
+	trap 'rm -f "$USB_LOCK"' EXIT INT TERM
 	quiesce_usb_netdevs
 	echo "" > "$G1/UDC" 2>/dev/null || :
+	rm -f "$USB_LOCK"
 	exit 0
 fi
 
@@ -185,7 +191,12 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 				udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
 				udc_setting="$(cat "$G1/UDC" 2>/dev/null || :)"
 				if [ -z "$udc_setting" ] && [ -n "$udcname" ]; then
+					exec 9>"$USB_FLOCK"
+					flock -n 9 || exit 0
+					echo "$$" > "$USB_LOCK"
+					trap 'rm -f "$USB_LOCK"' EXIT INT TERM
 					echo "$udcname" > "$G1/UDC" 2>/dev/null || :
+					rm -f "$USB_LOCK"
 				fi
 				enslave_usb_netdevs
 				exit 0
@@ -194,7 +205,12 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 			udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
 			udc_setting="$(cat "$G1/UDC" 2>/dev/null || :)"
 			if [ -z "$udc_setting" ] && [ -n "$udcname" ]; then
+				exec 9>"$USB_FLOCK"
+				flock -n 9 || exit 0
+				echo "$$" > "$USB_LOCK"
+				trap 'rm -f "$USB_LOCK"' EXIT INT TERM
 				echo "$udcname" > "$G1/UDC" 2>/dev/null || :
+				rm -f "$USB_LOCK"
 			fi
 			enslave_usb_netdevs
 			exit 0
@@ -239,6 +255,9 @@ if is_openwrt_active; then
 		esac
 	fi
 fi
+
+exec 9>"$USB_FLOCK"
+flock -n 9 || exit 0
 
 in_progress="$(cat "$USB_LOCK" 2>/dev/null || cat /tmp/usb_bind_in_progress 2>/dev/null || :)"
 if [ -n "$in_progress" ] && [ "$in_progress" != "$$" ]; then
@@ -306,7 +325,7 @@ echo 500 > configs/c.1/MaxPower 2>/dev/null || :
 
 if [ "${from_adb:-y}" = "n" ] && [ -x /etc/launch_adbd ]; then
 	pkill adbd 2>/dev/null || :
-	/etc/launch_adbd start >/dev/null 2>&1 || :
+	/etc/launch_adbd start 9>&- >/dev/null 2>&1 || :
 	sleep 1
 fi
 

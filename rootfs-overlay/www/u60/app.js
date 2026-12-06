@@ -7,12 +7,31 @@
 
   let token = localStorage.getItem('u60_token') || '';
   let curTab = 'home';
-  let cellSub = 'nbr';   // nbr | lock | imei
+  let cellSub = 'sig';   // sig | nbr | lock | imei (default shows live signaling analysis)
   let hubSub = 'voice';  // voice | sms | oc
   let nbrStreaming = true;
   let nbrFilter = 'all'; // all | inter | intra
   let nbrHoldUntil = 0;
   let nbrSweepOptimisticUntil = 0;
+  let sigStatus = null;
+  let sigItems = [];
+  let sigDur = '60';
+  let sigLim = '2000';
+  let sigFltRat = 'all';
+  let sigFltLayer = 'all';
+  let sigFltDir = 'all';
+  let sigQuery = '';
+  let sigBusy = false;
+  let sigDetailBusy = false;
+  let sigDetailReqId = 0;
+  let sigPollBusy = false;
+  let sigForceQueued = false;
+  let sigWarmBusy = false;
+  let sigEpoch = 0;
+  let sigWarmed = false;
+  let sigHoldUntil = 0;
+  let lastSigHash = '';
+  let nbrPollBusy = false;
   let state = null;
   let nbrData = null;
   let ocData = null;
@@ -26,13 +45,32 @@
   let smsDraftBody = '';
   let smsReplyDrafts = {};
   let smsListScrollTop = 0;
+  let smsPendingReload = false;
   let lastPolledSmsUnread = -1;
   let lastPolledSmsCount = -1;
   let lastPolledSmsTime = '';
   let voiceData = null;
+  let voiceDataTs = 0;
+  let stateVoiceTs = 0;
+  let initialVoiceFetched = false;
+  let voiceAudioStartingPromise = null;
+  let voiceAudioSessionId = 0;
   let dialInput = '';
   let showSipPass = false;
   let delays = {};
+  let modePrefOptimistic = null;
+  let modePrefOptimisticUntil = 0;
+  let cellLockOptimistic = null;
+  let cellLockOptimisticUntil = 0;
+  let bandsResetOptimisticUntil = 0;
+  let simSlotOptimistic = null;
+  let simSlotOptimisticUntil = 0;
+  let revChgOptimistic = null;
+  let revChgOptimisticUntil = 0;
+  let chgSuspOptimistic = null;
+  let chgSuspOptimisticUntil = 0;
+  let screenOptimistic = null;
+  let screenOptimisticUntil = 0;
 
   // ---------- BROWSER WEBAUDIO <-> WSS 8kHz VOICE ENGINE ----------
   const voiceAudio = {
@@ -136,15 +174,8 @@
     return '待机就绪';
   }
 
-  function stopWebVoiceAudio(silent) {
-    voiceAudio.active = false;
-    voiceAudio.sawInCall = false;
+  function cleanupVoiceUplink() {
     voiceAudio.micReady = false;
-    voiceAudio.spkReady = false;
-    if (voiceAudio.pingTimer) {
-      clearInterval(voiceAudio.pingTimer);
-      voiceAudio.pingTimer = null;
-    }
     if (voiceAudio.trackReader) {
       const tr = voiceAudio.trackReader;
       voiceAudio.trackReader = null;
@@ -166,10 +197,39 @@
       try { voiceAudio.srcNode.disconnect(); } catch (e) {}
       voiceAudio.srcNode = null;
     }
+    if (voiceAudio.mediaRecorder) {
+      const mr = voiceAudio.mediaRecorder;
+      voiceAudio.mediaRecorder = null;
+      mr.ondataavailable = null;
+      try { if (mr.state !== 'inactive') mr.stop(); } catch (e) {}
+    }
     if (voiceAudio.micStream) {
       try { voiceAudio.micStream.getTracks().forEach(t => t.stop()); } catch (e) {}
       voiceAudio.micStream = null;
     }
+    if (voiceAudio.ulCtx) {
+      const uctx = voiceAudio.ulCtx;
+      voiceAudio.ulCtx = null;
+      try { uctx.close(); } catch (e) {}
+    }
+    if (voiceAudio.workletUrl) {
+      try { URL.revokeObjectURL(voiceAudio.workletUrl); } catch (e) {}
+      voiceAudio.workletUrl = null;
+    }
+    voiceAudio.ulPos = 0;
+    voiceAudio.posFrac = 0;
+  }
+
+  function stopWebVoiceAudio(silent) {
+    voiceAudioSessionId++;
+    voiceAudio.active = false;
+    voiceAudio.sawInCall = false;
+    voiceAudio.spkReady = false;
+    if (voiceAudio.pingTimer) {
+      clearInterval(voiceAudio.pingTimer);
+      voiceAudio.pingTimer = null;
+    }
+    cleanupVoiceUplink();
     if (voiceAudio.dlWriter) {
       const dw = voiceAudio.dlWriter;
       voiceAudio.dlWriter = null;
@@ -179,12 +239,6 @@
       const dg = voiceAudio.dlGen;
       voiceAudio.dlGen = null;
       try { dg.stop(); } catch (e) {}
-    }
-    if (voiceAudio.mediaRecorder) {
-      const mr = voiceAudio.mediaRecorder;
-      voiceAudio.mediaRecorder = null;
-      mr.ondataavailable = null;
-      try { if (mr.state !== 'inactive') mr.stop(); } catch (e) {}
     }
     if (voiceAudio.dlAudioEl) {
       const da = voiceAudio.dlAudioEl;
@@ -203,22 +257,11 @@
         ws.close();
       } catch (e) {}
     }
-    if (voiceAudio.ulCtx) {
-      const uctx = voiceAudio.ulCtx;
-      voiceAudio.ulCtx = null;
-      try { uctx.close(); } catch (e) {}
-    }
     if (voiceAudio.ctx) {
       const ctx = voiceAudio.ctx;
       voiceAudio.ctx = null;
       try { ctx.close(); } catch (e) {}
     }
-    if (voiceAudio.workletUrl) {
-      try { URL.revokeObjectURL(voiceAudio.workletUrl); } catch (e) {}
-      voiceAudio.workletUrl = null;
-    }
-    voiceAudio.ulPos = 0;
-    voiceAudio.posFrac = 0;
     if (!silent && curTab === 'hub' && hubSub === 'voice') renderHub();
     updateCallFloat();
   }
@@ -611,125 +654,145 @@
     });
   }
 
-  async function startWebVoiceAudio() {
-    if (voiceAudio.active && voiceAudio.ws && voiceAudio.ws.readyState <= 1 && voiceAudio.micReady) return true;
-    if (!window.isSecureContext) {
-      toast('浏览器音频需要 HTTPS 安全上下文，请点上方「切换至 HTTPS」按钮', true);
-      return false;
+  function startWebVoiceAudio() {
+    if (voiceAudio.active && voiceAudio.ws && voiceAudio.ws.readyState <= 1 && voiceAudio.micReady) {
+      return Promise.resolve(true);
     }
-    try {
-      if (!voiceData || !voiceData.ws_token) {
-        voiceData = await api('voice_status').catch(() => voiceData || {});
+    if (voiceAudioStartingPromise) return voiceAudioStartingPromise;
+    voiceAudioStartingPromise = (async () => {
+      if (!window.isSecureContext) {
+        toast('浏览器音频需要 HTTPS 安全上下文，请点上方「切换至 HTTPS」按钮', true);
+        return false;
       }
-      const wsTok = (voiceData && voiceData.ws_token) || token || '';
-      const cleanWin = getCleanMediaRealm();
-
-      // 1. Connect WebSocket + Speaker Downlink immediately
-      if (!voiceAudio.ws || voiceAudio.ws.readyState > 1) {
-        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsHost = (location.hostname === 'localhost' || location.hostname === '[::1]') ? '127.0.0.1' : location.hostname;
-        const hostPort = location.protocol === 'https:' ? location.host : (wsHost + ':8443');
-        const wsUrl = `${proto}//${hostPort}/ws-voice?token=${encodeURIComponent(wsTok)}`;
-        const ws = new window.WebSocket(wsUrl);
-        ws.binaryType = 'arraybuffer';
-
-        const curSt = (voiceData && voiceData.call_state) || (state && state.voice && state.voice.call_state) || 'idle';
-        voiceAudio.ws = ws;
-        voiceAudio.active = true;
-        voiceAudio.sawInCall = ['incoming', 'dialing', 'alerting', 'active', 'holding'].includes(curSt);
-        voiceAudio.nextPlayTime = 0;
-        voiceAudio.ulPos = 0;
-        voiceAudio.posFrac = 0;
-
-        if (voiceAudio.pingTimer) clearInterval(voiceAudio.pingTimer);
-        voiceAudio.pingTimer = setInterval(() => {
-          if (voiceAudio.ws && voiceAudio.ws.readyState === 1) {
-            try { voiceAudio.ws.send('{"ping":1}'); } catch (e) {}
-          }
-        }, 25000);
-
-        const onAppBinaryPcm = (ab) => {
-          if (!ab || typeof ab.byteLength !== 'number' || ab.byteLength < 2) return;
-          playAppDownlinkPcm16(new Int16Array(ab));
-        };
-
-        ws.onmessage = (ev) => {
-          if (typeof ev.data === 'string') {
-            try {
-              const j = JSON.parse(ev.data);
-              if (j && j.ok && j.call_state) {
-                if (['incoming', 'dialing', 'alerting', 'active', 'holding', 'ending'].includes(j.call_state)) {
-                  voiceAudio.sawInCall = true;
-                }
-                voiceData = Object.assign({}, voiceData || {}, j);
-                if (state) state.voice = Object.assign({}, state.voice || {}, j);
-                patchVoiceLive(getMergedVoice());
-                updateCallFloat();
-              }
-            } catch (e) {}
-            return;
-          }
-          if (ev.data && typeof ev.data.arrayBuffer === 'function') {
-            ev.data.arrayBuffer().then(onAppBinaryPcm).catch(() => {});
-            return;
-          }
-          onAppBinaryPcm(ev.data);
-        };
-
-        ws.onclose = () => {
-          if (voiceAudio.active) stopWebVoiceAudio(false);
-        };
-        ws.onerror = () => {
-          toast('网页语音通道连接异常', true);
-        };
-
-        await initAppDownlink();
-      }
-
-      // 2. Acquire Microphone + 8 kHz Uplink independently
-      voiceAudio.ulFrames = 0;
-      const stream = await acquireAppMicStream();
-      voiceAudio.micStream = stream;
-
+      const mySession = ++voiceAudioSessionId;
       try {
-        await tryAppRealmWebAudioCapture(cleanWin, stream);
-      } catch (e1) {
-        try {
-          await tryAppRealmWebAudioCapture(window, stream);
-        } catch (e2) {
-          await tryAppWebmRecorderCapture(stream);
+        if (!voiceData || !voiceData.ws_token) {
+          const vr = await api('voice_status').catch(() => null);
+          if (vr) applyFreshVoiceData(vr);
         }
-      }
+        if (mySession !== voiceAudioSessionId) return false;
+        const wsTok = (voiceData && voiceData.ws_token) || token || '';
+        const cleanWin = getCleanMediaRealm();
 
-      try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re) {}
-      try { updateCallFloat(); } catch (ue) {}
-      return true;
-    } catch (err) {
-      console.error('[u60-voice-app] mic error:', err);
-      if (voiceAudio.ulFrames > 0 || voiceAudio.micReady) {
-        voiceAudio.micReady = true;
-        try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re2) {}
-        try { updateCallFloat(); } catch (ue2) {}
+        // 1. Connect WebSocket + Speaker Downlink immediately
+        if (!voiceAudio.ws || voiceAudio.ws.readyState > 1) {
+          const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const wsHost = (location.hostname === 'localhost' || location.hostname === '[::1]') ? '127.0.0.1' : location.hostname;
+          const hostPort = location.protocol === 'https:' ? location.host : (wsHost + ':8443');
+          const wsUrl = `${proto}//${hostPort}/ws-voice?token=${encodeURIComponent(wsTok)}`;
+          const ws = new window.WebSocket(wsUrl);
+          ws.binaryType = 'arraybuffer';
+
+          const curSt = (voiceData && voiceData.call_state) || (state && state.voice && state.voice.call_state) || 'idle';
+          voiceAudio.ws = ws;
+          voiceAudio.active = true;
+          voiceAudio.sawInCall = ['incoming', 'dialing', 'alerting', 'active', 'holding'].includes(curSt);
+          voiceAudio.nextPlayTime = 0;
+          voiceAudio.ulPos = 0;
+          voiceAudio.posFrac = 0;
+
+          if (voiceAudio.pingTimer) clearInterval(voiceAudio.pingTimer);
+          voiceAudio.pingTimer = setInterval(() => {
+            if (voiceAudio.ws && voiceAudio.ws.readyState === 1) {
+              try { voiceAudio.ws.send('{"ping":1}'); } catch (e) {}
+            }
+          }, 25000);
+
+          const onAppBinaryPcm = (ab) => {
+            if (!ab || typeof ab.byteLength !== 'number' || ab.byteLength < 2) return;
+            playAppDownlinkPcm16(new Int16Array(ab));
+          };
+
+          ws.onmessage = (ev) => {
+            if (typeof ev.data === 'string') {
+              try {
+                const j = JSON.parse(ev.data);
+                if (j && j.ok && j.call_state) {
+                  if (['incoming', 'dialing', 'alerting', 'active', 'holding', 'ending'].includes(j.call_state)) {
+                    voiceAudio.sawInCall = true;
+                  }
+                  applyFreshVoiceData(j);
+                  patchVoiceLive(getMergedVoice());
+                  updateCallFloat();
+                  updateHubBadgesLive();
+                }
+              } catch (e) {}
+              return;
+            }
+            if (ev.data && typeof ev.data.arrayBuffer === 'function') {
+              ev.data.arrayBuffer().then(onAppBinaryPcm).catch(() => {});
+              return;
+            }
+            onAppBinaryPcm(ev.data);
+          };
+
+          ws.onclose = () => {
+            if (voiceAudio.active) stopWebVoiceAudio(false);
+          };
+          ws.onerror = () => {
+            toast('网页语音通道连接异常', true);
+          };
+
+          await initAppDownlink();
+        }
+
+        if (mySession !== voiceAudioSessionId) return false;
+
+        // 2. Clean up any pre-existing mic/uplink state before opening Microphone + 8 kHz Uplink
+        cleanupVoiceUplink();
+        voiceAudio.ulFrames = 0;
+        const stream = await acquireAppMicStream();
+        if (mySession !== voiceAudioSessionId) {
+          try { stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+          return false;
+        }
+        voiceAudio.micStream = stream;
+
+        try {
+          await tryAppRealmWebAudioCapture(cleanWin, stream);
+        } catch (e1) {
+          try {
+            await tryAppRealmWebAudioCapture(window, stream);
+          } catch (e2) {
+            await tryAppWebmRecorderCapture(stream);
+          }
+        }
+
+        try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re) {}
+        try { updateCallFloat(); } catch (ue) {}
         return true;
+      } catch (err) {
+        console.error('[u60-voice-app] mic error:', err);
+        if (mySession !== voiceAudioSessionId) return false;
+        if (voiceAudio.ulFrames > 0 || voiceAudio.micReady) {
+          voiceAudio.micReady = true;
+          try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re2) {}
+          try { updateCallFloat(); } catch (ue2) {}
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 380));
+        if (mySession !== voiceAudioSessionId) return false;
+        if (voiceAudio.ulFrames > 0 || voiceAudio.micReady) {
+          voiceAudio.micReady = true;
+          try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re3) {}
+          try { updateCallFloat(); } catch (ue3) {}
+          return true;
+        }
+        voiceAudio.micReady = false;
+        if (voiceAudio.spkReady) {
+          try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re4) {}
+          try { updateCallFloat(); } catch (ue4) {}
+          toast('麦克风未就绪，已保持扬声器收听连接', true);
+          return true;
+        }
+        stopWebVoiceAudio(true);
+        toast('无法启用麦克风：' + ((err && err.message) || '权限被拒绝'), true);
+        return false;
       }
-      await new Promise((r) => setTimeout(r, 380));
-      if (voiceAudio.ulFrames > 0 || voiceAudio.micReady) {
-        voiceAudio.micReady = true;
-        try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re3) {}
-        try { updateCallFloat(); } catch (ue3) {}
-        return true;
-      }
-      voiceAudio.micReady = false;
-      if (voiceAudio.spkReady) {
-        try { if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub(); } catch (re4) {}
-        try { updateCallFloat(); } catch (ue4) {}
-        toast('麦克风未就绪，已保持扬声器收听连接', true);
-        return true;
-      }
-      stopWebVoiceAudio(true);
-      toast('无法启用麦克风：' + ((err && err.message) || '权限被拒绝'), true);
-      return false;
-    }
+    })().finally(() => {
+      voiceAudioStartingPromise = null;
+    });
+    return voiceAudioStartingPromise;
   }
 
   function esc(s) {
@@ -780,15 +843,77 @@
     }
   }
 
+  async function copyText(str) {
+    const text = String(str == null ? '' : str);
+    if (!text) return false;
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (e) {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none;font-size:16px;';
+    document.body.appendChild(ta);
+    let ok = false;
+    try {
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = !!document.execCommand('copy');
+    } catch (e) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  function isLoginModalOpen() {
+    const lm = document.getElementById('login-modal');
+    return !!(lm && !lm.classList.contains('hidden'));
+  }
+
+  function isMainViewInputFocused() {
+    const main = document.getElementById('main-view');
+    const ae = document.activeElement;
+    if (!main || !ae || !main.contains(ae)) return false;
+    const tag = (ae.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = (ae.type || 'text').toLowerCase();
+      return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range'].includes(t);
+    }
+    return false;
+  }
+
+  function applyFreshVoiceData(r) {
+    if (!r || typeof r !== 'object' || r.ok === false) return;
+    voiceData = Object.assign({}, voiceData || {}, r);
+    const hasVoiceFields = (
+      r.call_state != null || r.voicemails != null || r.history != null ||
+      r.vm_unread != null || r.sip_user != null || r.muted != null || r.enabled != null
+    );
+    if (hasVoiceFields) {
+      voiceDataTs = Date.now();
+      if (state) {
+        state.voice = Object.assign({}, state.voice || {}, r);
+      }
+    }
+  }
+
   const READ_ONLY_ACTIONS = new Set([
     'status', 'neighbors', 'sms_list', 'bark_status', 'wifi_status',
     'wifi_qr', 'wifi_scan', 'oc_proxies', 'theme_list', 'traffic_get',
-    'speedtest_get', 'ip_check', 'voice_status'
+    'speedtest_get', 'ip_check', 'voice_status',
+    'sig_status', 'sig_list', 'sig_detail', 'sig_export'
   ]);
 
   async function api(action, body) {
+    const reqToken = token;
     const headers = { 'Accept': 'application/json', 'X-U60-API': '1' };
-    if (token) headers['Authorization'] = 'Bearer ' + token;
+    if (reqToken) headers['Authorization'] = 'Bearer ' + reqToken;
     let opts;
     if (body || !READ_ONLY_ACTIONS.has(action)) {
       headers['Content-Type'] = 'application/json';
@@ -799,7 +924,9 @@
     const r = await fetch(API + '?action=' + encodeURIComponent(action), opts);
     const j = await r.json().catch(() => ({}));
     if (r.status === 401 || j.auth_required) {
-      document.getElementById('login-modal').classList.remove('hidden');
+      if (token === reqToken) {
+        document.getElementById('login-modal').classList.remove('hidden');
+      }
       throw new Error('AUTH');
     }
     return j;
@@ -833,6 +960,173 @@
   }
 
   // ---------- TAB 1: HOME ----------
+  function sigStatusCls(metric, rawVal) {
+    if (rawVal === null || rawVal === undefined || rawVal === '' || rawVal === '-') return 'unknown';
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return 'unknown';
+    if (metric === 'rsrp') {
+      if (v === 0 || v <= -140) return 'unknown';
+      if (v >= -85) return 'excellent';
+      if (v >= -95) return 'good';
+      if (v >= -105) return 'fair';
+      return 'poor';
+    }
+    if (metric === 'rsrq') {
+      if (v === 0 || v <= -43) return 'unknown';
+      if (v >= -8) return 'excellent';
+      if (v >= -11) return 'good';
+      if (v >= -15) return 'fair';
+      return 'poor';
+    }
+    if (metric === 'sinr') {
+      if (v <= -23) return 'unknown';
+      if (v >= 20) return 'excellent';
+      if (v >= 13) return 'good';
+      if (v > 0) return 'fair';
+      return 'poor';
+    }
+    if (v === 0 || v <= -120) return 'unknown';
+    if (v >= -65) return 'excellent';
+    if (v >= -75) return 'good';
+    if (v >= -85) return 'fair';
+    return 'poor';
+  }
+
+  function fmtCaBand(rawBand, rat) {
+    if (!rawBand || rawBand === '--' || rawBand === '-') return '-';
+    const s = String(rawBand).trim();
+    if (!s) return '-';
+    if (/^[nNbB]\d+/.test(s)) return s.toUpperCase();
+    if (/^\d+$/.test(s)) return ((String(rat || '').toLowerCase() === 'lte') ? 'B' : 'N') + s;
+    return s.toUpperCase();
+  }
+
+  function fmtCaSig(metric, val) {
+    if (val === null || val === undefined || val === '' || val === '-') return '-';
+    const n = Number(val);
+    if (!Number.isFinite(n)) return '-';
+    if (metric === 'rsrp' && (n === 0 || n <= -140)) return '-';
+    if (metric === 'rsrq' && (n === 0 || n <= -43)) return '-';
+    if (metric === 'sinr' && n <= -23) return '-';
+    if (metric === 'rssi' && (n === 0 || n <= -120)) return '-';
+    const rounded = Math.round(n * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
+
+  function fmtPowerW(val) {
+    if (val === null || val === undefined || val === '') return '-- W';
+    const n = Number(val);
+    return Number.isFinite(n) ? (n.toFixed(1) + ' W') : '-- W';
+  }
+
+  function buildCarrierCardData(st) {
+    const m = (st && st.modem) || {};
+    const w = (st && st.wan) || {};
+    const air = !!(st && st.airplane_mode);
+    const dataOn = !(st && st.data_enabled === false);
+    const reg = !air && !!m.registered;
+    const ratRaw = String(m.rat || '5G');
+    const is4gOnly = !air && /^4G/i.test(ratRaw);
+    const title = air ? '载波信息' : (is4gOnly ? '4G 载波信息' : '5G 载波信息');
+    const freqTh = is4gOnly ? '信道' : '频点';
+
+    const hasV4 = !air && !!(w.ipv4 && w.ipv4 !== '--' && w.ipv4 !== '0');
+    const hasV6 = !air && !!(w.ipv6 && w.ipv6 !== '--' && w.ipv6 !== '0');
+    let connText = '未连接';
+    let connCls = 'danger';
+    if (hasV4 && hasV6) {
+      connText = 'IPv4/IPv6';
+      connCls = 'success';
+    } else if (hasV4) {
+      connText = 'IPv4';
+      connCls = 'success';
+    } else if (hasV6) {
+      connText = 'IPv6';
+      connCls = 'success';
+    } else if (reg && dataOn) {
+      connText = '连接中';
+      connCls = 'warn';
+    }
+
+    const rawList = (!air && Array.isArray(m.carriers)) ? m.carriers.slice() : [];
+    // When on 5G NSA (EN-DC), place primary 5G NR leg or primary carrier consistently and fill fallback PCC if needed
+    if (reg && rawList.length === 0 && (m.band || m.arfcn || m.pci)) {
+      rawList.push({
+        rat: is4gOnly ? 'lte' : '5gnr',
+        band: (m.band && m.band !== '--') ? String(m.band).split('+')[0] : '',
+        arfcn: m.arfcn || 0,
+        pci: m.pci || 0,
+        bandwidth_mhz: m.bandwidth_mhz || 0,
+        rsrp: m.rsrp,
+        rsrq: m.rsrq,
+        sinr: m.sinr,
+        rssi: m.rssi
+      });
+    }
+
+    const bandNames = rawList
+      .map(c => fmtCaBand(c && c.band, c && c.rat))
+      .filter(b => b && b !== '-');
+    let tagText = '未注册';
+    let tagCls = 'muted-tag';
+    if (air) {
+      tagText = '飞行模式';
+      tagCls = 'warn';
+    } else if (reg || bandNames.length > 0) {
+      const headRat = is4gOnly
+        ? (rawList.length >= 2 ? '4G+' : '4G')
+        : ratRaw;
+      tagText = bandNames.length ? `${headRat} (${bandNames.join(', ')})` : headRat;
+      tagCls = 'success';
+    }
+
+    const minRows = 3; // PCC + SCC0 + SCC1 (ZTE U60 Pro 3CC)
+    const totalRows = Math.max(minRows, rawList.length);
+    const rowsHtml = [];
+    for (let i = 0; i < totalRows; i++) {
+      const role = i === 0 ? 'PCC' : ('SCC' + (i - 1));
+      const c = (!air && rawList[i]) ? rawList[i] : null;
+      const isPcc = (i === 0 && reg);
+      const pciVal = c && c.pci ? String(c.pci) : (isPcc && m.pci != null && m.pci !== 0 ? String(m.pci) : '-');
+      const bandVal = c ? fmtCaBand(c.band, c.rat) : (isPcc ? fmtCaBand((m.band || '').split('+')[0], is4gOnly ? 'lte' : '5gnr') : '-');
+      const arfcnNum = c && c.arfcn ? c.arfcn : (isPcc && m.arfcn ? m.arfcn : 0);
+      const arfcnVal = arfcnNum ? String(arfcnNum) : '-';
+      const bwNum = c && c.bandwidth_mhz ? c.bandwidth_mhz : (isPcc && rawList.length <= 1 && m.bandwidth_mhz ? m.bandwidth_mhz : 0);
+      const bwHtml = bwNum ? (esc(String(bwNum)) + 'M<span class="ca-bw-hz">hz</span>') : '-';
+
+      const rawRsrp = (c && c.rsrp != null) ? c.rsrp : (isPcc ? m.rsrp : null);
+      const rawRsrq = (c && c.rsrq != null) ? c.rsrq : (isPcc ? m.rsrq : null);
+      const rawSinr = (c && c.sinr != null) ? c.sinr : (isPcc ? m.sinr : null);
+      const rawRssi = (c && c.rssi != null) ? c.rssi : (isPcc ? m.rssi : null);
+
+      const sRsrp = fmtCaSig('rsrp', rawRsrp);
+      const sRsrq = fmtCaSig('rsrq', rawRsrq);
+      const sSinr = fmtCaSig('sinr', rawSinr);
+      const sRssi = fmtCaSig('rssi', rawRssi);
+
+      const cRsrp = sRsrp === '-' ? 'unknown' : sigStatusCls('rsrp', rawRsrp);
+      const cRsrq = sRsrq === '-' ? 'unknown' : sigStatusCls('rsrq', rawRsrq);
+      const cSinr = sSinr === '-' ? 'unknown' : sigStatusCls('sinr', rawSinr);
+      const cRssi = sRssi === '-' ? 'unknown' : sigStatusCls('rssi', rawRssi);
+
+      rowsHtml.push(`
+        <tr>
+          <td>${role}</td>
+          <td>${esc(pciVal)}</td>
+          <td>${esc(bandVal)}</td>
+          <td>${esc(arfcnVal)}</td>
+          <td>${bwHtml}</td>
+          <td class="sig-val ${cRsrp}">${esc(sRsrp)}</td>
+          <td class="sig-val ${cRsrq}">${esc(sRsrq)}</td>
+          <td class="sig-val ${cSinr}">${esc(sSinr)}</td>
+          <td class="sig-val ${cRssi}">${esc(sRssi)}</td>
+        </tr>
+      `);
+    }
+
+    return { title, freqTh, tagText, tagCls, connText, connCls, tbodyHtml: rowsHtml.join('') };
+  }
+
   function renderHome() {
     const st = state || {};
     const m = st.modem || {};
@@ -844,20 +1138,13 @@
     const r2 = (wf.radios && wf.radios['2g']) || {};
     const r5 = (wf.radios && wf.radios['5g']) || {};
     const r6 = (wf.radios && wf.radios['6g']) || {};
-    const rsrp = Number(m.rsrp != null ? m.rsrp : -110);
-    const sinr = Number(m.sinr != null ? m.sinr : 0);
-    const rsrq = Number(m.rsrq != null ? m.rsrq : -14);
-    const rssi = Number(m.rssi != null ? m.rssi : -80);
 
     const wfTags = [];
     if (r2.active) wfTags.push('2.4G');
     if (r5.active) wfTags.push('5G');
     if (r6.active) wfTags.push('6G·320MHz');
     const wiredCli = (wf.clients || []).find(c => c && c.wired);
-
-    const caChips = (m.carriers || []).map((c, idx) =>
-      `<span class="badge ${idx === 0 ? 'b-purp' : 'b-blue'}">${idx === 0 ? 'PCC' : 'SCC' + idx} ${esc(c.band)} (${c.bandwidth_mhz || '--'} MHz · ${c.arfcn})</span>`
-    ).join(' ');
+    const caView = buildCarrierCardData(st);
 
     const air = !!st.airplane_mode;
 
@@ -866,9 +1153,9 @@
         <div class="row-between">
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <span class="badge ${air ? 'b-amber' : 'b-green'}" id="hm-rat">${air ? '飞行模式' : esc(m.rat || '5G')}</span>
-            ${(!air && m.roaming) ? '<span class="badge b-amber">R</span>' : ''}
+            <span class="badge b-amber" id="hm-roam" style="${(!air && m.roaming) ? '' : 'display:none;'}">R</span>
             <span class="badge b-blue" id="hm-band">${air ? '射频已关' : (esc(m.band || '--') + ' · ' + (m.bandwidth_mhz || 0) + ' MHz')}</span>
-            ${(cl.nr_locked || cl.lte_locked) ? '<span class="badge b-amber">小区锁定</span>' : ''}
+            <span class="badge b-amber" id="hm-lock" style="${(cl.nr_locked || cl.lte_locked) ? '' : 'display:none;'}">小区锁定</span>
           </div>
           <span class="muted" id="hm-pci">${air ? 'PCI -- · ARFCN --' : `PCI ${m.pci ?? '--'} · ARFCN ${m.arfcn ?? '--'}`}</span>
         </div>
@@ -901,34 +1188,46 @@
         </div>
       </section>
 
-      <section class="card">
-        <div class="row-between" style="margin-bottom:8px;">
-          <h3 class="sec-title" style="margin:0;">射频信号与载波聚合</h3>
-          <button class="icon-btn" id="hm-refresh-btn">同步基带</button>
-        </div>
-        <div class="grid-2" id="hm-gauges">
-          <div class="mini-stat">
-            <div class="mini-lbl">RSRP 接收功率</div>
-            <div class="mini-val" id="hm-rsrp">${air ? '--' : (m.rsrp ?? '--')} <small>dBm</small></div>
-            <div class="bar-track"><div class="bar-fill" id="hm-rsrp-bar" style="width:${air ? 0 : pct(rsrp,-125,-65)}%;background:#10b981;"></div></div>
+      <section class="card ca-card">
+        <div class="ca-card-hdr">
+          <div class="ca-hdr-left">
+            <svg viewBox="0 0 24 24" class="ca-hdr-ic" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>
+            <h3 class="sec-title" style="margin:0;" id="hm-ca-title">${esc(caView.title)}</h3>
           </div>
-          <div class="mini-stat">
-            <div class="mini-lbl">SINR 信噪比</div>
-            <div class="mini-val" id="hm-sinr">${air ? '--' : (m.sinr ?? '--')} <small>dB</small></div>
-            <div class="bar-track"><div class="bar-fill" id="hm-sinr-bar" style="width:${air ? 0 : pct(sinr,-5,30)}%;background:#38bdf8;"></div></div>
-          </div>
-          <div class="mini-stat">
-            <div class="mini-lbl">RSRQ 接收质量</div>
-            <div class="mini-val" id="hm-rsrq">${air ? '--' : (m.rsrq ?? '--')} <small>dB</small></div>
-            <div class="bar-track"><div class="bar-fill" style="width:${air ? 0 : pct(rsrq,-20,-3)}%;background:#818cf8;"></div></div>
-          </div>
-          <div class="mini-stat">
-            <div class="mini-lbl">RSSI 接收强度</div>
-            <div class="mini-val" id="hm-rssi">${air ? '--' : (m.rssi ?? '--')} <small>dBm</small></div>
-            <div class="bar-track"><div class="bar-fill" style="width:${air ? 0 : pct(rssi,-110,-50)}%;background:#a855f7;"></div></div>
+          <div class="ca-hdr-right">
+            <span class="ca-tag ${caView.tagCls}" id="hm-ca-tag">${esc(caView.tagText)}</span>
+            <span class="ca-tag conn-status ${caView.connCls}" id="hm-ca-conn">${esc(caView.connText)}</span>
           </div>
         </div>
-        ${(!air && caChips) ? `<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">${caChips}</div>` : ''}
+        <div class="ca-table-wrap">
+          <table class="u60-ca-table">
+            <colgroup>
+              <col class="col-role">
+              <col class="col-pci">
+              <col class="col-band">
+              <col class="col-freq">
+              <col class="col-bw">
+              <col class="col-rsrp">
+              <col class="col-rsrq">
+              <col class="col-sinr">
+              <col class="col-rssi">
+            </colgroup>
+            <thead>
+              <tr>
+                <th></th>
+                <th>PCI</th>
+                <th>频段</th>
+                <th id="hm-ca-freq-th">${esc(caView.freqTh)}</th>
+                <th>带宽</th>
+                <th>RSRP</th>
+                <th>RSRQ</th>
+                <th>SINR</th>
+                <th>RSSI</th>
+              </tr>
+            </thead>
+            <tbody id="hm-ca-tbody">${caView.tbodyHtml}</tbody>
+          </table>
+        </div>
       </section>
 
       <section class="card">
@@ -936,43 +1235,48 @@
         <div class="grid-3">
           <div class="mini-stat">
             <div class="mini-lbl">Wi-Fi 7</div>
-            <div class="mini-val" style="font-size:14px;">${wfTags.length ? wfTags.join(' + ') : '已关闭'}</div>
-            <div class="muted">终端 ${(wf.clients || []).length} 台 · ${esc(wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US'))}</div>
+            <div class="mini-val" style="font-size:14px;" id="hm-wf-val">${wfTags.length ? wfTags.join(' + ') : '已关闭'}</div>
+            <div class="muted" id="hm-wf-sub">终端 ${(wf.clients || []).length} 台 · ${esc(wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US'))}</div>
           </div>
           <div class="mini-stat">
             <div class="mini-lbl">OpenClash</div>
-            <div class="mini-val" style="font-size:14px;color:${prx.running ? '#34d399' : '#94a3b8'};">${prx.running ? '运行中' : '未运行'}</div>
-            <div class="muted">${esc((prx.mode || 'rule').toUpperCase())} 模式</div>
+            <div class="mini-val" style="font-size:14px;color:${prx.running ? '#34d399' : '#94a3b8'};" id="hm-oc-val">${prx.running ? '运行中' : '未运行'}</div>
+            <div class="muted" id="hm-oc-sub">${esc((prx.mode || 'rule').toUpperCase())} 模式</div>
           </div>
           <div class="mini-stat">
-            <div class="mini-lbl">电源 / 温度</div>
-            <div class="mini-val" style="font-size:14px;">${p.battery_pct ?? '--'}% · ${p.power_w ?? 0} W</div>
-            <div class="muted">${p.temp_cpu_c ?? '--'}°C / 基带 ${p.temp_mdm_c ?? '--'}°C</div>
+            <div class="mini-lbl">功耗 / 温度</div>
+            <div class="mini-val" style="font-size:14px;" id="hm-pwr-val">${fmtPowerW(p.power_w)}</div>
+            <div class="muted pwr-temps" id="hm-pwr-sub"><span id="hm-pwr-mdm">基带 ${p.temp_mdm_c ?? '--'}°C</span><span id="hm-pwr-bat">电池 ${p.temp_bat_c ?? '--'}°C</span></div>
           </div>
         </div>
       </section>
     `;
-
-    const refBtn = document.getElementById('hm-refresh-btn');
-    if (refBtn) {
-      refBtn.onclick = async () => {
-        toast('正在同步基带参数...');
-        await api('status');
-        await pollStatus(true);
-        toast('基带参数已更新');
-      };
-    }
   }
 
   function patchHomeLive(st) {
     const m = st.modem || {};
     const w = st.wan || {};
+    const p = st.power || {};
+    const wf = st.wifi || {};
+    const prx = st.proxy || {};
+    const cl = m.cell_lock || {};
     const air = !!st.airplane_mode;
-    const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
-    setTxt('hm-rat', air ? '飞行模式' : (m.rat || '5G'));
+    const setTxt = (id, v) => { const e = document.getElementById(id); if (e && e.textContent !== v) e.textContent = v; };
+
+    const ratEl = document.getElementById('hm-rat');
+    if (ratEl) {
+      ratEl.textContent = air ? '飞行模式' : (m.rat || '5G');
+      ratEl.className = 'badge ' + (air ? 'b-amber' : 'b-green');
+    }
+    const roamEl = document.getElementById('hm-roam');
+    if (roamEl) roamEl.style.display = (!air && m.roaming) ? '' : 'none';
+    const lockEl = document.getElementById('hm-lock');
+    if (lockEl) lockEl.style.display = (cl.nr_locked || cl.lte_locked) ? '' : 'none';
+
     setTxt('hm-band', air ? '射频已关' : ((m.band || '--') + ' · ' + (m.bandwidth_mhz || 0) + ' MHz'));
     setTxt('hm-pci', air ? 'PCI -- · ARFCN --' : ('PCI ' + (m.pci ?? '--') + ' · ARFCN ' + (m.arfcn ?? '--')));
     setTxt('hm-op', air ? '蜂窝射频已关闭' : (m.operator_zh || '搜索网络中'));
+    setTxt('hm-ip', 'WAN: ' + (w.ipv4 || '--') + (w.ipv6 ? ' · IPv6 已连接' : ''));
     setTxt('hm-rx', '↓ ' + fmtBps(w.rx_bps));
     setTxt('hm-tx', '↑ ' + fmtBps(w.tx_bps));
     setTxt('hm-rxb', '累计 ' + fmtBytes(w.rx_bytes));
@@ -980,9 +1284,49 @@
     setTxt('hm-qci', m.qci ? ('5QI / QCI ' + m.qci) : '--');
     setTxt('hm-qci-desc', qciText(m.qci) + (m.dnn ? ' · ' + m.dnn : ''));
     setTxt('hm-ambr', '↓ ' + (m.ambr_dl_mbps || '--') + ' / ↑ ' + (m.ambr_ul_mbps || '--') + ' Mbps');
+
+    // Live 1s update for WebSSH-style Carrier & RF Signal Table
+    const caView = buildCarrierCardData(st);
+    setTxt('hm-ca-title', caView.title);
+    setTxt('hm-ca-freq-th', caView.freqTh);
+    const caTagEl = document.getElementById('hm-ca-tag');
+    if (caTagEl) {
+      caTagEl.textContent = caView.tagText;
+      caTagEl.className = 'ca-tag ' + caView.tagCls;
+    }
+    const caConnEl = document.getElementById('hm-ca-conn');
+    if (caConnEl) {
+      caConnEl.textContent = caView.connText;
+      caConnEl.className = 'ca-tag conn-status ' + caView.connCls;
+    }
+    const caTbody = document.getElementById('hm-ca-tbody');
+    if (caTbody && caTbody.innerHTML !== caView.tbodyHtml) {
+      caTbody.innerHTML = caView.tbodyHtml;
+    }
+
+    // Live update for Wi-Fi / OpenClash / Power & Temp summary
+    const r2 = (wf.radios && wf.radios['2g']) || {};
+    const r5 = (wf.radios && wf.radios['5g']) || {};
+    const r6 = (wf.radios && wf.radios['6g']) || {};
+    const wfTags = [];
+    if (r2.active) wfTags.push('2.4G');
+    if (r5.active) wfTags.push('5G');
+    if (r6.active) wfTags.push('6G·320MHz');
+    const wiredCli = (wf.clients || []).find(c => c && c.wired);
+    setTxt('hm-wf-val', wfTags.length ? wfTags.join(' + ') : '已关闭');
+    setTxt('hm-wf-sub', '终端 ' + (wf.clients || []).length + ' 台 · ' + (wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US')));
+    const ocValEl = document.getElementById('hm-oc-val');
+    if (ocValEl) {
+      ocValEl.textContent = prx.running ? '运行中' : '未运行';
+      ocValEl.style.color = prx.running ? '#34d399' : '#94a3b8';
+    }
+    setTxt('hm-oc-sub', ((prx.mode || 'rule').toUpperCase()) + ' 模式');
+    setTxt('hm-pwr-val', fmtPowerW(p.power_w));
+    setTxt('hm-pwr-mdm', '基带 ' + (p.temp_mdm_c ?? '--') + '°C');
+    setTxt('hm-pwr-bat', '电池 ' + (p.temp_bat_c ?? '--') + '°C');
   }
 
-  // ---------- TAB 2: BASEBAND / NEIGHBORS / LOCKS / IMEI ----------
+  // ---------- TAB 2: SIGNALING / NEIGHBORS / LOCKS / IMEI ----------
   function calcLuhn(s14) {
     let sum = 0;
     for (let i = 0; i < 14; i++) {
@@ -991,6 +1335,353 @@
       sum += d;
     }
     return String((10 - (sum % 10)) % 10);
+  }
+
+  function fmtSigTime(ms) {
+    const d = new Date(Number(ms || 0));
+    if (isNaN(d.getTime()) || Number(ms || 0) <= 0) return '--';
+    return d.toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  }
+
+  function sigReasonLabel(reason) {
+    return ({
+      duration: '已达设定时长',
+      record_limit: '已达记录上限',
+      stopped: '已手动停止',
+      process_exit: '抓取已结束',
+      cleared: '记录已清空',
+      idle_timeout: '解码器休眠',
+      idle_client_timeout: '闲置自动停止'
+    })[reason] || reason || '就绪 · 点击开始抓取';
+  }
+
+  function fmtHexDump(hex) {
+    hex = String(hex || '').replace(/[^0-9a-f]/gi, '');
+    if (!hex) return '无数据';
+    const out = [];
+    for (let off = 0; off < hex.length; off += 32) {
+      const part = hex.slice(off, off + 32);
+      const bytes = [];
+      let asc = '';
+      for (let i = 0; i < part.length; i += 2) {
+        const b = parseInt(part.slice(i, i + 2), 16);
+        bytes.push(part.slice(i, i + 2).toUpperCase());
+        asc += (b >= 32 && b <= 126) ? String.fromCharCode(b) : '.';
+      }
+      out.push(('000000' + (off / 2).toString(16)).slice(-6) + '  ' + bytes.join(' ').padEnd(47, ' ') + '  |' + asc + '|');
+    }
+    return out.join('\n');
+  }
+
+  function buildSigTreeHtml(label, val, depth) {
+    if (val === null || typeof val !== 'object') {
+      return `<li><b style="color:#cbd5e1;">${esc(label)}:</b> <span>${esc(String(val))}</span></li>`;
+    }
+    let title = label;
+    let children = val;
+    if (!Array.isArray(val) && val.name && Array.isArray(val.children)) {
+      title = String(val.name) + (val.value != null && val.value !== '' ? (': ' + val.value) : '');
+      children = val.children;
+    } else if (!Array.isArray(val) && val.choice != null && val.value !== undefined) {
+      title = label + ' · ' + val.choice;
+      children = val.value;
+    }
+    const entries = Array.isArray(children)
+      ? children.map((v, i) => [String(i), v])
+      : (children && typeof children === 'object' ? Object.keys(children).map(k => [k, children[k]]) : []);
+    const inner = entries.length
+      ? entries.map(([k, v]) => buildSigTreeHtml(k, v, depth + 1)).join('')
+      : '<li class="muted">空</li>';
+    return `<li><details ${depth < 2 ? 'open' : ''}><summary>${esc(title)}</summary><ul class="sig-tree-sub">${inner}</ul></details></li>`;
+  }
+
+  function getFilteredSigItems() {
+    const q = sigQuery.toLowerCase().trim();
+    return (sigItems || []).filter(r => {
+      if (sigFltRat !== 'all' && r.rat !== sigFltRat) return false;
+      if (sigFltLayer !== 'all' && r.layer !== sigFltLayer && !(sigFltLayer === 'NAS' && String(r.name || '').includes('NAS（已加密）'))) return false;
+      if (sigFltDir !== 'all' && r.direction !== sigFltDir) return false;
+      if (q) {
+        const hay = [r.name, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }).slice().reverse();
+  }
+
+  function renderSigListHtml() {
+    const list = getFilteredSigItems();
+    if (!list.length) {
+      const hasAny = (sigItems || []).length > 0;
+      const running = !!(sigStatus && sigStatus.running);
+      const msg = hasAny
+        ? '当前筛选条件下暂无匹配信令'
+        : (running
+            ? '正在实时监听 SDX75 空口 RRC / NAS 信令（切换网络制式、开关飞行模式或重拨可立即触发建链信令）...'
+            : '暂无信令记录，选择时长后点「开始抓取」即可实时捕获 4G/5G RRC 与 NAS 信令');
+      return `<div class="muted" style="text-align:center;padding:22px 10px;line-height:1.5;">${esc(msg)}</div>`;
+    }
+    return list.map(r => {
+      const isEnc = String(r.name || '').includes('已加密') || String(r.name || '').includes('Security protected');
+      const dirBadge = r.direction === 'downlink'
+        ? '<span class="badge b-blue">↓ 下行</span>'
+        : (r.direction === 'uplink'
+            ? '<span class="badge b-green">↑ 上行</span>'
+            : `<span class="badge b-gray">${esc(r.direction || '--')}</span>`);
+      const radioMeta = (r.pci || r.arfcn) ? `PCI ${r.pci ?? '--'} · 频点 ${r.arfcn ?? '--'}` : (`Log 0x${r.log_id || '--'}`);
+      return `
+        <div class="sig-item" data-seq="${r.seq}">
+          <div class="row-between">
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+              <span class="badge ${r.rat === 'NR' ? 'b-purp' : 'b-blue'}">${esc(r.rat || '--')}</span>
+              ${dirBadge}
+              <span class="sig-mono" style="color:#cbd5e1;">${esc((r.layer || '--') + ' / ' + (r.channel || '--'))}</span>
+              ${isEnc ? '<span class="badge b-amber">加密头</span>' : ''}
+            </div>
+            <span class="sig-mono muted">${esc(fmtSigTime(r.ts_ms))}</span>
+          </div>
+          <div class="sig-msg-name">${esc(r.name || r.channel || '--')}</div>
+          <div class="row-between muted sig-mono">
+            <span>#${r.seq} · ${esc(radioMeta)}</span>
+            <span>${Number(r.length || 0)} B ›</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function bindSigItemClicks() {
+    document.querySelectorAll('.sig-item[data-seq]').forEach(el => {
+      el.onclick = () => openSigDetailSheet(Number(el.dataset.seq));
+    });
+  }
+
+  async function openSigDetailSheet(seq) {
+    if (!seq || sigDetailBusy) return;
+    sigDetailBusy = true;
+    const reqId = ++sigDetailReqId;
+    const modal = document.getElementById('sheet-modal');
+    const body = document.getElementById('sheet-body');
+    const closeSheet = () => {
+      sigDetailReqId++;
+      sigDetailBusy = false;
+      modal.classList.add('hidden');
+      body.className = 'sheet';
+    };
+    body.className = 'sheet sheet-sig-detail';
+    const warmTxt = (sigStatus && sigStatus.decoder_warm)
+      ? '正在读取常驻解码结果...'
+      : '正在唤醒 pycrate 解码引擎解析 3GPP ASN.1 / NAS（首次约 5~10 秒）...';
+    body.innerHTML = `
+      <div class="row-between">
+        <b style="font-size:15px;">信令详情 #${seq}</b>
+        <button class="btn-soft" style="padding:5px 11px;font-size:12px;" id="sig-det-close-tmp">关闭</button>
+      </div>
+      <div class="muted" style="padding:18px 6px;text-align:center;">${esc(warmTxt)}</div>
+    `;
+    modal.classList.remove('hidden');
+    document.getElementById('sig-det-close-tmp').onclick = closeSheet;
+
+    try {
+      const res = await api('sig_detail', { seq });
+      if (reqId !== sigDetailReqId || modal.classList.contains('hidden')) return;
+      sigDetailBusy = false;
+      if (!res || !res.ok || !res.record) {
+        toast('读取信令详情失败', true);
+        closeSheet();
+        return;
+      }
+      const rec = res.record || {};
+      const det = res.detail || {};
+      const navList = getFilteredSigItems();
+      const idx = navList.findIndex(x => Number(x.seq) === Number(rec.seq));
+      const prevSeq = idx > 0 ? navList[idx - 1].seq : 0;
+      const nextSeq = (idx >= 0 && idx + 1 < navList.length) ? navList[idx + 1].seq : 0;
+
+      const treeHtml = det.value != null
+        ? `<ul class="sig-tree-ul">${buildSigTreeHtml(det.name || det.asn1_type || det.decoder_class || 'Message', det.value, 0)}</ul>`
+        : '<div class="muted" style="padding:12px 4px;">暂无结构化解码树，请切换至 HEX 或 JSON 查看原始字节。</div>';
+      const textRaw = det.text || '';
+      const jsonRaw = JSON.stringify({ record: rec, decoded: det.decoded, nas_encrypted: !!det.nas_encrypted, value: det.value, reason: det.reason }, null, 2);
+      const hexRaw = `净载荷 (${Number(rec.length || 0)} B)\n${fmtHexDump(rec.payload_hex)}\n\n原始记录 (${Number(rec.record_len || 0)} B)\n${fmtHexDump(rec.raw_hex)}`;
+
+      const warnMsg = (det.nas_encrypted || !det.decoded || det.message)
+        ? (det.message || det.reason || '该信令包含加密或未完全解码字段，原始字节已完整保留。')
+        : '';
+
+      body.innerHTML = `
+        <div class="row-between" style="gap:6px;">
+          <div style="min-width:0;flex:1;">
+            <div style="font-size:14.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(det.name || rec.name || rec.channel || '信令详情')}</div>
+            <div class="muted sig-mono">#${rec.seq} · ${esc(fmtSigTime(rec.ts_ms))}</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button class="btn-soft" style="padding:5px 9px;font-size:11.5px;${prevSeq ? '' : 'opacity:0.4;'}" id="sig-prev-btn" ${prevSeq ? '' : 'disabled'}>上一条</button>
+            <button class="btn-soft" style="padding:5px 9px;font-size:11.5px;${nextSeq ? '' : 'opacity:0.4;'}" id="sig-next-btn" ${nextSeq ? '' : 'disabled'}>下一条</button>
+            <button class="btn-soft" style="padding:5px 10px;font-size:11.5px;" id="sig-det-close">关闭</button>
+          </div>
+        </div>
+        <div class="sig-meta-grid">
+          <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
+          <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
+          <div class="sig-meta-cell"><small>PCI / ARFCN</small><span class="sig-mono">${(rec.pci || rec.arfcn) ? esc((rec.pci ?? '--') + ' / ' + (rec.arfcn ?? '--')) : '--'}</span></div>
+          <div class="sig-meta-cell"><small>LogID / 长度</small><span class="sig-mono">0x${esc(rec.log_id || '--')} · ${Number(rec.length || 0)} B</span></div>
+        </div>
+        ${warnMsg ? `<div class="sig-warn-banner">${esc(warnMsg)}</div>` : ''}
+        <div class="row-between" style="gap:6px;">
+          <div class="seg-bar" style="flex:1;">
+            <button class="seg-btn active" data-sdtab="tree">解码树</button>
+            <button class="seg-btn" data-sdtab="text">文本</button>
+            <button class="seg-btn" data-sdtab="json">JSON</button>
+            <button class="seg-btn" data-sdtab="hex">HEX</button>
+          </div>
+          <button class="icon-btn" id="sig-copy-btn">复制</button>
+        </div>
+        <div class="sig-detail-scroll" id="sig-det-pane"></div>
+      `;
+
+      let curDTab = det.value != null ? 'tree' : 'hex';
+      const paneEl = document.getElementById('sig-det-pane');
+      const renderPane = (tab) => {
+        curDTab = tab;
+        body.querySelectorAll('[data-sdtab]').forEach(b => b.classList.toggle('active', b.dataset.sdtab === tab));
+        if (tab === 'tree') paneEl.innerHTML = treeHtml;
+        else if (tab === 'text') paneEl.innerHTML = `<pre>${esc(textRaw || '暂无可读解码文本')}</pre>`;
+        else if (tab === 'json') paneEl.innerHTML = `<pre>${esc(jsonRaw)}</pre>`;
+        else paneEl.innerHTML = `<pre class="hex-pre">${esc(hexRaw)}</pre>`;
+      };
+      renderPane(curDTab);
+
+      body.querySelectorAll('[data-sdtab]').forEach(b => {
+        b.onclick = () => renderPane(b.dataset.sdtab);
+      });
+      document.getElementById('sig-det-close').onclick = closeSheet;
+      if (prevSeq) document.getElementById('sig-prev-btn').onclick = () => openSigDetailSheet(prevSeq);
+      if (nextSeq) document.getElementById('sig-next-btn').onclick = () => openSigDetailSheet(nextSeq);
+      document.getElementById('sig-copy-btn').onclick = async () => {
+        const rawCopy = curDTab === 'hex' ? hexRaw : (curDTab === 'json' ? jsonRaw : (textRaw || jsonRaw));
+        const ok = await copyText(rawCopy);
+        toast(ok ? '已复制当前内容' : '复制失败，请长按手动复制', !ok);
+      };
+    } catch (e) {
+      if (reqId !== sigDetailReqId) return;
+      sigDetailBusy = false;
+      if (!e || e.message !== 'AUTH') toast('读取详情异常', true);
+      closeSheet();
+    }
+  }
+
+  function patchSigLiveDom() {
+    const st = sigStatus || {};
+    const running = !!st.running;
+    const dot = document.getElementById('sig-live-dot');
+    if (dot) dot.className = 'sig-dot' + (running ? ' live' : '');
+    const titleEl = document.getElementById('sig-live-title');
+    if (titleEl) {
+      titleEl.textContent = running
+        ? ('信令抓取运行中' + (Number(st.duration_sec || 0) > 0 ? ` · 剩余 ${Number(st.remaining_sec || 0)}s` : ' · 持续监听'))
+        : sigReasonLabel(st.reason);
+    }
+    const statEl = document.getElementById('sig-live-stats');
+    if (statEl) {
+      statEl.textContent = `已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}`;
+    }
+    const decEl = document.getElementById('sig-dec-pill');
+    if (decEl) {
+      if (st.decoder_available === false) {
+        decEl.className = 'sig-dec-pill warn';
+        decEl.textContent = '仅原始字节 / HEX';
+      } else if (st.decoder_warm) {
+        decEl.className = 'sig-dec-pill ready';
+        decEl.textContent = `pycrate 就绪 · 缓存 ${Number(st.decoder_cache_entries || 0)}`;
+      } else if (st.decoder_state === 'starting' || st.decoder_state === 'loading') {
+        decEl.className = 'sig-dec-pill';
+        decEl.textContent = '正在加载协议表…';
+      } else {
+        decEl.className = 'sig-dec-pill';
+        decEl.textContent = '解码引擎待命';
+      }
+    }
+    const progTrack = document.getElementById('sig-prog-track');
+    const progBar = document.getElementById('sig-prog-bar');
+    if (progTrack && progBar) {
+      const secs = Number(st.duration_sec || 0);
+      progTrack.className = 'sig-prog-track' + (running && secs === 0 ? ' continuous' : '');
+      if (!(running && secs === 0)) {
+        const p = (running && secs > 0) ? Math.max(0, Math.min(100, ((secs - Number(st.remaining_sec || 0)) * 100) / secs)) : 0;
+        progBar.style.width = p + '%';
+      } else {
+        progBar.style.width = '';
+      }
+    }
+    const toggleBtn = document.getElementById('sig-toggle-btn');
+    if (toggleBtn) {
+      toggleBtn.disabled = sigBusy;
+      toggleBtn.className = running ? 'btn-danger' : 'btn-primary';
+      toggleBtn.textContent = sigBusy ? '处理中...' : (running ? '停止抓取' : '开始抓取');
+    }
+    const durSel = document.getElementById('sig-dur-sel');
+    if (durSel) durSel.disabled = running || sigBusy;
+    const limSel = document.getElementById('sig-lim-sel');
+    if (limSel) limSel.disabled = running || sigBusy;
+    const clrBtn = document.getElementById('sig-clear-btn');
+    if (clrBtn) clrBtn.disabled = running || sigBusy || !Number(st.count || 0);
+    const expBtn = document.getElementById('sig-export-btn');
+    if (expBtn) expBtn.disabled = !Number(st.count || 0);
+
+    const shownEl = document.getElementById('sig-shown-cnt');
+    const filtered = getFilteredSigItems();
+    if (shownEl) {
+      shownEl.textContent = `显示 ${filtered.length} / 最近 ${(sigItems || []).length} 条（共 ${Number(st.count || 0)} 条）`;
+    }
+
+    const listEl = document.getElementById('sig-list');
+    if (listEl && Date.now() >= sigHoldUntil) {
+      const h = filtered.map(r => `${r.seq}:${r.name}:${r.direction}:${r.length}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
+      if (h !== lastSigHash) {
+        lastSigHash = h;
+        listEl.innerHTML = renderSigListHtml();
+        bindSigItemClicks();
+      }
+    }
+  }
+
+  async function pollSignalingOnce(force) {
+    if (!force && document.visibilityState === 'hidden') return;
+    if (isLoginModalOpen()) return;
+    if (curTab !== 'cell' || cellSub !== 'sig') return;
+    if (sigPollBusy) {
+      if (force) sigForceQueued = true;
+      return;
+    }
+    if (!sigWarmed && !sigWarmBusy) {
+      sigWarmBusy = true;
+      api('sig_warm', {}).then(r => {
+        if (r && r.ok) sigWarmed = true;
+      }).catch(() => {}).finally(() => {
+        sigWarmBusy = false;
+      });
+    }
+    sigPollBusy = true;
+    const myEpoch = sigEpoch;
+    try {
+      const [st, lst] = await Promise.all([
+        api('sig_status'),
+        api('sig_list', null)
+      ]);
+      if (myEpoch !== sigEpoch) return;
+      if (st && st.ok) sigStatus = st;
+      if (lst && Array.isArray(lst.items)) sigItems = lst.items;
+      if (force) lastSigHash = '';
+      if (curTab === 'cell' && cellSub === 'sig') patchSigLiveDom();
+    } catch (e) {
+    } finally {
+      sigPollBusy = false;
+      if (sigForceQueued) {
+        sigForceQueued = false;
+        pollSignalingOnce(true);
+      }
+    }
   }
 
   function renderNbrListHtml(nd) {
@@ -1049,6 +1740,21 @@
     }).join('');
   }
 
+  function patchNbrLockBanner() {
+    const el = document.getElementById('nbr-lock-banner');
+    if (!el) return;
+    const cl = (state && state.modem && state.modem.cell_lock) || {};
+    if (cl.nr_locked || cl.lte_locked) {
+      el.style.cssText = 'margin-bottom:10px;padding:8px 12px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.38);font-size:12px;color:#fcd34d;font-weight:600;';
+      el.textContent = '已锁定物理小区：' + (cl.nr_locked
+        ? `5G NR PCI ${cl.nr_pci} · 频点 ${cl.nr_arfcn}`
+        : `4G LTE PCI ${cl.lte_pci} · 频点 ${cl.lte_earfcn}`);
+    } else {
+      el.style.cssText = 'display:none;';
+      el.textContent = '';
+    }
+  }
+
   function bindNbrLockBtns() {
     document.querySelectorAll('.nbr-lock-btn').forEach(btn => {
       btn.onclick = async () => {
@@ -1058,25 +1764,239 @@
         const scs = Number(btn.dataset.scs || 30);
         const band = Number(btn.dataset.band || 0);
         toast(`正在锁定 ${rat} PCI ${pci} 并触发基带重驻留...`);
-        const r = await api('lock_cell', { rat, pci, arfcn, scs, band });
-        toast(r.ok ? `已锁定小区 PCI ${pci} (${arfcn})，约 3 秒生效` : '锁小区失败');
-        if (r.ok) setTimeout(() => pollStatus(true), 3800);
+        const r = await api('lock_cell', { rat, pci, arfcn, scs, band }).catch(() => ({ ok: false }));
+        if (r && r.ok) {
+          const nextLock = rat === 'LTE'
+            ? { nr_locked: false, lte_locked: true, lte_pci: pci, lte_earfcn: arfcn }
+            : { nr_locked: true, lte_locked: false, nr_pci: pci, nr_arfcn: arfcn, nr_scs: scs };
+          if (state) {
+            if (!state.modem) state.modem = {};
+            state.modem.cell_lock = nextLock;
+          }
+          cellLockOptimistic = nextLock;
+          cellLockOptimisticUntil = Date.now() + 4000;
+          patchNbrLockBanner();
+          toast(`已锁定小区 PCI ${pci} (${arfcn})，约 3 秒生效`);
+          setTimeout(async () => {
+            await pollStatus(false);
+            if (curTab === 'cell' && cellSub === 'nbr') patchNbrLockBanner();
+            else if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
+          }, 3800);
+        } else {
+          toast('锁小区失败: ' + ((r && r.error) || '请检查参数'), true);
+        }
       };
     });
   }
 
   function renderCell() {
-    const m = (state && state.modem) || {};
+    const st = state || {};
+    const m = st.modem || {};
     const cl = m.cell_lock || {};
     const main = document.getElementById('main-view');
 
     const segHtml = `
       <div class="seg-bar">
+        <button class="seg-btn ${cellSub === 'sig' ? 'active' : ''}" data-csub="sig">信令分析</button>
         <button class="seg-btn ${cellSub === 'nbr' ? 'active' : ''}" data-csub="nbr">邻区监测</button>
         <button class="seg-btn ${cellSub === 'lock' ? 'active' : ''}" data-csub="lock">制式与频段</button>
         <button class="seg-btn ${cellSub === 'imei' ? 'active' : ''}" data-csub="imei">IMEI 配置</button>
       </div>
     `;
+
+    const bindCellSubTabs = () => {
+      document.querySelectorAll('[data-csub]').forEach(b => {
+        b.onclick = () => {
+          cellSub = b.dataset.csub;
+          renderCell();
+        };
+      });
+    };
+
+    if (cellSub === 'sig') {
+      const sst = sigStatus || {};
+      const running = !!sst.running;
+      lastSigHash = '';
+      main.innerHTML = segHtml + `
+        <section class="card">
+          <div class="row-between" style="align-items:flex-start;gap:8px;">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span class="sig-dot ${running ? 'live' : ''}" id="sig-live-dot"></span>
+                <h3 class="sec-title" style="margin:0;" id="sig-live-title">${esc(running ? '信令抓取运行中' : sigReasonLabel(sst.reason))}</h3>
+              </div>
+              <div class="muted sig-mono" id="sig-live-stats" style="margin-top:4px;">已捕获 ${Number(sst.count || 0)} 条 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
+            </div>
+            <span class="sig-dec-pill ${sst.decoder_warm ? 'ready' : ''}" id="sig-dec-pill">${sst.decoder_warm ? `pycrate 就绪 · 缓存 ${Number(sst.decoder_cache_entries || 0)}` : '解码预热中…'}</span>
+          </div>
+          <div class="sig-prog-track ${running && Number(sst.duration_sec || 0) === 0 ? 'continuous' : ''}" id="sig-prog-track">
+            <div class="sig-prog-bar" id="sig-prog-bar"></div>
+          </div>
+          <div class="grid-2" style="margin-bottom:9px;">
+            <select id="sig-dur-sel" class="ios-select" style="padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
+              <option value="10" ${sigDur === '10' ? 'selected' : ''}>时长：10 秒</option>
+              <option value="30" ${sigDur === '30' ? 'selected' : ''}>时长：30 秒</option>
+              <option value="60" ${sigDur === '60' ? 'selected' : ''}>时长：60 秒</option>
+              <option value="300" ${sigDur === '300' ? 'selected' : ''}>时长：5 分钟</option>
+              <option value="0" ${sigDur === '0' ? 'selected' : ''}>持续抓取</option>
+            </select>
+            <select id="sig-lim-sel" class="ios-select" style="padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
+              <option value="500" ${sigLim === '500' ? 'selected' : ''}>上限：500 条</option>
+              <option value="2000" ${sigLim === '2000' ? 'selected' : ''}>上限：2000 条</option>
+              <option value="5000" ${sigLim === '5000' ? 'selected' : ''}>上限：5000 条</option>
+            </select>
+          </div>
+          <div style="display:grid;grid-template-columns:1.4fr 1fr 0.9fr;gap:8px;">
+            <button class="${running ? 'btn-danger' : 'btn-primary'}" style="padding:9px 10px;" id="sig-toggle-btn">${running ? '停止抓取' : '开始抓取'}</button>
+            <button class="btn-soft" style="padding:9px 10px;" id="sig-export-btn" ${Number(sst.count || 0) ? '' : 'disabled'}>导出</button>
+            <button class="btn-soft" style="padding:9px 10px;" id="sig-clear-btn" ${(running || !Number(sst.count || 0)) ? 'disabled' : ''}>清空</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="grid-3" style="margin-bottom:8px;">
+            <select id="sig-flt-rat" class="ios-select" style="padding:7px 8px;font-size:13px;">
+              <option value="all" ${sigFltRat === 'all' ? 'selected' : ''}>全部制式</option>
+              <option value="NR" ${sigFltRat === 'NR' ? 'selected' : ''}>5G NR</option>
+              <option value="LTE" ${sigFltRat === 'LTE' ? 'selected' : ''}>4G LTE</option>
+            </select>
+            <select id="sig-flt-layer" class="ios-select" style="padding:7px 8px;font-size:13px;">
+              <option value="all" ${sigFltLayer === 'all' ? 'selected' : ''}>全部层</option>
+              <option value="RRC" ${sigFltLayer === 'RRC' ? 'selected' : ''}>RRC 空口</option>
+              <option value="NAS" ${sigFltLayer === 'NAS' ? 'selected' : ''}>NAS 信令</option>
+            </select>
+            <select id="sig-flt-dir" class="ios-select" style="padding:7px 8px;font-size:13px;">
+              <option value="all" ${sigFltDir === 'all' ? 'selected' : ''}>全部方向</option>
+              <option value="downlink" ${sigFltDir === 'downlink' ? 'selected' : ''}>↓ 下行</option>
+              <option value="uplink" ${sigFltDir === 'uplink' ? 'selected' : ''}>↑ 上行</option>
+            </select>
+          </div>
+          <input id="sig-flt-q" type="search" class="ios-input" style="padding:8px 11px;font-size:14px;margin-bottom:8px;" placeholder="搜索消息名称、信道、PCI、频点…" value="${esc(sigQuery)}">
+          <div class="muted sig-mono" id="sig-shown-cnt" style="margin-bottom:8px;">显示 ${getFilteredSigItems().length} / 最近 ${(sigItems || []).length} 条</div>
+          <div id="sig-list" style="display:flex;flex-direction:column;gap:8px;">
+            ${renderSigListHtml()}
+          </div>
+        </section>
+      `;
+      bindCellSubTabs();
+      bindSigItemClicks();
+
+      const slist = document.getElementById('sig-list');
+      slist.onpointerdown = () => { sigHoldUntil = Date.now() + 900; };
+      slist.onpointerup = () => { sigHoldUntil = 0; };
+
+      document.getElementById('sig-dur-sel').onchange = (e) => { sigDur = e.target.value; };
+      document.getElementById('sig-lim-sel').onchange = (e) => { sigLim = e.target.value; };
+      document.getElementById('sig-flt-rat').onchange = (e) => { sigFltRat = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
+      document.getElementById('sig-flt-layer').onchange = (e) => { sigFltLayer = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
+      document.getElementById('sig-flt-dir').onchange = (e) => { sigFltDir = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
+      document.getElementById('sig-flt-q').oninput = (e) => { sigQuery = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
+
+      document.getElementById('sig-toggle-btn').onclick = async () => {
+        if (sigBusy) return;
+        sigBusy = true;
+        patchSigLiveDom();
+        try {
+          if (sigStatus && sigStatus.running) {
+            sigEpoch++;
+            const r = await api('sig_stop', {});
+            sigEpoch++;
+            if (r && r.ok !== false) {
+              sigStatus = Object.assign({}, sigStatus || {}, r, { running: false });
+              toast('已停止信令抓取');
+            } else {
+              toast('停止失败: ' + ((r && r.error) || '未知错误'), true);
+            }
+          } else {
+            sigDur = document.getElementById('sig-dur-sel').value;
+            sigLim = document.getElementById('sig-lim-sel').value;
+            sigEpoch++;
+            const r = await api('sig_start', { duration: Number(sigDur), limit: Number(sigLim) });
+            sigEpoch++;
+            if (r && r.ok) {
+              sigStatus = Object.assign({}, sigStatus || {}, r);
+              toast('已开始实时抓取空口 RRC / NAS 信令');
+            } else {
+              toast('启动失败: ' + ((r && r.error) || '未知错误'), true);
+            }
+          }
+          await pollSignalingOnce(true);
+        } finally {
+          sigBusy = false;
+          patchSigLiveDom();
+        }
+      };
+
+      document.getElementById('sig-clear-btn').onclick = async () => {
+        if (sigStatus && sigStatus.running) return toast('请先停止抓取再清空');
+        if (!confirm('确认清空当前已捕获的信令记录？')) return;
+        sigEpoch++;
+        const r = await api('sig_clear', {});
+        sigEpoch++;
+        if (r && r.ok) {
+          sigItems = [];
+          sigStatus = Object.assign({}, sigStatus, r);
+          lastSigHash = '';
+          patchSigLiveDom();
+          toast('信令记录已清空');
+        } else {
+          toast('清空失败: ' + ((r && r.error) || '未知错误'), true);
+        }
+      };
+
+      document.getElementById('sig-export-btn').onclick = async () => {
+        const reqToken = token;
+        try {
+          const headers = { 'X-U60-API': '1' };
+          if (reqToken) headers['Authorization'] = 'Bearer ' + reqToken;
+          const resp = await fetch(API + '?action=sig_export', { headers, credentials: 'same-origin' });
+          if (resp.status === 401) {
+            if (token === reqToken) {
+              document.getElementById('login-modal').classList.remove('hidden');
+            }
+            toast('登录已过期，请重新登录', true);
+            return;
+          }
+          if (!resp.ok) {
+            toast('导出失败 (HTTP ' + resp.status + ')', true);
+            return;
+          }
+          const raw = await resp.text();
+          if (!raw.trim()) return toast('暂无可导出的信令数据');
+          const blob = new Blob([raw], { type: 'application/x-ndjson;charset=utf-8' });
+          const d = new Date();
+          const stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' +
+            String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0') + String(d.getSeconds()).padStart(2, '0');
+          const fname = `u60-signaling-${stamp}.jsonl`;
+          if (window.navigator.standalone && typeof navigator.share === 'function' && typeof navigator.canShare === 'function' && typeof File === 'function') {
+            try {
+              const shareFiles = [new File([blob], fname, { type: 'application/x-ndjson' })];
+              if (navigator.canShare({ files: shareFiles })) {
+                await navigator.share({ files: shareFiles });
+                toast('已导出信令文件');
+                return;
+              }
+            } catch (shareErr) {
+              if (shareErr && shareErr.name === 'AbortError') return;
+            }
+          }
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fname;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+          toast('已触发 JSONL 导出');
+        } catch (e) {
+          toast('导出失败', true);
+        }
+      };
+
+      pollSignalingOnce(true);
+      return;
+    }
 
     if (cellSub === 'nbr') {
       const sweeping = !!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil);
@@ -1127,9 +2047,25 @@
       };
       document.getElementById('nbr-unlock-btn').onclick = async () => {
         toast('正在解除物理小区锁定并恢复原网络制式...');
-        await api('unlock_cell', {});
-        toast('已解除所有小区锁定');
-        setTimeout(() => pollStatus(true), 3600);
+        const r = await api('unlock_cell', {}).catch(() => ({ ok: false }));
+        if (r && r.ok !== false) {
+          const nextLock = { nr_locked: false, lte_locked: false };
+          if (state) {
+            if (!state.modem) state.modem = {};
+            state.modem.cell_lock = nextLock;
+          }
+          cellLockOptimistic = nextLock;
+          cellLockOptimisticUntil = Date.now() + 3800;
+          patchNbrLockBanner();
+          toast('已解除所有小区锁定');
+          setTimeout(async () => {
+            await pollStatus(false);
+            if (curTab === 'cell' && cellSub === 'nbr') patchNbrLockBanner();
+            else if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
+          }, 3600);
+        } else {
+          toast('解除锁定失败: ' + ((r && r.error) || '未知错误'), true);
+        }
       };
       document.querySelectorAll('.nbr-flt-btn').forEach(b => {
         b.onclick = () => {
@@ -1239,27 +2175,65 @@
       document.querySelectorAll('.sim-slot-btn').forEach(b => {
         b.onclick = async () => {
           const slot = b.dataset.slot;
-          if (!slot || slot === curSim) return;
+          const liveSim = (state && ((state.modem && state.modem.current_sim) || state.current_sim)) || curSim;
+          if (!slot || slot === liveSim) return;
           if (st.airplane_mode) return toast('请先关闭飞行模式再切换数据卡');
           const lbl = (slot === 'internal') ? '内置贴片卡' : '外插实体卡';
           if (!confirm(`确认切换数据卡至「${lbl}」？蜂窝网络将短暂重连。`)) return;
           toast(`正在切换至${lbl}并自动重拨...`);
-          const r = await api('set_sim', { slot });
+          const r = await api('set_sim', { slot }).catch(() => ({ ok: false }));
           if (r && r.ok) {
+            if (state) {
+              state.current_sim = slot;
+              if (!state.modem) state.modem = {};
+              state.modem.current_sim = slot;
+            }
+            simSlotOptimistic = slot;
+            simSlotOptimisticUntil = Date.now() + 3500;
+            if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
             toast(`已切换至${lbl}，正在等待网络注册...`);
-            setTimeout(async () => { await pollStatus(true); renderCell(); }, 3200);
+            setTimeout(async () => {
+              await pollStatus(false);
+              if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
+            }, 3200);
           } else {
-            toast('切换失败: ' + ((r && r.error) || '未知错误'));
+            toast('切换失败: ' + ((r && r.error) || '未知错误'), true);
           }
         };
       });
       document.querySelectorAll('.mode-btn').forEach(b => {
         b.onclick = async () => {
+          const nextMode = b.dataset.mode;
+          const prevMode = (state && state.modem && state.modem.mode_pref) || '5g_4g';
+          const syncModeBtns = (mVal) => {
+            document.querySelectorAll('.mode-btn').forEach(btn => {
+              btn.className = (btn.dataset.mode === mVal ? 'btn-primary' : 'btn-soft') + ' mode-btn';
+            });
+          };
+          syncModeBtns(nextMode);
+          document.querySelectorAll('.mode-btn').forEach(btn => { btn.disabled = true; });
           toast('正在切换网络制式...');
-          await api('set_mode', { mode: b.dataset.mode });
-          await pollStatus(true);
-          renderCell();
-          toast('制式切换完成');
+          try {
+            const r = await api('set_mode', { mode: nextMode });
+            if (r && r.ok !== false) {
+              if (state) {
+                if (!state.modem) state.modem = {};
+                state.modem.mode_pref = nextMode;
+              }
+              modePrefOptimistic = nextMode;
+              modePrefOptimisticUntil = Date.now() + 2800;
+              toast('制式切换完成');
+              setTimeout(() => pollStatus(false), 2500);
+            } else {
+              syncModeBtns(prevMode);
+              toast('制式切换失败: ' + ((r && r.error) || '未知错误'), true);
+            }
+          } catch (e) {
+            syncModeBtns(prevMode);
+            if (!e || e.message !== 'AUTH') toast('制式切换失败', true);
+          } finally {
+            document.querySelectorAll('.mode-btn').forEach(btn => { btn.disabled = false; });
+          }
         };
       });
       document.getElementById('btn-save-bands').onclick = async () => {
@@ -1267,33 +2241,98 @@
         const lte = Array.from(document.querySelectorAll('#lte-chips .band-chip.on')).map(e => e.dataset.b);
         if (!nr.length && !lte.length) return toast('请至少选择一个频段');
         toast('正在写入频段掩码...');
-        const r = await api('set_bands', { lte: lte.join(',') || 'keep', nr_sa: nr.join(',') || 'keep', nr_nsa: nr.join(',') || 'keep' });
-        toast(r && r.ok ? '锁频已生效' : ('锁频失败: ' + ((r && r.error) || '未知错误')));
+        const r = await api('set_bands', { lte: lte.join(',') || 'keep', nr_sa: nr.join(',') || 'keep', nr_nsa: nr.join(',') || 'keep' }).catch(() => ({ ok: false }));
+        if (r && r.ok) {
+          if (state && state.modem) {
+            if (lte.length) state.modem.lte_bands = lte.join(',');
+            if (nr.length) state.modem.nr_sa_bands = nr.join(',');
+          }
+          toast('锁频已生效');
+        } else {
+          toast('锁频失败: ' + ((r && r.error) || '未知错误'), true);
+        }
       };
       document.getElementById('btn-do-lock').onclick = async () => {
         const rat = document.getElementById('lk-rat').value;
         const scs = Number(document.getElementById('lk-scs').value);
         const pciStr = document.getElementById('lk-pci').value.trim();
-        const pci = Number(pciStr);
-        const arfcn = Number(document.getElementById('lk-arfcn').value);
-        if (pciStr === '' || !arfcn) return toast('请填写完整的 PCI 与频点 ARFCN');
+        const arfcn = document.getElementById('lk-arfcn').value.trim();
+        if (pciStr === '' || arfcn === '') return toast('请填写完整的 PCI 与频点 ARFCN', true);
+        const pciNum = Number(pciStr), arfcnNum = Number(arfcn);
+        const maxPci = rat === 'LTE' ? 503 : 1007;
+        if (!(Number.isInteger(pciNum) && pciNum >= 0 && pciNum <= maxPci && Number.isInteger(arfcnNum) && arfcnNum > 0)) {
+          return toast(`参数不合法：${rat === 'LTE' ? 'LTE PCI 须为 0~503' : 'NR PCI 须为 0~1007'} 且频点须为正整数`, true);
+        }
         toast('正在写入 QMI 小区锁并触发重驻留...');
-        const r = await api('lock_cell', { rat, pci, arfcn, scs });
-        toast(r.ok ? '小区已锁定，约 3 秒完成驻留切换' : '锁定失败');
-        if (r.ok) setTimeout(async () => { await pollStatus(true); renderCell(); }, 4000);
+        const r = await api('lock_cell', { rat, pci: pciNum, arfcn: arfcnNum, scs }).catch(() => ({ ok: false }));
+        if (r && r.ok) {
+          const nextLock = rat === 'LTE'
+            ? { nr_locked: false, lte_locked: true, lte_pci: pciNum, lte_earfcn: arfcnNum }
+            : { nr_locked: true, lte_locked: false, nr_pci: pciNum, nr_arfcn: arfcnNum, nr_scs: scs };
+          if (state) {
+            if (!state.modem) state.modem = {};
+            state.modem.cell_lock = nextLock;
+          }
+          cellLockOptimistic = nextLock;
+          cellLockOptimisticUntil = Date.now() + 4200;
+          toast('小区已锁定，约 3 秒完成驻留切换');
+          setTimeout(async () => {
+            await pollStatus(false);
+            if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
+            else if (curTab === 'cell' && cellSub === 'nbr') patchNbrLockBanner();
+          }, 4000);
+        } else {
+          toast('锁定失败: ' + ((r && r.error) || '请检查参数'), true);
+        }
       };
       document.getElementById('btn-do-unlock').onclick = async () => {
         toast('正在解除小区锁定并恢复原制式...');
-        await api('unlock_cell', {});
-        toast('已解除小区锁定');
-        setTimeout(async () => { await pollStatus(true); renderCell(); }, 3600);
+        const r = await api('unlock_cell', {}).catch(() => ({ ok: false }));
+        if (r && r.ok !== false) {
+          const nextLock = { nr_locked: false, lte_locked: false };
+          if (state) {
+            if (!state.modem) state.modem = {};
+            state.modem.cell_lock = nextLock;
+          }
+          cellLockOptimistic = nextLock;
+          cellLockOptimisticUntil = Date.now() + 3800;
+          toast('已解除小区锁定');
+          setTimeout(async () => {
+            await pollStatus(false);
+            if (curTab === 'cell' && cellSub === 'lock' && !isMainViewInputFocused()) renderCell();
+            else if (curTab === 'cell' && cellSub === 'nbr') patchNbrLockBanner();
+          }, 3600);
+        } else {
+          toast('解除锁定失败: ' + ((r && r.error) || '未知错误'), true);
+        }
       };
       document.getElementById('btn-reset-locks').onclick = async () => {
         toast('正在恢复出厂全频段并解锁...');
-        await api('reset_locks', {});
-        await pollStatus(true);
-        renderCell();
-        toast('已恢复默认全频段');
+        try {
+          const r = await api('reset_locks', {});
+          if (r && r.ok !== false) {
+            const nextLock = { nr_locked: false, lte_locked: false };
+            if (state) {
+              if (!state.modem) state.modem = {};
+              state.modem.mode_pref = '5g_4g';
+              state.modem.lte_bands = '';
+              state.modem.nr_sa_bands = '';
+              state.modem.cell_lock = nextLock;
+            }
+            modePrefOptimistic = '5g_4g';
+            modePrefOptimisticUntil = Date.now() + 2800;
+            cellLockOptimistic = nextLock;
+            cellLockOptimisticUntil = Date.now() + 3000;
+            bandsResetOptimisticUntil = Date.now() + 2800;
+            if (curTab === 'cell' && cellSub === 'lock') renderCell();
+            toast('已恢复默认全频段');
+            setTimeout(() => pollStatus(false), 2600);
+          } else {
+            toast('恢复默认失败: ' + ((r && r.error) || '未知错误'), true);
+          }
+        } catch (e) {
+          if (!e || e.message !== 'AUTH') toast('恢复默认失败', true);
+        }
       };
     } else {
       main.innerHTML = segHtml + `
@@ -1328,12 +2367,7 @@
       };
     }
 
-    document.querySelectorAll('[data-csub]').forEach(b => {
-      b.onclick = () => {
-        cellSub = b.dataset.csub;
-        renderCell();
-      };
-    });
+    bindCellSubTabs();
   }
 
   // ---------- TAB 3: WI-FI 7 ----------
@@ -1343,8 +2377,34 @@
     const r5 = (wf.radios && wf.radios['5g']) || { enabled: true, ssid: 'ZTE_U60Pro', key: '', channel: 36, htmode: 'EHT80', txpower: 22 };
     const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'ZTE_U60Pro_6G', key: '', channel: 37, htmode: 'EHT320', txpower: 20 };
     const cc = wf.country_code || 'US';
+    const countryOpts = [
+      ['US', 'US · 美国 (6 GHz 320 MHz)'],
+      ['HK', 'HK · 中国香港 (6 GHz + 5 GHz)'],
+      ['JP', 'JP · 日本 (6 GHz 320 MHz)'],
+      ['TW', 'TW · 中国台湾 (6 GHz)'],
+      ['SG', 'SG · 新加坡 (6 GHz)'],
+      ['DE', 'DE · 德国 / 欧盟'],
+      ['CN', 'CN · 中国大陆 (2.4 GHz / 5 GHz)']
+    ];
+    if (cc && !countryOpts.some(([k]) => k === cc)) {
+      countryOpts.push([cc, cc]);
+    }
 
-    const bandBlock = (k, title, tag, r, chs, bws) => `
+    const bandBlock = (k, title, tag, r, chs, bws) => {
+      const defCh = k === '2g' ? 11 : (k === '5g' ? 36 : 37);
+      const rawCh = Number(r.channel);
+      const selCh = (Number.isFinite(rawCh) && rawCh > 0) ? rawCh : defCh;
+      const chList = chs.slice();
+      if (!chList.includes(selCh)) {
+        chList.push(selCh);
+        chList.sort((a, b) => a - b);
+      }
+      const bwList = bws.slice();
+      const selBw = String(r.htmode || '').trim() || bwList[0][0];
+      if (selBw && !bwList.some(([v]) => v === selBw)) {
+        bwList.push([selBw, selBw]);
+      }
+      return `
       <section class="card">
         <div class="row-between" style="margin-bottom:10px;">
           <div>
@@ -1361,19 +2421,20 @@
         </div>
         <div class="grid-2" style="margin-bottom:8px;">
           <input id="wf-ssid-${k}" class="ios-input" value="${esc(r.ssid || '')}" placeholder="SSID 名称">
-          <input id="wf-key-${k}" class="ios-input" value="${esc(r.key || '')}" placeholder="密码 (≥8位)">
+          <input id="wf-key-${k}" class="ios-input" value="${esc(r.key || '')}" placeholder="密码 (8~63位)">
         </div>
         <div class="grid-3">
           <select id="wf-ch-${k}" class="ios-select">
-            ${chs.map(c => `<option value="${c}" ${Number(r.channel) === c ? 'selected' : ''}>CH ${c}</option>`).join('')}
+            ${chList.map(c => `<option value="${c}" ${selCh === c ? 'selected' : ''}>CH ${c}</option>`).join('')}
           </select>
           <select id="wf-bw-${k}" class="ios-select">
-            ${bws.map(([v, l]) => `<option value="${v}" ${r.htmode === v ? 'selected' : ''}>${l}</option>`).join('')}
+            ${bwList.map(([v, l]) => `<option value="${v}" ${selBw === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
           </select>
           <input id="wf-tx-${k}" type="number" min="8" max="26" class="ios-input" value="${r.txpower || 20}" placeholder="dBm">
         </div>
       </section>
-    `;
+      `;
+    };
 
     document.getElementById('main-view').innerHTML = `
       <section class="card">
@@ -1383,21 +2444,13 @@
         </div>
         <label class="mini-lbl" style="display:block;margin-bottom:5px;">国家与地区代码 (Country Code)</label>
         <select id="wf-country" class="ios-select">
-          ${[
-            ['US', 'US · 美国 (6 GHz 320 MHz)'],
-            ['HK', 'HK · 中国香港 (6 GHz + 5 GHz)'],
-            ['JP', 'JP · 日本 (6 GHz 320 MHz)'],
-            ['TW', 'TW · 中国台湾 (6 GHz)'],
-            ['SG', 'SG · 新加坡 (6 GHz)'],
-            ['DE', 'DE · 德国 / 欧盟'],
-            ['CN', 'CN · 中国大陆 (2.4 GHz / 5 GHz)']
-          ].map(([k, l]) => `<option value="${k}" ${cc === k ? 'selected' : ''}>${l}</option>`).join('')}
+          ${countryOpts.map(([k, l]) => `<option value="${esc(k)}" ${cc === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
       </section>
 
       ${bandBlock('2g', '2.4 GHz 频段', '运行中', r2, [1, 6, 11, 13], [['EHT40', '40 MHz'], ['EHT20', '20 MHz']])}
-      ${bandBlock('5g', '5 GHz 频段', '运行中', r5, [36, 44, 48, 52, 100, 149, 157, 161], [['EHT160', '160 MHz'], ['EHT80', '80 MHz'], ['EHT40', '40 MHz']])}
-      ${bandBlock('6g', '6 GHz 频段', (r6.live && r6.live.width_mhz ? r6.live.width_mhz + ' MHz' : '6 GHz'), r6, [37, 5, 21, 53, 69, 101, 133, 165], [['EHT320', '320 MHz (双频 160 MHz)'], ['EHT160', '160 MHz'], ['EHT80', '80 MHz']])}
+      ${bandBlock('5g', '5 GHz 频段', '运行中', r5, [36, 40, 44, 48, 52, 60, 64, 100, 149, 153, 157, 161, 165], [['EHT160', '160 MHz'], ['EHT80', '80 MHz'], ['EHT40', '40 MHz'], ['EHT20', '20 MHz']])}
+      ${bandBlock('6g', '6 GHz 频段', (r6.live && r6.live.width_mhz ? r6.live.width_mhz + ' MHz' : '6 GHz'), r6, [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213], [['EHT320', '320 MHz (双频 160 MHz)'], ['EHT160', '160 MHz'], ['EHT80', '80 MHz']])}
 
       <button class="btn-primary full" id="wf-apply-btn">保存并应用无线设置</button>
 
@@ -1431,6 +2484,20 @@
     ['2g', '5g', '6g'].forEach(b => {
       document.getElementById('wf-en-' + b).onchange = async (ev) => {
         const en = ev.target.checked;
+        const prevEn = {
+          '2g': b === '2g' ? !en : document.getElementById('wf-en-2g').checked,
+          '5g': b === '5g' ? !en : document.getElementById('wf-en-5g').checked,
+          '6g': b === '6g' ? !en : document.getElementById('wf-en-6g').checked
+        };
+        const prevCc = document.getElementById('wf-country').value;
+        const revertToggleUi = () => {
+          ['2g', '5g', '6g'].forEach(k => {
+            const el = document.getElementById('wf-en-' + k);
+            if (el) el.checked = prevEn[k];
+          });
+          const ccEl = document.getElementById('wf-country');
+          if (ccEl) ccEl.value = prevCc;
+        };
         if (repOn && en) {
           ['2g', '5g', '6g'].forEach(ob => {
             if (ob !== b) document.getElementById('wf-en-' + ob).checked = false;
@@ -1454,17 +2521,29 @@
             if (state) state.wifi = res;
             toast((b === '2g' ? '2.4G' : b.toUpperCase()) + ' 已设为' + (en ? '开启' : '关闭') + '，后台正在同步射频');
           } else {
+            revertToggleUi();
             toast('切换失败: ' + ((res && res.error) || '未知错误'), true);
           }
+        } catch (err) {
+          revertToggleUi();
+          if (!err || err.message !== 'AUTH') toast('切换失败: 网络连接异常', true);
         } finally {
           ev.target.disabled = false;
         }
       };
     });
 
-    document.getElementById('wf-bw-5g').onchange = (ev) => {
-      if (ev.target.value === 'EHT160' && Number(document.getElementById('wf-ch-5g').value) >= 132) {
-        document.getElementById('wf-ch-5g').value = '36';
+    const ch5 = document.getElementById('wf-ch-5g');
+    const bw5 = document.getElementById('wf-bw-5g');
+    ch5.onchange = () => {
+      if (Number(ch5.value) >= 149 && bw5.value === 'EHT160') {
+        bw5.value = 'EHT80';
+        toast('149 及以上高频信道不支持 160MHz，已自动切为 EHT80');
+      }
+    };
+    bw5.onchange = (ev) => {
+      if (ev.target.value === 'EHT160' && Number(ch5.value) >= 132) {
+        ch5.value = '36';
         toast('5G 160MHz 已自动切至 36 信道');
       }
     };
@@ -1480,23 +2559,59 @@
         radios: {}
       };
       const origRadios = { '2g': r2, '5g': r5, '6g': r6 };
-      ['2g', '5g', '6g'].forEach(k => {
-        payload.radios[k] = {
-          enabled: document.getElementById('wf-en-' + k).checked,
-          ssid: document.getElementById('wf-ssid-' + k).value.trim(),
-          key: document.getElementById('wf-key-' + k).value,
-          encryption: k === '6g' ? 'sae' : (origRadios[k].encryption || 'sae-mixed'),
-          channel: Number(document.getElementById('wf-ch-' + k).value),
-          htmode: document.getElementById('wf-bw-' + k).value,
-          txpower: Number(document.getElementById('wf-tx-' + k).value)
-        };
-      });
+      const bandNames = { '2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz' };
+      for (const k of ['2g', '5g', '6g']) {
+        const orig = origRadios[k] || {};
+        const enabled = document.getElementById('wf-en-' + k).checked;
+        const ssid = document.getElementById('wf-ssid-' + k).value.trim();
+        const key = document.getElementById('wf-key-' + k).value;
+        const channel = Number(document.getElementById('wf-ch-' + k).value);
+        const htmode = document.getElementById('wf-bw-' + k).value;
+        const txRaw = document.getElementById('wf-tx-' + k).value.trim();
+        const txpower = Number(txRaw);
+        let encryption = k === '6g' ? 'sae' : (orig.encryption || 'sae-mixed');
+        if (encryption === 'none' && key.length > 0) encryption = 'sae-mixed';
+
+        const origCh = (Number.isFinite(Number(orig.channel)) && Number(orig.channel) > 0) ? Number(orig.channel) : (k === '2g' ? 11 : (k === '5g' ? 36 : 37));
+        const origBw = String(orig.htmode || '').trim();
+        const isEdited = ssid !== String(orig.ssid || '').trim() ||
+          key !== String(orig.key || '') ||
+          channel !== origCh ||
+          (origBw && htmode !== origBw) ||
+          txpower !== Number(orig.txpower || 20);
+
+        if (enabled || isEdited) {
+          const ssidBytes = (typeof TextEncoder === 'function')
+            ? new TextEncoder().encode(ssid).length
+            : unescape(encodeURIComponent(ssid)).length;
+          if (ssidBytes < 1 || ssidBytes > 32) {
+            return toast(`${bandNames[k]} SSID 长度须为 1~32 UTF-8 字节`, true);
+          }
+          if (encryption !== 'none' && (key.length < 8 || key.length > 63)) {
+            return toast(`${bandNames[k]} 密码长度须为 8~63 位字符`, true);
+          }
+          if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 26) {
+            return toast(`${bandNames[k]} 发射功率须在 8~26 dBm 之间`, true);
+          }
+        }
+
+        payload.radios[k] = { enabled, ssid, key, encryption, channel, htmode, txpower };
+      }
+
       btn.disabled = true;
       try {
         const res = await api('wifi_set', payload);
-        if (state && res && res.ok) state.wifi = res;
-        toast(res.rolled_back ? (res.warning || '已自动回滚') : 'Wi-Fi 7 设置已保存，后台正在应用射频');
-        renderWifi();
+        if (res && res.ok) {
+          if (state) state.wifi = res;
+          toast(res.rolled_back ? (res.warning || '已自动回滚') : 'Wi-Fi 7 设置已保存，后台正在应用射频', !!res.rolled_back);
+          if (curTab === 'wifi') renderWifi();
+        } else {
+          if (curTab === 'wifi') renderWifi();
+          toast('保存无线设置失败: ' + ((res && res.error) || '参数无效'), true);
+        }
+      } catch (err) {
+        if (curTab === 'wifi') renderWifi();
+        if (!err || err.message !== 'AUTH') toast('保存无线设置失败: 网络连接异常', true);
       } finally {
         btn.disabled = false;
       }
@@ -1504,6 +2619,7 @@
   }
 
   // ---------- TAB 4: VOICE CALL, SMS & OPENCLASH ----------
+  let lastVoiceCallState = 'idle';
   let lastVoiceInCall = false;
   let lastVoiceVmActive = false;
   let lastVmUnread = -1;
@@ -1519,6 +2635,7 @@
   function getMergedVoice() {
     const sv = (state && state.voice) || {};
     const vd = voiceData || {};
+    const useSvLive = !!(sv.call_state && stateVoiceTs > voiceDataTs && (stateVoiceTs - voiceDataTs) >= 1800);
     return Object.assign({
       enabled: true,
       ims_registered: false,
@@ -1552,7 +2669,7 @@
       vm_unread: 0,
       voicemails: [],
       history: []
-    }, sv, vd, (sv.call_state ? {
+    }, sv, vd, (useSvLive ? {
       call_state: sv.call_state,
       call_dir: sv.call_dir,
       remote_number: sv.remote_number,
@@ -1592,12 +2709,15 @@
     }
 
     if (curTab === 'hub' && hubSub === 'voice') {
-      if (lastVmUnread >= 0 && vmUnread !== lastVmUnread && !isVmAudioPlaying()) {
+      const ae = document.activeElement;
+      const isEditingVoiceCfg = !!(ae && ae.id && (ae.id === 'vc-vm-cnum' || ae.id.startsWith('vc-sip-')));
+      if (lastVmUnread >= 0 && vmUnread !== lastVmUnread && !isVmAudioPlaying() && !isEditingVoiceCfg) {
         lastVmUnread = vmUnread;
         loadHubData();
         return;
       }
-      if ((inCall !== lastVoiceInCall || vmAct !== lastVoiceVmActive) && !isVmAudioPlaying()) {
+      if ((cst !== lastVoiceCallState || inCall !== lastVoiceInCall || vmAct !== lastVoiceVmActive) && !isVmAudioPlaying() && !isEditingVoiceCfg) {
+        lastVoiceCallState = cst;
         lastVoiceInCall = inCall;
         lastVoiceVmActive = vmAct;
         loadHubData();
@@ -1659,18 +2779,30 @@
       voiceAudio.dialGuardUntil = Date.now() + 6000;
       if (window.isSecureContext) await startWebVoiceAudio();
       voiceAudio.dialGuardUntil = Date.now() + 6000;
-      await api('voice_answer', {});
+      const r = await api('voice_answer', {});
+      applyFreshVoiceData(r);
+      const vr = await api('voice_status').catch(() => null);
+      if (vr) applyFreshVoiceData(vr);
+      updateCallFloat();
       pollStatus(false);
     };
     const vmBtn = document.getElementById('cf-vm-btn');
     if (vmBtn) vmBtn.onclick = async () => {
-      await api('voice_divert_vm', {});
+      const r = await api('voice_divert_vm', {});
+      applyFreshVoiceData(r);
+      const vr = await api('voice_status').catch(() => null);
+      if (vr) applyFreshVoiceData(vr);
       toast('已转入语音信箱自动答录');
+      updateCallFloat();
       pollStatus(false);
     };
     const muteBtn = document.getElementById('cf-mute-btn');
     if (muteBtn) muteBtn.onclick = async () => {
-      await api('voice_mute', { muted: !v.muted });
+      const r = await api('voice_mute', { muted: !v.muted });
+      applyFreshVoiceData(r);
+      const vr = await api('voice_status').catch(() => null);
+      if (vr) applyFreshVoiceData(vr);
+      updateCallFloat();
       pollStatus(false);
     };
     const audBtn = document.getElementById('cf-aud-btn');
@@ -1680,8 +2812,12 @@
     };
     const hupBtn = document.getElementById('cf-hup-btn');
     if (hupBtn) hupBtn.onclick = async () => {
-      await api('voice_hangup', {});
+      const r = await api('voice_hangup', {});
+      applyFreshVoiceData(r);
       stopWebVoiceAudio(true);
+      const vr = await api('voice_status').catch(() => null);
+      if (vr) applyFreshVoiceData(vr);
+      updateCallFloat();
       pollStatus(false);
     };
   }
@@ -1714,6 +2850,10 @@
         b.remove();
       }
     }
+    const voiceSeg = document.querySelector('[data-hsub="voice"]');
+    if (voiceSeg) {
+      voiceSeg.innerHTML = `语音通话${vmU > 0 ? `<span style="display:inline-block;margin-left:5px;padding:0 6px;min-width:16px;height:16px;line-height:16px;border-radius:8px;background:#ef4444;color:#fff;font-size:11px;font-weight:700;vertical-align:middle;">${vmU > 99 ? '99+' : vmU}</span>` : ''}`;
+    }
     const smsSeg = document.querySelector('[data-hsub="sms"]');
     if (smsSeg) {
       smsSeg.innerHTML = `短信收发${smsU > 0 ? `<span style="display:inline-block;margin-left:5px;padding:0 6px;min-width:16px;height:16px;line-height:16px;border-radius:8px;background:#ef4444;color:#fff;font-size:11px;font-weight:700;vertical-align:middle;">${smsU > 99 ? '99+' : smsU}</span>` : ''}`;
@@ -1722,10 +2862,12 @@
 
   async function loadHubData() {
     if (hubSub === 'voice') {
-      voiceData = await api('voice_status').catch(() => voiceData || {});
+      const vr = await api('voice_status').catch(() => null);
+      if (vr) applyFreshVoiceData(vr);
     } else if (hubSub === 'oc') {
       ocData = await api('oc_proxies').catch(() => ({}));
     } else {
+      smsPendingReload = false;
       const [smRes, bkRes] = await Promise.all([
         api('sms_list').catch(() => ({})),
         api('bark_status').catch(() => (barkData || {}))
@@ -1759,6 +2901,7 @@
       const cst = v.call_state || 'idle';
       const vmAct = !!v.vm_active;
       const inCall = ['incoming', 'dialing', 'alerting', 'active', 'holding', 'ending'].includes(cst);
+      lastVoiceCallState = cst;
       lastVoiceInCall = inCall;
       lastVoiceVmActive = vmAct;
       lastVmUnread = vmUnreadBadge;
@@ -2051,6 +3194,7 @@
           toast((r && (r.last_error || r.error)) || '呼叫失败', true);
           await loadHubData();
         } else {
+          applyFreshVoiceData(r);
           voiceAudio.dialGuardUntil = Date.now() + 6000;
           await loadHubData();
           pollStatus(false);
@@ -2073,41 +3217,53 @@
         voiceAudio.dialGuardUntil = Date.now() + 6000;
         if (secOk) await startWebVoiceAudio();
         voiceAudio.dialGuardUntil = Date.now() + 6000;
-        await api('voice_answer', {});
+        const r = await api('voice_answer', {});
+        applyFreshVoiceData(r);
         await loadHubData();
       };
       const divVmBtn = document.getElementById('vc-divert-vm-btn');
       if (divVmBtn) divVmBtn.onclick = async () => {
-        await api('voice_divert_vm', {});
+        const r = await api('voice_divert_vm', {});
+        applyFreshVoiceData(r);
         toast('已将来电转入语音信箱自动答录');
         await loadHubData();
       };
       const hupBtn = document.getElementById('vc-hup-btn');
       if (hupBtn) hupBtn.onclick = async () => {
-        await api('voice_hangup', {});
+        const r = await api('voice_hangup', {});
+        applyFreshVoiceData(r);
         stopWebVoiceAudio(true);
-        setTimeout(loadHubData, 400);
+        setTimeout(() => {
+          if (curTab === 'hub' && hubSub === 'voice') loadHubData();
+        }, 400);
       };
       const muteBtn = document.getElementById('vc-mute-btn');
       if (muteBtn) muteBtn.onclick = async () => {
-        await api('voice_mute', { muted: !v.muted });
+        const r = await api('voice_mute', { muted: !v.muted });
+        applyFreshVoiceData(r);
         await loadHubData();
       };
       const volBtn = document.getElementById('vc-vol-btn');
       if (volBtn) volBtn.onclick = async () => {
         const nextVol = (v.volume >= 100) ? 50 : Math.min(100, (v.volume || 85) + 15);
-        await api('voice_volume', { volume: nextVol });
+        const r = await api('voice_volume', { volume: nextVol });
+        applyFreshVoiceData(r);
         await loadHubData();
       };
 
       document.getElementById('vc-master-sw').onchange = async (ev) => {
         const en = ev.target.checked;
         toast(en ? '正在启用 VoNR/VoLTE 语音与 DSP 引擎 (首次切换约需 5-10 秒)...' : '正在关闭语音总开关并恢复纯数据模式...');
-        const r = await api('voice_set', { enabled: en });
-        if (r && r.ok) voiceData = r;
-        await pollStatus(false);
-        renderHub();
-        toast(en ? '语音通话模块已开启' : '已切换为纯流量/仅短信模式');
+        const r = await api('voice_set', { enabled: en }).catch(() => ({ ok: false }));
+        if (r && r.ok) {
+          applyFreshVoiceData(r);
+          await pollStatus(false);
+          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          toast(en ? '语音通话模块已开启' : '已切换为纯流量/仅短信模式');
+        } else {
+          ev.target.checked = !en;
+          toast((r && r.error) || '切换语音总开关失败', true);
+        }
       };
 
       const saveVmCfg = async (showMsg) => {
@@ -2118,8 +3274,7 @@
           bark_voicemail: document.getElementById('vc-bark-vm').checked
         });
         if (r && r.ok) {
-          voiceData = r;
-          if (state && state.voice) state.voice.vm_enabled = r.vm_enabled;
+          applyFreshVoiceData(r);
           if (showMsg) toast('语音信箱设置已保存');
           if (!isVmAudioPlaying()) renderHub();
         } else if (showMsg) {
@@ -2139,25 +3294,28 @@
       const vmReadAll = document.getElementById('vc-vm-readall');
       if (vmReadAll) vmReadAll.onclick = async () => {
         const r = await api('voice_vm_read', { id: 'all' });
-        if (r && r.ok) voiceData = r;
+        if (r && r.ok) applyFreshVoiceData(r);
+        updateHubBadgesLive();
         await pollStatus(false);
-        renderHub();
+        if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
       };
       const vmClear = document.getElementById('vc-vm-clear');
       if (vmClear) vmClear.onclick = async () => {
         const r = await api('voice_vm_delete', { id: 'all' });
-        if (r && r.ok) voiceData = r;
+        if (r && r.ok) applyFreshVoiceData(r);
+        updateHubBadgesLive();
         toast('已清空全部语音留言');
         await pollStatus(false);
-        renderHub();
+        if (curTab === 'hub' && hubSub === 'voice') renderHub();
       };
       document.querySelectorAll('.vc-vm-del-btn').forEach(btn => {
         btn.onclick = async () => {
           const r = await api('voice_vm_delete', { id: btn.dataset.vmid });
-          if (r && r.ok) voiceData = r;
+          if (r && r.ok) applyFreshVoiceData(r);
+          updateHubBadgesLive();
           toast('已删除该条留言');
           await pollStatus(false);
-          renderHub();
+          if (curTab === 'hub' && hubSub === 'voice') renderHub();
         };
       });
       document.querySelectorAll('.vm-audio-el').forEach(aud => {
@@ -2173,23 +3331,36 @@
               b.className = 'badge b-gray vm-badge-el';
               b.textContent = '已读';
             }
-            const r = await api('voice_vm_read', { id });
+            const nextUnread = Math.max(0, Number(getMergedVoice().vm_unread || 1) - 1);
+            if (voiceData) voiceData.vm_unread = nextUnread;
+            if (state && state.voice) state.voice.vm_unread = nextUnread;
+            voiceDataTs = Date.now();
+            lastVmUnread = nextUnread;
+            updateHubBadgesLive();
+            const r = await api('voice_vm_read', { id }).catch(() => null);
             if (r && r.ok) {
-              voiceData = r;
-              if (state && state.voice) state.voice.vm_unread = r.vm_unread;
+              applyFreshVoiceData(r);
               lastVmUnread = Number(r.vm_unread || 0);
+              updateHubBadgesLive();
             }
           }
         });
       });
 
-      document.getElementById('vc-pass-eye').onclick = () => {
-        showSipPass = !showSipPass;
-        renderHub();
-      };
-      document.getElementById('vc-pass-copy').onclick = () => {
-        if (navigator.clipboard && v.sip_pass) navigator.clipboard.writeText(v.sip_pass);
-        toast('已复制 SIP 分机密码');
+      const passEyeBtn = document.getElementById('vc-pass-eye');
+      if (passEyeBtn) {
+        passEyeBtn.onclick = () => {
+          showSipPass = !showSipPass;
+          const passEl = document.getElementById('vc-sip-pass');
+          if (passEl) passEl.type = showSipPass ? 'text' : 'password';
+          passEyeBtn.textContent = showSipPass ? '隐藏' : '显示';
+        };
+      }
+      document.getElementById('vc-pass-copy').onclick = async () => {
+        const passEl = document.getElementById('vc-sip-pass');
+        const livePass = (passEl && passEl.value) ? passEl.value : (v.sip_pass || '');
+        const ok = await copyText(livePass);
+        toast(ok ? '已复制 SIP 分机密码' : '复制失败，请长按手动复制', !ok);
       };
       document.getElementById('vc-save-cfg-btn').onclick = async () => {
         const r = await api('voice_set', {
@@ -2202,9 +3373,9 @@
           bark_missed: document.getElementById('vc-bark-miss').checked
         });
         if (r && r.ok) {
-          voiceData = r;
+          applyFreshVoiceData(r);
           toast('SIP 分机与通话推送设置已保存');
-          renderHub();
+          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
         } else {
           toast('保存设置失败', true);
         }
@@ -2212,9 +3383,10 @@
 
       const clrBtn = document.getElementById('vc-clr-hist');
       if (clrBtn) clrBtn.onclick = async () => {
-        voiceData = await api('voice_clear_history', {});
+        const r = await api('voice_clear_history', {});
+        if (r && r.ok !== false) applyFreshVoiceData(r);
         toast('通话记录已清空');
-        renderHub();
+        if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
       };
       document.querySelectorAll('.vc-redial-btn').forEach(b => {
         b.onclick = () => {
@@ -2268,7 +3440,7 @@
           <section class="card">
             <div class="row-between" style="margin-bottom:10px;">
               <h3 class="sec-title" style="margin:0;">策略组：${esc(g.name)}</h3>
-              <button class="icon-btn oc-test-grp" data-nodes="${esc((g.all || []).join('||'))}">测试延迟</button>
+              <button class="icon-btn oc-test-grp" data-grp="${esc(g.name)}">测试延迟</button>
             </div>
             <div class="node-grid">
               ${(g.all || []).map(n => {
@@ -2286,9 +3458,24 @@
       `;
 
       document.getElementById('oc-en-sw').onchange = async (ev) => {
-        toast(ev.target.checked ? '正在启动 OpenClash...' : '正在停止 OpenClash...');
-        await api('oc_toggle', { enabled: ev.target.checked });
-        setTimeout(loadHubData, 3500);
+        const enabled = ev.target.checked;
+        toast(enabled ? '正在启动 OpenClash...' : '正在停止 OpenClash...');
+        const r = await api('oc_toggle', { enabled }).catch(() => ({ ok: false }));
+        if (r && r.ok === false) {
+          ev.target.checked = !enabled;
+          toast((r && r.error) || 'OpenClash 切换失败', true);
+          return;
+        }
+        if (ocData) ocData.running = enabled;
+        if (state && state.proxy) state.proxy.running = enabled;
+        setTimeout(async () => {
+          const [od] = await Promise.all([
+            api('oc_proxies').catch(() => null),
+            pollStatus(false)
+          ]);
+          if (od && typeof od === 'object') ocData = od;
+          if (curTab === 'hub' && hubSub === 'oc' && !isMainViewInputFocused()) renderHub();
+        }, 3500);
       };
       document.querySelectorAll('.oc-mode-btn').forEach(b => {
         b.onclick = async () => {
@@ -2306,13 +3493,26 @@
       });
       document.querySelectorAll('.oc-test-grp').forEach(b => {
         b.onclick = async () => {
-          const list = (b.dataset.nodes || '').split('||').filter(Boolean);
+          const grp = b.dataset.grp || '';
+          const list = (ocData && ocData.proxies && ocData.proxies[grp] && ocData.proxies[grp].all) || [];
+          if (!list.length) return toast('该策略组暂无可测速节点');
+          b.disabled = true;
           toast('正在并发测速...');
-          await Promise.all(list.map(async n => {
-            const r = await api('oc_delay', { node: n }).catch(() => ({}));
-            delays[n] = r.delay || -1;
-          }));
-          renderHub();
+          try {
+            let idx = 0;
+            const concurrency = Math.min(6, list.length);
+            const workers = Array.from({ length: concurrency }, async () => {
+              while (idx < list.length) {
+                const n = list[idx++];
+                const r = await api('oc_delay', { node: n }).catch(() => ({}));
+                delays[n] = (r && r.delay) ? r.delay : -1;
+              }
+            });
+            await Promise.all(workers);
+          } finally {
+            b.disabled = false;
+          }
+          if (curTab === 'hub' && hubSub === 'oc') renderHub();
           toast('节点测速完成');
         };
       });
@@ -2423,15 +3623,15 @@
           toast('短信已删除');
           loadHubData();
         };
-        document.getElementById('sms-copy-full-btn').onclick = () => {
-          if (navigator.clipboard) navigator.clipboard.writeText(m.text || '');
-          toast('已复制短信全文');
+        document.getElementById('sms-copy-full-btn').onclick = async () => {
+          const ok = await copyText(m.text || '');
+          toast(ok ? '已复制短信全文' : '复制失败，请长按手动复制', !ok);
         };
         const otpBtn = document.getElementById('sms-detail-copy-code');
         if (otpBtn) {
-          otpBtn.onclick = () => {
-            if (navigator.clipboard) navigator.clipboard.writeText(otpBtn.dataset.code);
-            toast('已复制验证码 ' + otpBtn.dataset.code);
+          otpBtn.onclick = async () => {
+            const ok = await copyText(otpBtn.dataset.code || '');
+            toast(ok ? ('已复制验证码 ' + otpBtn.dataset.code) : '复制失败，请长按手动复制', !ok);
           };
         }
         const replyToEl = document.getElementById('sms-reply-to');
@@ -2613,35 +3813,39 @@
           if (smsPushCfgOpen) {
             smsComposeOpen = false;
             if (!barkData) barkData = await api('bark_status').catch(() => ({}));
+          } else if (smsPendingReload) {
+            smsPendingReload = false;
+            await loadHubData();
+            return;
           }
           renderHub();
         };
         if (smsPushCfgOpen) {
           const collectMp = () => {
             const g = (id) => document.getElementById(id);
-            const wcUrl = (g('mp-wecom-url').value || '').trim();
-            const tgTok = (g('mp-tg-token').value || '').trim();
-            const tgCid = (g('mp-tg-chatid').value || '').trim();
-            const whUrl = (g('mp-wh-url').value || '').trim();
-            const bkKey = (g('mp-bark-key').value || '').trim();
+            const wcUrl = ((g('mp-wecom-url') && g('mp-wecom-url').value) || '').trim();
+            const tgTok = ((g('mp-tg-token') && g('mp-tg-token').value) || '').trim();
+            const tgCid = ((g('mp-tg-chatid') && g('mp-tg-chatid').value) || '').trim();
+            const whUrl = ((g('mp-wh-url') && g('mp-wh-url').value) || '').trim();
+            const bkKey = ((g('mp-bark-key') && g('mp-bark-key').value) || '').trim();
             return {
-              enabled: g('mp-en').checked,
-              wecom_enabled: g('mp-wecom-en').checked || (smsPushTab === 'wecom' && !!wcUrl),
+              enabled: !!(g('mp-en') && g('mp-en').checked),
+              wecom_enabled: !!(g('mp-wecom-en') && g('mp-wecom-en').checked),
               wecom_webhook: wcUrl,
-              tg_enabled: g('mp-tg-en').checked || (smsPushTab === 'tg' && !!tgTok && !!tgCid),
+              tg_enabled: !!(g('mp-tg-en') && g('mp-tg-en').checked),
               tg_bot_token: tgTok,
               tg_chat_id: tgCid,
-              tg_api_base: (g('mp-tg-api').value || 'https://api.telegram.org').trim(),
-              webhook_enabled: g('mp-wh-en').checked || (smsPushTab === 'webhook' && !!whUrl),
+              tg_api_base: ((g('mp-tg-api') && g('mp-tg-api').value) || 'https://api.telegram.org').trim(),
+              webhook_enabled: !!(g('mp-wh-en') && g('mp-wh-en').checked),
               webhook_url: whUrl,
-              webhook_method: g('mp-wh-method').value || 'POST',
-              webhook_headers: (g('mp-wh-headers').value || '').trim(),
-              webhook_body: (g('mp-wh-body').value || '').trim(),
-              bark_enabled: g('mp-bark-en').checked || (smsPushTab === 'bark' && !!bkKey),
+              webhook_method: (g('mp-wh-method') && g('mp-wh-method').value) || 'POST',
+              webhook_headers: ((g('mp-wh-headers') && g('mp-wh-headers').value) || '').trim(),
+              webhook_body: ((g('mp-wh-body') && g('mp-wh-body').value) || '').trim(),
+              bark_enabled: !!(g('mp-bark-en') && g('mp-bark-en').checked),
               device_key: bkKey,
-              server: (g('mp-bark-server').value || 'https://api.day.app').trim(),
-              auto_read_sms: g('mp-read-sms').checked,
-              auto_read_missed_call: g('mp-read-mc').checked
+              server: ((g('mp-bark-server') && g('mp-bark-server').value) || 'https://api.day.app').trim(),
+              auto_read_sms: !!(g('mp-read-sms') && g('mp-read-sms').checked),
+              auto_read_missed_call: !!(g('mp-read-mc') && g('mp-read-mc').checked)
             };
           };
           document.querySelectorAll('.mp-tab-btn').forEach(tb => {
@@ -2668,8 +3872,10 @@
             const r = await api('bark_set', payload).catch(() => ({}));
             if (r && r.ok) {
               barkData = r;
+              if (state && r.channel_label != null) state.bark_channels = r.channel_label;
               toast(payload.enabled ? ('推送已保存并启用 (' + (r.channel_label || '') + ')') : '推送配置已保存');
-              await pollStatus(true);
+              await pollStatus(false);
+              if (curTab === 'hub' && hubSub === 'sms') renderHub();
             } else {
               toast('保存失败：' + ((r && r.error) || '未知错误'), true);
             }
@@ -2768,13 +3974,10 @@
 
   // ---------- TAB 5: SCREEN, POWER & SYSTEM ----------
   let cachedCustomThemes = null;
-  function renderSys() {
-    const sys = (state && state.system) || {};
-    const p = (state && state.power) || {};
-    const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
-    const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
-    const chgSusp = !!(p.chg_suspend ?? p.charge_suspend);
-    const curTheme = Number(scr.theme || 0);
+  let themeListLoading = false;
+
+  function buildThemeOptionsHtml(selectedTheme) {
+    const sel = Number(selectedTheme || 0);
     const baseThemes = [
       [0, '地球 · 深空'],
       [1, '极光 · 星云'],
@@ -2786,28 +3989,52 @@
         ? cachedCustomThemes.map((ct, idx) => [4 + idx, `${ct.name || ('自制 ' + (idx + 1))} (自制)`])
         : []
     );
-    if (cachedCustomThemes === null) {
-      cachedCustomThemes = [];
+    if (sel >= 4 && !allThemes.some(([v]) => v === sel)) {
+      allThemes.push([sel, `自定义主题 #${sel}`]);
+    }
+    return allThemes.map(([v, l]) =>
+      `<option value="${v}" ${sel === v ? 'selected' : ''}>${esc(l)}</option>`
+    ).join('');
+  }
+
+  function renderSys() {
+    const sys = (state && state.system) || {};
+    const p = (state && state.power) || {};
+    const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
+    const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
+    const chgSusp = !!(p.chg_suspend ?? p.charge_suspend);
+    const curTheme = Number(scr.theme || 0);
+    let prevTheme = curTheme;
+
+    if (cachedCustomThemes === null && !themeListLoading) {
+      themeListLoading = true;
       api('theme_list').then(r => {
-        if (r && r.ok && Array.isArray(r.custom_themes)) {
-          cachedCustomThemes = r.custom_themes;
-          if (curTab === 'sys') renderSys();
+        if (r && r.ok) {
+          cachedCustomThemes = Array.isArray(r.custom_themes) ? r.custom_themes : [];
+          const selEl = document.getElementById('sc-theme');
+          if (selEl) {
+            const liveTheme = Number(selEl.value || ((state && state.system && state.system.screen && state.system.screen.theme) ?? 0));
+            selEl.innerHTML = buildThemeOptionsHtml(liveTheme);
+            selEl.value = String(liveTheme);
+          }
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        themeListLoading = false;
+      });
     }
 
     document.getElementById('main-view').innerHTML = `
       <section class="card">
         <div class="row-between" style="margin-bottom:8px;">
           <h3 class="sec-title" style="margin:0;">电源与反向供电</h3>
-          <span class="badge ${rcm > 0 ? 'b-amber' : 'b-gray'}">${rcm === 2 ? '18W 快充' : (rcm === 1 ? '供电+供网' : '反向供电关闭')}</span>
+          <span class="badge ${rcm > 0 ? 'b-amber' : 'b-gray'}" id="rc-mode-badge">${rcm === 2 ? '18W 快充' : (rcm === 1 ? '供电+供网' : '反向供电关闭')}</span>
         </div>
         <div class="seg-bar" style="margin-bottom:8px;">
           ${[[0, '关闭'], [1, '供电+供网'], [2, '18W 快充']].map(([v, l]) =>
             `<button class="seg-btn ${rcm === v ? 'active' : ''} rc-mode-btn" data-rcm="${v}">${l}</button>`
           ).join('')}
         </div>
-        <div class="muted" style="margin-bottom:10px;">
+        <div class="muted" style="margin-bottom:10px;" id="rc-mode-desc">
           ${rcm === 2
             ? '启用 18W 快充芯片供电（仅对外充电，暂停 USB 有线网络）'
             : (rcm === 1
@@ -2832,9 +4059,7 @@
         <div class="row-between" style="margin-bottom:12px;">
           <span>机身小屏幕主题</span>
           <select id="sc-theme" class="ios-select" style="width:168px;padding:6px 10px;">
-            ${allThemes.map(([v, l]) =>
-              `<option value="${v}" ${curTheme === v ? 'selected' : ''}>${esc(l)}</option>`
-            ).join('')}
+            ${buildThemeOptionsHtml(curTheme)}
           </select>
         </div>
         <div class="row-between" style="margin-bottom:6px;">
@@ -2889,27 +4114,79 @@
       </section>
     `;
 
+    const applyRcModeDom = (mVal) => {
+      document.querySelectorAll('.rc-mode-btn').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.rcm) === mVal);
+      });
+      const badgeEl = document.getElementById('rc-mode-badge');
+      if (badgeEl) {
+        badgeEl.className = 'badge ' + (mVal > 0 ? 'b-amber' : 'b-gray');
+        badgeEl.textContent = mVal === 2 ? '18W 快充' : (mVal === 1 ? '供电+供网' : '反向供电关闭');
+      }
+      const descEl = document.getElementById('rc-mode-desc');
+      if (descEl) {
+        descEl.textContent = mVal === 2
+          ? '启用 18W 快充芯片供电（仅对外充电，暂停 USB 有线网络）'
+          : (mVal === 1
+              ? '为外部设备供电，同时提供 USB 有线网络共享'
+              : '仅受电并提供 USB 有线网络，不对外供电');
+      }
+    };
     document.querySelectorAll('.rc-mode-btn').forEach(btn => {
       btn.onclick = async () => {
         const mode = Number(btn.dataset.rcm);
-        const r = await api('reverse_charge', { mode });
-        if (r && r.ok) {
-          await pollStatus(true);
-          toast(mode === 2 ? '反向供电：18W 快充模式' : (mode === 1 ? '反向供电：供电与 USB 网络' : '反向供电：已关闭'));
-        } else {
-          toast((r && r.error) || '切换反向供电模式失败', true);
+        const prevMode = Number(((state && state.power) && (state.power.rev_chg_mode ?? state.power.reverse_charge_mode)) || 0);
+        applyRcModeDom(mode);
+        document.querySelectorAll('.rc-mode-btn').forEach(b => { b.disabled = true; });
+        try {
+          const r = await api('reverse_charge', { mode });
+          if (r && r.ok !== false) {
+            if (state) {
+              if (!state.power) state.power = {};
+              state.power.rev_chg_mode = mode;
+              state.power.reverse_charge_mode = mode;
+            }
+            revChgOptimistic = mode;
+            revChgOptimisticUntil = Date.now() + 2500;
+            updateHeader(state);
+            toast(mode === 2 ? '反向供电：18W 快充模式' : (mode === 1 ? '反向供电：供电与 USB 网络' : '反向供电：已关闭'));
+            setTimeout(() => pollStatus(false), 2200);
+          } else {
+            applyRcModeDom(prevMode);
+            toast((r && r.error) || '切换反向供电模式失败', true);
+          }
+        } catch (e) {
+          applyRcModeDom(prevMode);
+          if (!e || e.message !== 'AUTH') toast('切换反向供电模式失败', true);
+        } finally {
+          document.querySelectorAll('.rc-mode-btn').forEach(b => { b.disabled = false; });
         }
       };
     });
     document.getElementById('pwr-bypass').onchange = async (ev) => {
       const enabled = ev.target.checked;
-      const r = await api('charge_suspend', { enabled });
-      if (r && r.ok) {
-        await pollStatus(true);
-        toast(enabled ? '已启用充电保护（旁路直供）' : '已恢复电池正常充电');
-      } else {
+      ev.target.disabled = true;
+      try {
+        const r = await api('charge_suspend', { enabled });
+        if (r && r.ok !== false) {
+          if (state) {
+            if (!state.power) state.power = {};
+            state.power.chg_suspend = enabled;
+            state.power.charge_suspend = enabled;
+          }
+          chgSuspOptimistic = enabled;
+          chgSuspOptimisticUntil = Date.now() + 2500;
+          toast(enabled ? '已启用充电保护（旁路直供）' : '已恢复电池正常充电');
+          setTimeout(() => pollStatus(false), 2200);
+        } else {
+          ev.target.checked = !enabled;
+          toast((r && r.error) || '切换充电保护失败', true);
+        }
+      } catch (e) {
         ev.target.checked = !enabled;
-        toast((r && r.error) || '切换充电保护失败', true);
+        if (!e || e.message !== 'AUTH') toast('切换充电保护失败', true);
+      } finally {
+        ev.target.disabled = false;
       }
     };
 
@@ -2919,26 +4196,86 @@
     if (thEl) {
       thEl.onchange = async () => {
         const nextTheme = Number(thEl.value);
-        await api('screen_set', { theme: nextTheme });
-        await pollStatus(true);
-        toast('已切换机身小屏幕主题');
+        thEl.disabled = true;
+        try {
+          const r = await api('screen_set', { theme: nextTheme });
+          if (r && r.ok !== false) {
+            prevTheme = nextTheme;
+            if (state) {
+              if (!state.system) state.system = {};
+              state.system.screen = Object.assign({}, state.system.screen || scr, { theme: nextTheme });
+            }
+            screenOptimistic = Object.assign({}, screenOptimistic || {}, { theme: nextTheme });
+            screenOptimisticUntil = Date.now() + 2500;
+            toast('已切换机身小屏幕主题');
+            setTimeout(() => pollStatus(false), 2200);
+          } else {
+            thEl.value = String(prevTheme);
+            toast((r && r.error) || '切换屏幕主题失败', true);
+          }
+        } catch (e) {
+          thEl.value = String(prevTheme);
+          if (!e || e.message !== 'AUTH') toast('切换屏幕主题失败', true);
+        } finally {
+          thEl.disabled = false;
+        }
       };
     }
-    document.getElementById('sc-save-btn').onclick = async () => {
+    document.getElementById('sc-save-btn').onclick = async (ev) => {
+      const saveBtn = ev.currentTarget;
       const pinVal = (document.getElementById('sc-pin').value || '').trim();
       if (!/^\d{4}$/.test(pinVal)) {
-        toast('锁屏密码必须为 4 位数字');
+        toast('锁屏密码必须为 4 位数字', true);
         return;
       }
-      await api('screen_set', {
+      const prevScr = Object.assign({}, (state && state.system && state.system.screen) || scr);
+      const nextScr = {
         theme: Number(document.getElementById('sc-theme').value),
         brightness: Number(brEl.value),
         timeout_sec: Number(document.getElementById('sc-to').value),
         lock_enabled: document.getElementById('sc-lk').checked,
         dt2w: document.getElementById('sc-dt').checked,
         pin: pinVal
-      });
-      toast('机身屏幕与锁屏密码已生效');
+      };
+      const revertScreenForm = () => {
+        if (thEl && prevScr.theme != null) thEl.value = String(prevScr.theme);
+        if (brEl && prevScr.brightness != null) {
+          brEl.value = String(prevScr.brightness);
+          const lbl = document.getElementById('sc-br-lbl');
+          if (lbl) lbl.textContent = prevScr.brightness + '%';
+        }
+        const toEl = document.getElementById('sc-to');
+        if (toEl && prevScr.timeout_sec != null) toEl.value = String(prevScr.timeout_sec);
+        const lkEl = document.getElementById('sc-lk');
+        if (lkEl) lkEl.checked = !!prevScr.lock_enabled;
+        const dtEl = document.getElementById('sc-dt');
+        if (dtEl) dtEl.checked = !!prevScr.dt2w;
+        const pinEl = document.getElementById('sc-pin');
+        if (pinEl && prevScr.pin != null) pinEl.value = String(prevScr.pin);
+      };
+      saveBtn.disabled = true;
+      try {
+        const r = await api('screen_set', nextScr);
+        if (r && r.ok !== false) {
+          prevTheme = nextScr.theme;
+          if (state) {
+            if (!state.system) state.system = {};
+            state.system.screen = Object.assign({}, state.system.screen || {}, nextScr);
+          }
+          screenOptimistic = Object.assign({}, nextScr);
+          screenOptimisticUntil = Date.now() + 2500;
+          toast('机身屏幕与锁屏密码已生效');
+          setTimeout(() => pollStatus(false), 2200);
+        } else {
+          revertScreenForm();
+          toast((r && r.error) || '保存屏幕设置失败', true);
+        }
+      } catch (e) {
+        revertScreenForm();
+        if (!e || e.message !== 'AUTH') toast('保存屏幕设置失败', true);
+      } finally {
+        saveBtn.disabled = false;
+      }
     };
     document.getElementById('sys-at-btn').onclick = async () => {
       const cmd = document.getElementById('sys-at-in').value.trim();
@@ -2948,8 +4285,12 @@
       pre.textContent = r.response || r.error || '无返回';
     };
     document.getElementById('sys-reboot-btn').onclick = () => {
+      sigDetailReqId++;
+      sigDetailBusy = false;
       const sh = document.getElementById('sheet-modal');
-      document.getElementById('sheet-body').innerHTML = `
+      const body = document.getElementById('sheet-body');
+      body.className = 'sheet';
+      body.innerHTML = `
         <h3 style="margin-top:0;">确认重启 U60 Pro？</h3>
         <p class="muted">设备将在约 35 秒内重启回到 OpenWrt 25.12 并自动恢复 5G 与 OpenClash。</p>
         <div class="grid-2" style="margin-top:14px;">
@@ -2984,8 +4325,12 @@
       }
     }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" style="border-radius:14px;"><rect width="${sz}" height="${sz}" fill="#fff"/><path fill="#0f172a" d="${paths}"/></svg>`;
+    sigDetailReqId++;
+    sigDetailBusy = false;
     const modal = document.getElementById('sheet-modal');
-    document.getElementById('sheet-body').innerHTML = `
+    const body = document.getElementById('sheet-body');
+    body.className = 'sheet';
+    body.innerHTML = `
       <h3 style="margin:0 0 6px;">扫码连接 Wi-Fi 7</h3>
       <div class="muted" style="margin-bottom:12px;">SSID: <b style="color:#fff;">${esc(q.ssid)}</b></div>
       <div style="display:flex;justify-content:center;margin-bottom:14px;">${svg}</div>
@@ -2999,8 +4344,48 @@
   async function pollStatus(forceRender) {
     try {
       const st = await api('status');
+      const now = Date.now();
+      if (now < modePrefOptimisticUntil && modePrefOptimistic != null && st.modem) {
+        st.modem.mode_pref = modePrefOptimistic;
+      }
+      if (now < cellLockOptimisticUntil && cellLockOptimistic != null && st.modem) {
+        st.modem.cell_lock = Object.assign({}, st.modem.cell_lock || {}, cellLockOptimistic);
+      }
+      if (now < bandsResetOptimisticUntil && st.modem) {
+        st.modem.lte_bands = '';
+        st.modem.nr_sa_bands = '';
+      }
+      if (now < simSlotOptimisticUntil && simSlotOptimistic != null) {
+        st.current_sim = simSlotOptimistic;
+        if (st.modem) st.modem.current_sim = simSlotOptimistic;
+      }
+      if (now < revChgOptimisticUntil && revChgOptimistic != null && st.power) {
+        st.power.rev_chg_mode = revChgOptimistic;
+        st.power.reverse_charge_mode = revChgOptimistic;
+      }
+      if (now < chgSuspOptimisticUntil && chgSuspOptimistic != null && st.power) {
+        st.power.chg_suspend = chgSuspOptimistic;
+        st.power.charge_suspend = chgSuspOptimistic;
+      }
+      if (now < screenOptimisticUntil && screenOptimistic != null && st.system) {
+        st.system.screen = Object.assign({}, st.system.screen || {}, screenOptimistic);
+      }
+      if (st.voice) stateVoiceTs = now;
+
       const first = !state;
       state = st;
+      if (!initialVoiceFetched) {
+        initialVoiceFetched = true;
+        api('voice_status').then(vr => {
+          if (vr && vr.ok !== false) {
+            applyFreshVoiceData(vr);
+            updateHubBadgesLive();
+            updateCallFloat();
+            if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          }
+        }).catch(() => { initialVoiceFetched = false; });
+      }
+
       const curSmsUnread = Number((st.sms_unread ?? (st.modem && st.modem.sms_unread)) || 0);
       const curSmsCount = Number((st.modem && st.modem.sms_count) || 0);
       const curSmsTime = st.sms_latest_time || '';
@@ -3008,8 +4393,9 @@
       lastPolledSmsUnread = curSmsUnread;
       lastPolledSmsCount = curSmsCount;
       lastPolledSmsTime = curSmsTime;
-      if (smsChanged && smsData) {
-        smsData.unread_count = curSmsUnread;
+      if (smsChanged) {
+        if (smsData) smsData.unread_count = curSmsUnread;
+        smsPendingReload = true;
       }
 
       updateHeader(st);
@@ -3019,22 +4405,31 @@
         renderActiveTab();
       } else if (curTab === 'home') {
         patchHomeLive(st);
+      } else if (curTab === 'cell' && cellSub === 'nbr') {
+        patchNbrLockBanner();
       } else if (curTab === 'hub' && hubSub === 'voice') {
         patchVoiceLive(getMergedVoice());
-      } else if (curTab === 'hub' && hubSub === 'sms' && smsChanged) {
+      } else if (curTab === 'hub' && hubSub === 'sms' && (smsChanged || smsPendingReload)) {
         const ae = document.activeElement;
-        const isTypingSms = ae && (['sms-reply-txt', 'sms-reply-to', 'sms-txt', 'sms-to'].includes(ae.id) || /^mp-/.test(ae.id || ''));
+        const isTypingSms = !!(ae && (['sms-reply-txt', 'sms-reply-to', 'sms-txt', 'sms-to'].includes(ae.id) || /^mp-/.test(ae.id || '')));
         if (!isTypingSms && !smsPushCfgOpen) {
+          smsPendingReload = false;
           loadHubData();
+        } else {
+          smsPendingReload = true;
         }
       }
     } catch (e) {}
   }
 
   async function pollNeighborsOnce() {
+    if (nbrPollBusy) return;
+    if (document.visibilityState === 'hidden' || isLoginModalOpen()) return;
     if (curTab !== 'cell' || cellSub !== 'nbr' || !nbrStreaming) return;
+    nbrPollBusy = true;
     try {
       nbrData = await api('neighbors');
+      if (curTab !== 'cell' || cellSub !== 'nbr') return;
       if (nbrData && nbrData.sweeping) nbrSweepOptimisticUntil = 0;
       const isSw = !!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil);
       const box = document.getElementById('nbr-list');
@@ -3059,7 +4454,11 @@
         sbtn.disabled = isSw;
         sbtn.textContent = isSw ? '扫描中...' : '全频扫描';
       }
-    } catch (e) {}
+      patchNbrLockBanner();
+    } catch (e) {
+    } finally {
+      nbrPollBusy = false;
+    }
   }
 
   function renderActiveTab() {
@@ -3106,7 +4505,43 @@
     }
   };
 
-  setInterval(() => pollStatus(false), 2000);
-  setInterval(() => pollNeighborsOnce(), 1200);
-  pollStatus(true);
+  let statusPollTimer = null;
+  let statusPolling = false;
+  async function runStatusLoop(forceRender) {
+    if (statusPolling) return;
+    statusPolling = true;
+    const t0 = Date.now();
+    try {
+      if (forceRender || (document.visibilityState !== 'hidden' && !isLoginModalOpen())) {
+        await pollStatus(!!forceRender);
+      }
+    } finally {
+      statusPolling = false;
+      if (statusPollTimer) clearTimeout(statusPollTimer);
+      const delay = (document.visibilityState === 'hidden' || isLoginModalOpen())
+        ? 3000
+        : Math.max(150, 1000 - (Date.now() - t0));
+      statusPollTimer = setTimeout(() => runStatusLoop(false), delay);
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !isLoginModalOpen()) {
+      if (statusPollTimer) clearTimeout(statusPollTimer);
+      runStatusLoop(false);
+      if (curTab === 'cell' && cellSub === 'sig') pollSignalingOnce(false);
+      if (curTab === 'cell' && cellSub === 'nbr' && nbrStreaming) pollNeighborsOnce();
+    }
+  });
+
+  setInterval(() => {
+    if (document.visibilityState === 'hidden' || isLoginModalOpen()) return;
+    if (curTab === 'cell' && cellSub === 'sig') pollSignalingOnce(false);
+  }, 1500);
+
+  setInterval(() => {
+    if (document.visibilityState === 'hidden' || isLoginModalOpen()) return;
+    pollNeighborsOnce();
+  }, 1000);
+  runStatusLoop(true);
 })();

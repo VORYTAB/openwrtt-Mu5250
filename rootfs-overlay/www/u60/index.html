@@ -3,15 +3,40 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="U60 Pro">
-  <meta name="theme-color" content="#090d16">
+  <meta name="theme-color" content="#0b101c">
   <title>ZTE U60 Pro · 管理控制台</title>
   <link rel="manifest" href="/u60/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/u60/icon.svg">
   <link rel="apple-touch-icon" href="/u60/icon.svg">
-  <link rel="stylesheet" href="/u60/app.css?v=20261125v4">
+  <link rel="stylesheet" href="/u60/app.css?v=20261206v3">
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var isStandalone = !!window.navigator.standalone ||
+        (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+      if (isStandalone) root.classList.add('ios-pwa');
+      function syncViewport() {
+        var winH = window.innerHeight || root.clientHeight || 0;
+        var scr = window.screen;
+        var isLand = Math.abs(window.orientation || 0) === 90;
+        var scrH = scr ? (isLand ? (scr.width || 0) : (scr.height || 0)) : 0;
+        if (winH > 0) root.style.setProperty('--app-h', winH + 'px');
+        if (isStandalone && scrH > 0 && (scrH - winH) >= 20 && (scrH - winH) <= 100) {
+          root.classList.add('ios-pwa-inset-clipped');
+        } else {
+          root.classList.remove('ios-pwa-inset-clipped');
+        }
+      }
+      syncViewport();
+      window.addEventListener('resize', syncViewport);
+      window.addEventListener('orientationchange', function () { setTimeout(syncViewport, 80); });
+      window.addEventListener('pageshow', syncViewport);
+    })();
+  </script>
 </head>
 <body>
   <div id="app">
@@ -80,6 +105,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/u60/app.js?v=20261126v3"></script>
+  <script src="/u60/app.js?v=20261206v3"></script>
 </body>
 </html>

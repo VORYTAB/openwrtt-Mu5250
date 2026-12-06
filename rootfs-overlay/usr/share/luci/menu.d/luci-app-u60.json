@@ -21,7 +21,7 @@
 	},
 
 	"admin/modem/neighbors": {
-		"title": "邻区信号监测",
+		"title": "邻区信号与信令",
 		"order": 2,
 		"action": {
 			"type": "view",
@@ -38,9 +38,21 @@
 		}
 	},
 
+	"admin/modem/euicc": {
+		"title": "外插 eSIM 写卡",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "u60/euicc"
+		},
+		"depends": {
+			"acl": [ "luci-app-u60", "luci-app-u60-euicc" ]
+		}
+	},
+
 	"admin/modem/voice": {
 		"title": "语音通话与 SIP",
-		"order": 4,
+		"order": 5,
 		"action": {
 			"type": "view",
 			"path": "u60/voice"
@@ -49,7 +61,7 @@
 
 	"admin/modem/tools": {
 		"title": "短信与工具",
-		"order": 5,
+		"order": 6,
 		"action": {
 			"type": "view",
 			"path": "u60/tools"
@@ -58,7 +70,7 @@
 
 	"admin/modem/screen": {
 		"title": "机身屏幕与移动端",
-		"order": 6,
+		"order": 7,
 		"action": {
 			"type": "view",
 			"path": "u60/screen"

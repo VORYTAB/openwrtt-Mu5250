@@ -173,7 +173,29 @@ return view.extend({
 		var self = this;
 		var applying = !!wf.applying;
 		var idleSleeping = !!wf.idle_sleeping;
+		this.idleSleeping = idleSleeping;
 		var canSyncChecks = (Date.now() > this.dirtyToggleUntil);
+
+		var idleMin = (wf.idle_off_min != null) ? Number(wf.idle_off_min) : 10;
+		var idleCard = document.getElementById('u60-wf-idle-card');
+		var idleTitle = document.getElementById('u60-wf-idle-title');
+		var wakeBtn = document.getElementById('u60-wf-wake-btn');
+		var idleSel = document.getElementById('u60-wf-idle-min');
+		if (idleCard) {
+			idleCard.style.border = '1px solid ' + (idleSleeping ? 'rgba(245,158,11,0.55)' : 'rgba(148,163,184,0.22)');
+		}
+		if (idleTitle) {
+			idleTitle.textContent = idleSleeping
+				? '空闲休眠中：无线热点已暂停广播（点亮机身屏幕或点击右侧按钮即可唤醒）'
+				: ('空闲自动休眠：' + (idleMin > 0 ? ('已启用（' + idleMin + ' 分钟无无线终端接入自动休眠）') : '已关闭（保持常开）'));
+		}
+		if (wakeBtn) {
+			wakeBtn.style.display = idleSleeping ? '' : 'none';
+			if (!idleSleeping) wakeBtn.disabled = false;
+		}
+		if (idleSel && document.activeElement !== idleSel && wf.idle_off_min != null) {
+			idleSel.value = String(idleMin);
+		}
 
 		[ '2g', '5g', '6g' ].forEach(function(b) {
 			var r = wf.radios[b] || {};
@@ -457,6 +479,7 @@ return view.extend({
 		// Idle Auto-Off Hotspot & Deep Sleep Banner (Default 10 min, wake on Screen-On / USB)
 		var idleMin = (wf.idle_off_min != null) ? Number(wf.idle_off_min) : 10;
 		var idleSleeping = !!wf.idle_sleeping;
+		this.idleSleeping = idleSleeping;
 		var idleOpts = [
 			[ '0',  '关闭（保持无线热点常开）' ],
 			[ '5',  '5 分钟无连接进入深度休眠' ],
@@ -481,9 +504,10 @@ return view.extend({
 				])
 			]),
 			E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-				idleSleeping ? E('button', {
+				E('button', {
 					'id': 'u60-wf-wake-btn',
 					'class': 'btn cbi-button cbi-button-apply',
+					'style': idleSleeping ? '' : 'display:none;',
 					'click': function(ev) {
 						var btn = ev.currentTarget;
 						btn.disabled = true;
@@ -495,7 +519,7 @@ return view.extend({
 							self.refreshLiveUi(j);
 						});
 					}
-				}, [ '唤醒无线热点' ]) : E('span'),
+				}, [ '唤醒无线热点' ]),
 				E('select', {
 					'id': 'u60-wf-idle-min',
 					'class': 'cbi-input-select',
@@ -507,7 +531,7 @@ return view.extend({
 							try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 							var n = Number(v);
 							var tEl = document.getElementById('u60-wf-idle-title');
-							if (tEl && (!idleSleeping || n === 0)) {
+							if (tEl && (!self.idleSleeping || n === 0)) {
 								tEl.textContent = '空闲自动休眠：' + (n > 0 ? ('已启用（' + n + ' 分钟无无线终端接入自动休眠）') : '已关闭（保持常开）');
 							}
 							toastInfo(n > 0 ? ('已设置 ' + n + ' 分钟空闲自动休眠') : '已关闭无线热点空闲自动休眠');

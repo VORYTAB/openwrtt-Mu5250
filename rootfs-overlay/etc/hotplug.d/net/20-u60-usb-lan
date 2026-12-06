@@ -50,9 +50,12 @@ case "$INTERFACE" in
 				if [ -z "$cmac" ]; then
 					cmac="$(ip link show dev "$INTERFACE" 2>/dev/null | awk '/link\/ether/{print tolower($2); exit}')"
 				fi
+				w0mac="$(tr 'A-F' 'a-f' < /sys/class/net/wlan0/address 2>/dev/null || :)"
+				w2mac="$(tr 'A-F' 'a-f' < /sys/class/net/wlan2/address 2>/dev/null || :)"
 				has_master=0
 				{ [ -L "/sys/class/net/$INTERFACE/master" ] || [ -L "/sys/class/net/br-lan/brif/$INTERFACE" ]; } && has_master=1
-				if [ "$has_master" = "0" ] && { [ -z "$cmac" ] || [ "$cmac" = "$bmac" ] || [ "$cmac" = "00:00:00:00:00:00" ]; }; then
+				if [ "$has_master" = "0" ] && { [ -z "$cmac" ] || [ "$cmac" = "$bmac" ] || [ "$cmac" = "00:00:00:00:00:00" ] || \
+				   { [ -n "$w0mac" ] && [ "$cmac" = "$w0mac" ]; } || { [ -n "$w2mac" ] && [ "$cmac" = "$w2mac" ]; }; }; then
 					ip link set dev "$INTERFACE" down 2>/dev/null || :
 					ip link set dev "$INTERFACE" address "$tmac" 2>/dev/null || :
 				fi

@@ -286,27 +286,57 @@ if [ -s "$APN_CFG" ]; then
 		*) cfg_auth="NONE" ;;
 	esac
 	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
-		if [ "$SUB" = "2" ]; then
-			export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
-		else
-			qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${cfg_apn},pdp-type=${cfg_pdp},auth=${cfg_auth},username=${cfg_user},password=${cfg_pass}" >/dev/null 2>&1 || :
-		fi
+		# Scope custom APNs to the WDS data call; never overwrite stored 3GPP Profile 1
+		# which may belong to IMS / SOS or other dedicated modem services.
+		PROFILE=0
+		export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
 		APN_ARGS="--apn=$cfg_apn"
 		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
 	elif [ "$SUB" != "2" ]; then
 		auto_apn=""
-		srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
-		mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
-		mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
-		if [ "$mcc_cur" = "460" ]; then
-			case "$mnc_cur" in
-				0|00|2|02|4|04|7|07|8|08|13|20) auto_apn="cmnet" ;;
-				1|01|6|06|9|09|10)              auto_apn="3gnet" ;;
-				3|03|5|05|11|12)                auto_apn="ctnet" ;;
-				15)                             auto_apn="cbnet" ;;
-			esac
+		imsi_cur=""
+		if [ -x /usr/sbin/u60-nas-ctl ]; then
+			ef_hex="$(/usr/sbin/u60-nas-ctl uim-read-ef external imsi 2>/dev/null || :)"
+			imsi_cur="$(printf '%s\n' "$ef_hex" | awk '/^[0-9a-fA-F]{16,}$/ {
+				s = substr($0, 3, 1)
+				for (i = 5; i + 1 <= length($0); i += 2) {
+					lo = substr($0, i + 1, 1); hi = substr($0, i, 1)
+					if (lo ~ /^[0-9]$/) s = s lo
+					if (hi ~ /^[0-9]$/) s = s hi
+				}
+				if (length(s) >= 14) print s
+			}')"
 		fi
-		qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${auto_apn},pdp-type=${cfg_pdp},auth=NONE,username=,password=" >/dev/null 2>&1 || :
+		if [ -z "$imsi_cur" ] && [ -s /tmp/u60-state.json ]; then
+			imsi_cur="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.imsi' 2>/dev/null || :)"
+		fi
+		case "$imsi_cur" in
+			46000*|46002*|46004*|46007*|46008*|46013*|46020*) auto_apn="cmnet" ;;
+			46001*|46006*|46009*|46010*)                      auto_apn="3gnet" ;;
+			46003*|46005*|46011*|46012*)                      auto_apn="ctnet" ;;
+			46015*)                                           auto_apn="cbnet" ;;
+			[0-9][0-9][0-9][0-9][0-9]*)                       auto_apn="" ;;
+			*)
+				srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
+				if ! printf '%s\n' "$srv_out" | grep -q "Roaming status: 'on'"; then
+					mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+					mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+					if [ "$mcc_cur" = "460" ]; then
+						case "$mnc_cur" in
+							0|00|2|02|4|04|7|07|8|08|13|20) auto_apn="cmnet" ;;
+							1|01|6|06|9|09|10)              auto_apn="3gnet" ;;
+							3|03|5|05|11|12)                auto_apn="ctnet" ;;
+							15)                             auto_apn="cbnet" ;;
+						esac
+					fi
+				fi
+				;;
+		esac
+		if [ -n "$auto_apn" ]; then
+			PROFILE=0
+			export U60_CALL_AUTH=NONE
+			APN_ARGS="--apn=$auto_apn"
+		fi
 	fi
 fi
 
@@ -411,10 +441,10 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 				*) ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
 			esac
 		done
-		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 wlan2; do
+		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
 			[ -d "/sys/class/net/$_bp" ] || [ -L "/sys/class/net/$_bp" ] || continue
 			case "$_bp" in
-				usb*|ecm0|rndis0)
+				usb*|ecm0|rndis0|ncm0)
 					[ -f /dev/.u60-usb-bind.lock ] && continue
 					[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
 					_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
@@ -441,10 +471,10 @@ else
 		uci -q delete network.lan.ip6prefix || :
 		uci commit network
 	fi
-	for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 wlan2; do
+	for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
 		[ -d "/sys/class/net/$_bp" ] || [ -L "/sys/class/net/$_bp" ] || continue
 		case "$_bp" in
-			usb*|ecm0|rndis0)
+			usb*|ecm0|rndis0|ncm0)
 				[ -f /dev/.u60-usb-bind.lock ] && continue
 				[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
 				_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
@@ -479,11 +509,15 @@ fi
 /usr/libexec/mihomo-tproxy.sh clean >/dev/null 2>&1 || :
 /etc/init.d/firewall reload >/dev/null 2>&1 || :
 if [ -x /etc/init.d/openclash ] && [ "$(uci -q get openclash.config.enable 2>/dev/null)" = "1" ]; then
-	if ! pidof clash clash_meta >/dev/null 2>&1; then
+	if pidof clash clash_meta mihomo >/dev/null 2>&1; then
+		[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && \
+			/etc/openclash/custom/openclash_custom_firewall_rules.sh --no-sync >/dev/null 2>&1 || :
+	elif [ ! -f /tmp/u60-oc-paused-sleep ]; then
 		/etc/init.d/openclash restart >/dev/null 2>&1 &
 	fi
 elif [ -x /usr/libexec/mihomo-tproxy.sh ] && pidof mihomo >/dev/null 2>&1; then
-	/usr/libexec/mihomo-tproxy.sh apply >/dev/null 2>&1 || :
+	grep -qE '^[[:space:]]*tproxy-port:' /etc/mihomo/config.yaml 2>/dev/null && \
+		/usr/libexec/mihomo-tproxy.sh setup >/dev/null 2>&1 || :
 fi
 
 if [ -n "${CUR_IPA_IFIDX:-}" ] && [ "$CUR_IPA_IFIDX" != "0" ]; then

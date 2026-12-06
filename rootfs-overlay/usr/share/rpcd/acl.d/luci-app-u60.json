@@ -6,6 +6,8 @@
 				"/tmp/u60-state.json": [ "read" ],
 				"/tmp/u60-voice-state.json": [ "read" ],
 				"/tmp/u60-neighbors.json": [ "read" ],
+				"/tmp/u60-signaling.jsonl": [ "read" ],
+				"/tmp/u60-signaling-status.json": [ "read" ],
 				"/tmp/u60-wifi-qr.txt": [ "read" ],
 				"/proc/stat": [ "read" ],
 				"/proc/meminfo": [ "read" ],
@@ -16,6 +18,10 @@
 				"/data/openwrt-custom/state/sms_read.dat": [ "read" ],
 				"/data/openwrt-custom/state/themes/index.json": [ "read" ],
 				"/data/openwrt-custom/state/dashboard.json": [ "read" ],
+				"/data/openwrt-custom/state/boot_mode": [ "read" ],
+				"/proc/sys/kernel/osrelease": [ "read" ],
+				"/usr/sbin/nft -j list counters table inet carbon_acct": [ "exec" ],
+				"/usr/sbin/nlbw -c json -g mac -n": [ "exec" ],
 				"/usr/bin/u60-ctl": [ "exec" ],
 				"/usr/sbin/u60-sim": [ "exec" ],
 				"/usr/libexec/u60-voiced": [ "exec" ],
@@ -24,12 +30,14 @@
 			},
 			"ubus": {
 				"file": [ "read", "exec", "stat" ],
+				"u60.euicc": [ "card_info", "profiles", "job" ],
 				"system": [ "board", "info" ],
 				"network.interface": [ "dump" ],
 				"network.device": [ "status" ],
-				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints" ]
+				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints" ],
+				"uci": [ "get" ]
 			},
-			"uci": [ "u60_wifi", "openclash", "system", "network" ]
+			"uci": [ "u60_wifi", "openclash", "system", "network", "nlbwmon" ]
 		},
 		"write": {
 			"file": {
@@ -37,6 +45,7 @@
 				"/tmp/.u60-rep-req.json": [ "write" ],
 				"/tmp/.u60-theme-req.json": [ "write" ],
 				"/tmp/.u60-theme-wp.ppm": [ "write" ],
+				"/bin/tar -xzf /tmp/backup.tar.gz -C /": [ "exec" ],
 				"/usr/bin/u60-ctl": [ "exec" ],
 				"/usr/sbin/u60-sim": [ "exec" ],
 				"/usr/libexec/u60-voiced": [ "exec" ],
@@ -44,7 +53,8 @@
 				"/usr/sbin/u60-bark": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "write", "exec", "remove" ]
+				"file": [ "write", "exec", "remove" ],
+				"u60.euicc": [ "download", "enable", "disable", "delete", "nickname", "notify_sync" ]
 			},
 			"uci": [ "u60_wifi", "openclash", "system" ]
 		}

@@ -15,18 +15,25 @@ FT_INC="${FT_INC:-$FT_DIR/include}"
 SRC_DIR="$1"
 OUT_BIN="$2"
 
-CFLAGS="-std=c11 -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter \
-  -D_GNU_SOURCE -I$SRC_DIR/include -I$FT_DIR/include -I$FT_INC"
+CFLAGS=(
+    -std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections
+    -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
+    "-I$SRC_DIR/include"
+    "-I$FT_DIR/include"
+    "-I$FT_INC"
+)
 
-OBJS=""
-mkdir -p /tmp/u60-native-objs
+OBJ_DIR=$(mktemp -d /tmp/u60-native-objs.XXXXXX)
+trap 'rm -rf "$OBJ_DIR"' EXIT
+
+OBJS=()
 for s in backlight drm_disp json key_input qrcodegen touch_input gfx state ui_main; do
-    o="/tmp/u60-native-objs/${s}.o"
-    "$CC" $CFLAGS -c "$SRC_DIR/src/${s}.c" -o "$o"
-    OBJS="$OBJS $o"
+    o="$OBJ_DIR/${s}.o"
+    "$CC" "${CFLAGS[@]}" -c "$SRC_DIR/src/${s}.c" -o "$o"
+    OBJS+=("$o")
 done
 
-"$CC" -O2 $OBJS "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
+"$CC" -O2 -no-pie "${OBJS[@]}" "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
     -L"$TGT_DIR/usr/lib" \
     -o "$OUT_BIN"
 "$STRIP" "$OUT_BIN"
@@ -34,12 +41,18 @@ ls -lh "$OUT_BIN"
 
 if [ -n "${3:-}" ]; then
     SPLASH_OUT="$3"
-    "$CC" $CFLAGS -c "$SRC_DIR/src/bootsplash_main.c" -o /tmp/u60-native-objs/bootsplash_main.o
-    SPLASH_OBJS="/tmp/u60-native-objs/backlight.o /tmp/u60-native-objs/drm_disp.o /tmp/u60-native-objs/qrcodegen.o /tmp/u60-native-objs/gfx.o /tmp/u60-native-objs/bootsplash_main.o"
-    "$CC" -O2 -static $SPLASH_OBJS "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
+    "$CC" "${CFLAGS[@]}" -c "$SRC_DIR/src/bootsplash_main.c" -o "$OBJ_DIR/bootsplash_main.o"
+    SPLASH_OBJS=(
+        "$OBJ_DIR/backlight.o"
+        "$OBJ_DIR/drm_disp.o"
+        "$OBJ_DIR/qrcodegen.o"
+        "$OBJ_DIR/gfx.o"
+        "$OBJ_DIR/bootsplash_main.o"
+    )
+    "$CC" -O2 -static "${SPLASH_OBJS[@]}" "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
         -L"$TGT_DIR/usr/lib" \
         -o "$SPLASH_OUT" || \
-    "$CC" -O2 $SPLASH_OBJS "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
+    "$CC" -O2 "${SPLASH_OBJS[@]}" "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
         -L"$TGT_DIR/usr/lib" \
         -o "$SPLASH_OUT"
     "$STRIP" "$SPLASH_OUT"

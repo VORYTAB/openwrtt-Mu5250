@@ -31,8 +31,9 @@
    - 内置 **90 秒启动健康看门狗**（自动校验网桥、`SSH :22` 与 `Web :80`）、**首次 `once` 安全试运行自动转常驻**、**Reset 复位孔强制回原厂**，以及**机身小屏电源菜单双向一键切换原厂系统 / OpenWrt**。
 2. **满血高通 SDX75 5G-A 数据面与射频工具链**
    - 基于 `libqmi-glib` + `libqrtr-glib` 的常驻 IPv4/IPv6 双栈拨号守护进程（`src/u60-qmi-wwan.c`），完整保留硬件 `QMAPv5` 上下行校验与聚合卸载。
-   - 支持 **5G/4G 制式切换、手动/自动运营商搜网驻留、自定义 APN 与单双栈承载控制**（`src/u60-nas-ctl.c`）。
-   - 基于 `libdiag` 内存回调流的**零磁盘写入实时 4G/5G 邻区监测**、NR/LTE 物理小区锁定（`PCI + ARFCN`）、载波聚合明细及 `5QI / Session-AMBR` 签约速率读取（`src/u60-qmi-diag.c`）。
+   - 支持 **5G/4G 制式切换、周边运营商搜网手动锁定与失败自动回滚、会话级自定义 APN（不覆写基带 IMS/SOS 专用 Profile）与单双栈承载控制**（`src/u60-nas-ctl.c`、`src/u60-qmi-wwan.c`）。
+   - 基于 `libdiag` 内存回调流的**零磁盘写入实时 4G/5G 邻区监测**、**NR/LTE 实时 RRC/NAS 信令采集与 ASN.1 解码时序分析**、物理小区锁定（`PCI + ARFCN`）、载波聚合明细及 `5QI / Session-AMBR` 签约速率读取（`src/u60-qmi-diag.c`、`rootfs-overlay/usr/libexec/u60-signaling-decode.py`）。
+   - **内置外插实体 eUICC (eSIM) 写卡管理**：通过 `AF_QIPCRTR` UIM 逻辑通道直连外插卡槽 `Slot 1`（`src/u60-lpac-qmi-qrtr.c` + `src/u60-lpac-http-openssl.c`），开箱即用支持 Profile 列表、下载安装、启用/停用/删除、备注修改、通知同步、四套 SM-DP+ 根证书链校验（GSMA / 中国泰尔·移动·联通 / Entrust / 系统公共 CA）、EID 厂商与卡片内置 CI 公钥识别，以及浏览器本地离线二维码图片解析（`jsQR`）。
 3. **WCN7851 Wi-Fi 7 三频管理与无线中继（WISP）**
    - 内存态无损解除原厂 `6 GHz (320 MHz EHT)` 频段限制，支持 `2.4G / 5G / 6G` 双 MAC 并发组合、功率/国家码调节、NFC 一碰连、二维码扫码连接及无客户端自动休眠省电（`rootfs-overlay/usr/sbin/u60-wifi-mgr`）。
    - 支持不断网扫描连接上级 Wi-Fi 热点并发射本地热点（WISP 省流量模式）。
@@ -50,9 +51,9 @@
 | 目录 / 文件 | 说明 |
 | :--- | :--- |
 | `boot-takeover/` | 原厂 `/etc/rc.common` 早期分流钩子、启动判定、90 秒看门狗拉起脚本、双系统切换工具 `u60-bootctl` 及一键安装模板 `u60-install.sh.in` |
-| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-nsmount.c` |
+| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-sim.c`、`u60-lpac-qmi-qrtr.c`、`u60-lpac-http-openssl.c`、`u60-nsmount.c` |
 | `native-screen/` | `320 × 480` 原生 60 FPS 触控屏 UI（`u60-screen-ui`）、开机画面（`u60-bootsplash`）及原厂小屏切回按钮注入库（`stock_hook.c`）源码 |
-| `patches/` | OpenWrt `procd` 非 PID 1 容器子进程收养补丁（`900-u60-subreaper-init.patch`） |
+| `patches/` | OpenWrt `procd` 子进程收养补丁及 `lpac` / `libqmi` eUICC 补丁与 SGP.22 根证书组 |
 | `configs/` | OpenWrt `25.12` (`armsr/armv8` `aarch64_generic` musl) 构建配置文件 |
 | `rootfs-overlay/` | LuCI 扩展视图（`luci-app-u60`）、移动端 WebApp（`/www/u60/`）、`u60-modemd` / `u60-ctl` / `u60-wifi-mgr` / `u60-bark` 等系统服务脚本 |
 | `scripts/` | 全自动源码构建脚本 `build-from-source.sh` 与通用安装包打包器 `package-installer.py` |
@@ -132,4 +133,4 @@ cd openwrt-Mu5250
 
 ## 六、开源协议与免责声明
 
-本项目基于 **[GNU General Public License v3.0 (GPL-3.0-or-later)](./LICENSE)** 协议开源（仓库内引用的第三方开源组件如 LuCI 模板与 `qrcodegen` 保留其各自兼容的 Apache-2.0 / MIT 许可声明）。本项目仅供无线通信与嵌入式 Linux 技术学习研究使用；请严格遵守所在地法律法规使用无线电与通信设备，使用者需自行承担编译、修改与运行本项目所产生的一切风险。
+本项目基于 **[GNU General Public License v3.0 (GPL-3.0-or-later)](./LICENSE)** 协议开源（仓库内引用的第三方开源组件如 LuCI 模板、`qrcodegen`、`jsQR`（[Apache-2.0](./LICENSES/jsQR-1.4.0.txt)）与 `pycrate`（[LGPL-2.1+](./rootfs-overlay/usr/share/licenses/u60-signaling/pycrate.txt)）保留其各自兼容的开源许可声明）。本项目仅供无线通信与嵌入式 Linux 技术学习研究使用；请严格遵守所在地法律法规使用无线电与通信设备，使用者需自行承担编译、修改与运行本项目所产生的一切风险。

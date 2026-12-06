@@ -18,6 +18,8 @@
 #define MAX_VM_ITEMS_UI  16
 #define MAX_CALL_HIST_UI 20
 #define MAX_PLMN_ITEMS   16
+#define MAX_CHPROBE_ITEMS 32
+#define LATENCY_ITEM_CNT 6
 
 static inline int ms_before(uint32_t now, uint32_t deadline)
 {
@@ -100,6 +102,15 @@ typedef struct {
     int  home;
     int  forbidden;
 } u60_plmn_t;
+
+typedef struct {
+    int  band;  /* 0=2.4G, 1=5G, 2=6G */
+    int  ch;
+    int  aps;
+    int  busy;  /* CCA % */
+    int  score; /* 0..100 overall congestion */
+    int  noise; /* dBm */
+} u60_chan_item_t;
 
 typedef struct {
     /* Modem & RF */
@@ -241,7 +252,16 @@ typedef struct {
     uint32_t wf_cfg_pend_until;
     uint32_t wf_cfg_cmd_ms;
     int      wf_pend_txp;
+    int      wf_pend_ch[3];
     char     wf_pend_cc[8];
+
+    /* Wi-Fi Channel Spectrum Probe */
+    int             chprobe_scanning;
+    uint32_t        chprobe_pend_until;
+    int             chprobe_best[3];
+    int             chprobe_bss[3];
+    u60_chan_item_t chprobe_items[MAX_CHPROBE_ITEMS];
+    int             chprobe_n;
     uint32_t oc_pend_until;
     int      oc_pend_val;
     uint32_t oc_cmd_ms;
@@ -346,17 +366,29 @@ typedef struct {
     u60_call_hist_t call_hist[MAX_CALL_HIST_UI];
     int       call_hist_n;
 
-    /* IP Check (ip.sb Direct vs Proxy Dual-Stack) */
+    /* IP Check (Progressive Per-Slot Direct vs Proxy Dual-Stack) */
     int       ipchk_loading;
     uint32_t  ipchk_pend_until;
+    int       dv4_done;
+    int       dv6_done;
+    int       pv4_done;
+    int       pv6_done;
     char      direct_v4[24];
-    char      direct_v4_loc[48];
+    char      direct_v4_loc[96];
     char      direct_v6[48];
-    char      direct_v6_loc[48];
+    char      direct_v6_loc[96];
     char      proxy_v4[24];
-    char      proxy_v4_loc[48];
+    char      proxy_v4_loc[96];
     char      proxy_v6[48];
-    char      proxy_v6_loc[48];
+    char      proxy_v6_loc[96];
+
+    /* App & Game Network Latency Probe (小红书 / B站 / 王者荣耀 / 和平精英 / Google / YouTube) */
+    int       lat_loading;
+    uint32_t  lat_pend_until;
+    int       lat_done[LATENCY_ITEM_CNT];
+    int       lat_ms[LATENCY_ITEM_CNT];
+    int       lat_oc_on;
+    char      lat_oc_mode[12];
 
     /* Native Speedtest (Up to 3 Custom Nodes) */
     int       st_running;
@@ -403,6 +435,7 @@ void state_nbr_tick(u60_state_t *s, int on_nbr_page, int screen_on, uint32_t now
 void state_request_sms_refresh(void);
 void state_request_oc_refresh(void);
 void state_act_ip_check(u60_state_t *s, uint32_t now_ms);
+void state_act_latency_check(u60_state_t *s, uint32_t now_ms);
 void state_act_nfc_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_traffic_cfg(u60_state_t *s, int quota_gb, int reset_day, int warn_pct, int reset_used, uint32_t now_ms);
 int  state_act_speedtest_select(u60_state_t *s, int idx, uint32_t now_ms);
@@ -414,6 +447,8 @@ int  state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t no
 void state_act_wifi_master(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms);
 void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms);
+void state_act_wifi_chan_probe(u60_state_t *s, uint32_t now_ms);
+void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t now_ms);
 void state_act_modem_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
 void state_act_set_bands(u60_state_t *s, const char *lte_csv, const char *nr_csv, uint32_t now_ms);
 void state_act_reset_bands(u60_state_t *s, uint32_t now_ms);

@@ -215,7 +215,7 @@ return view.extend({
 							'class': 'btn cbi-button cbi-button-action',
 							'click': function() {
 								document.getElementById('u60-rep-ssid').value = n.ssid;
-								document.getElementById('u60-rep-enc').value = (n.encryption === 'none') ? 'none' : 'sae-mixed';
+								document.getElementById('u60-rep-enc').value = ([ 'none', 'psk2', 'sae', 'sae-mixed' ].indexOf(n.encryption) >= 0) ? n.encryption : 'sae-mixed';
 								var lockBssid = document.getElementById('u60-rep-lock-bssid');
 								document.getElementById('u60-rep-bssid').value = (lockBssid && lockBssid.checked) ? n.bssid : '';
 								var keyEl = document.getElementById('u60-rep-key');
