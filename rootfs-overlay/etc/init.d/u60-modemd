@@ -24,6 +24,6 @@ start_service() {
 }
 
 stop_service() {
-	[ -e /sys/power/wake_lock ] && echo u60_keep_awake > /sys/power/wake_lock 2>/dev/null || :
-	[ -e /sys/power/autosleep ] && echo off > /sys/power/autosleep 2>/dev/null || :
+	[ -w /sys/power/wake_lock ] && { echo u60_keep_awake > /sys/power/wake_lock; } 2>/dev/null || :
+	[ -w /sys/power/autosleep ] && { echo off > /sys/power/autosleep; } 2>/dev/null || :
 }

@@ -132,8 +132,8 @@ optimize_modem_once() {
 }
 
 # Ensure graceful 3s MPSS remoteproc SSR recovery instead of Sahara RAMDUMP hard-freeze
-echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
-echo enabled > /sys/class/remoteproc/remoteproc0/recovery 2>/dev/null || :
+[ -w /sys/module/qcom_dload_mode/parameters/download_mode ] && { echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode; } 2>/dev/null || :
+[ -w /sys/class/remoteproc/remoteproc0/recovery ] && { echo enabled > /sys/class/remoteproc/remoteproc0/recovery; } 2>/dev/null || :
 
 # 1. Wait for modem QRTR node 3 DMS online
 # When handset Voice/VoNR mode (Thin_UI=0) is active in EFS, SDX75 MPSS cold-boots into

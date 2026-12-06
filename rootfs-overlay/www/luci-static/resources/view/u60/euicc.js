@@ -70,7 +70,7 @@ var callNotifySync = rpc.declare({
  * global button/heading CSS rules never clip heights or distort flex layouts. */
 var EUICC_CSS = [
 	'.u60-eu-body { display:flex; flex-direction:column; gap:16px; }',
-	'.u60-eu-hero { padding:18px 22px; border-radius:14px; background:linear-gradient(135deg, rgba(37,99,235,0.13), rgba(16,185,129,0.09)); border:1px solid rgba(59,130,246,0.28); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
+	'.u60-eu-hero { padding:18px 22px; border-radius:14px; background-color:var(--surface-color, #ffffff); background-image:linear-gradient(135deg, rgba(37,99,235,0.10), rgba(16,185,129,0.07)); border:1px solid rgba(59,130,246,0.28); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
 	'.u60-eu-sec { margin:0 !important; padding:20px 22px !important; border-radius:14px !important; display:flex; flex-direction:column; gap:14px; }',
 	'.u60-eu-sec-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-bottom:10px; border-bottom:1px solid rgba(148,163,184,0.18); }',
 	'.u60-eu-sec-title { font-size:16px; font-weight:700; line-height:1.35; display:flex; align-items:center; gap:8px; }',
@@ -78,7 +78,8 @@ var EUICC_CSS = [
 	'.u60-eu-meta-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(205px, 1fr)); gap:10px; }',
 	'.u60-eu-meta-box { padding:11px 14px; border-radius:11px; border:1px solid rgba(148,163,184,0.22); background:rgba(148,163,184,0.05); display:flex; flex-direction:column; gap:4px; min-width:0; }',
 	'.u60-eu-meta-lbl { font-size:11.5px; opacity:0.65; font-weight:600; }',
-	'.u60-eu-meta-val { font-size:13px; font-weight:700; word-break:break-all; line-height:1.35; display:flex; align-items:center; justify-content:space-between; gap:8px; }',
+	'.u60-eu-meta-val { font-size:13px; font-weight:700; word-break:break-all; line-height:1.35; }',
+	'.u60-eu-meta-val.is-row { display:flex; align-items:center; justify-content:space-between; gap:8px; }',
 	'.u60-eu-pill { display:inline-flex; align-items:center; justify-content:center; gap:5px; padding:6px 13px; border-radius:999px; font-size:12.5px; font-weight:600; line-height:1.25; border:1px solid rgba(148,163,184,0.34); background:rgba(148,163,184,0.08); cursor:pointer; user-select:none; transition:all 0.16s ease; white-space:nowrap; }',
 	'.u60-eu-pill:hover { border-color:#3b82f6; background:rgba(59,130,246,0.12); }',
 	'.u60-eu-pill.is-primary { background:#2563eb; border-color:#2563eb; color:#ffffff !important; box-shadow:0 2px 8px rgba(37,99,235,0.24); }',
@@ -522,7 +523,7 @@ return view.extend({
 		var metaCards = [
 			E('div', { 'class': 'u60-eu-meta-box' }, [
 				E('span', { 'class': 'u60-eu-meta-lbl' }, '卡片 EID（默认遮蔽防泄漏）'),
-				E('div', { 'class': 'u60-eu-meta-val' }, [
+				E('div', { 'class': 'u60-eu-meta-val is-row' }, [
 					E('span', { 'style': 'font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;' }, eidDisplay),
 					E('div', { 'style': 'display:flex; gap:4px; flex-shrink:0;' }, eidActs)
 				])
@@ -532,7 +533,7 @@ return view.extend({
 				E('div', { 'class': 'u60-eu-meta-val' }, makerLabel)
 			]),
 			E('div', { 'class': 'u60-eu-meta-box' }, [
-				E('span', { 'class': 'u60-eu-meta-lbl' }, '芯片剩余空间 (NVM)'),
+				E('span', { 'class': 'u60-eu-meta-lbl' }, '芯片剩余存储空间'),
 				E('div', { 'class': 'u60-eu-meta-val' }, formatNvm(d.free_nvm_bytes))
 			]),
 			E('div', { 'class': 'u60-eu-meta-box' }, [
@@ -545,11 +546,11 @@ return view.extend({
 			E('div', { 'style': 'display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;' }, [
 				E('div', { 'style': 'display:flex; flex-direction:column; gap:6px;' }, [
 					E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap; gap:10px;' }, [
-						E('span', { 'style': 'font-size:17px; font-weight:800;' }, '外插 eSIM 写卡管理'),
+						E('span', { 'style': 'font-size:16.5px; font-weight:800;' }, '外插实体写卡槽状态（卡槽 1）'),
 						statusBadge
 					]),
 					E('p', { 'class': 'u60-eu-sub' },
-						'通过高通 QMI UIM 逻辑通道直连外插实体卡槽 (Slot 1)，内置 LPAC 2.3.0 与 OpenSSL 3 证书链校验（仅针对可插拔实体写卡，不触碰主板焊接贴片卡）。')
+						'通过高通 QMI UIM 逻辑通道直连外插实体卡槽，内置 LPAC 2.3.0 与 OpenSSL 3 证书链校验（仅针对可插拔实体写卡，不触碰主板焊接贴片卡）。')
 				]),
 				E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap; gap:8px;' }, rightActs)
 			]),
@@ -908,7 +909,7 @@ return view.extend({
 			'style': this.showAdvanced ? '' : 'display:none;'
 		}, [
 			E('div', { 'class': 'u60-eu-field' }, [
-				E('div', { 'class': 'u60-eu-label' }, '确认码 (Confirmation Code · 选填)'),
+				E('div', { 'class': 'u60-eu-label' }, '确认码（选填）'),
 				this.ccInputEl
 			]),
 			E('div', { 'class': 'u60-eu-field' }, [
@@ -981,7 +982,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'u60-eu-field' }, [
 				E('div', { 'class': 'u60-eu-label' }, [
-					E('span', {}, 'eSIM 激活码 (Activation Code)'),
+					E('span', {}, 'eSIM 激活码'),
 					E('div', { 'style': 'display:flex; flex-wrap:wrap; gap:6px;' }, [ qrFileInput, qrImportPill, pastePill, toggleMaskPill ])
 				]),
 				this.actInputEl,
@@ -1017,7 +1018,13 @@ return view.extend({
 
 		poll.add(L.bind(this.pollJobTick, this), 2);
 
-		return E('div', { 'class': 'cbi-map' }, [
+		/* First child of div.cbi-map MUST be <h2> so Argon Theme renders the page header cleanly above the body cards. */
+		return E('div', {
+			'class': 'cbi-map notranslate',
+			'translate': 'no',
+			'data-immersive-translate-effect': 'excluded'
+		}, [
+			E('h2', {}, [ '外插 eSIM 写卡管理' ]),
 			E('style', {}, EUICC_CSS),
 			E('div', { 'class': 'u60-eu-body' }, [
 				this.heroWrap,

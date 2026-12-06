@@ -115,8 +115,8 @@ klog "Preparing hardware and kernel modules for OpenWrt 25.12.6 single-userspace
 
 # 0. Prevent SDX75 MPSS baseband assertions from causing Sahara RAMDUMP hard-freezes:
 #    Enable graceful 3-second remoteproc0 SSR recovery instead of kernel panic.
-echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
-echo enabled > /sys/class/remoteproc/remoteproc0/recovery 2>/dev/null || :
+[ -w /sys/module/qcom_dload_mode/parameters/download_mode ] && { echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode; } 2>/dev/null || :
+[ -w /sys/class/remoteproc/remoteproc0/recovery ] && { echo enabled > /sys/class/remoteproc/remoteproc0/recovery; } 2>/dev/null || :
 
 # 1. Stop redundant early daemons while KEEPING zte_ubus_bsp_usb so USB Type-C / ecm0 enumerates natively
 ubus call service delete '{"name":"urngd"}' >/dev/null 2>&1 || :

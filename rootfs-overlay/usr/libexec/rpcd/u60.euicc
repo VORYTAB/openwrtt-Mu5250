@@ -292,11 +292,13 @@ function cardInfo(fullEid) {
 function profileStatus() {
 	let st = parse(fs.readfile(STATE_JSON));
 	let eg = netEgressInfo();
+	let mode_zh = (eg.oc_mode == 'global') ? '全局代理' :
+	              ((eg.oc_mode == 'direct') ? '全局直连' : '规则分流');
 	let meta = {
 		has_external_sim: st.has_external_sim !== false,
 		current_sim: st.current_sim || 'external',
-		egress: eg.oc_on ? `OpenClash (${eg.oc_mode} · :${eg.oc_port})` :
-		        (eg.def_dev == 'wlan0' ? '无线中继 (wlan0)' : '蜂窝网络直连')
+		egress: eg.oc_on ? `OpenClash（${mode_zh} · :${eg.oc_port}）` :
+		        (eg.def_dev == 'wlan0' ? '无线中继（wlan0）' : '蜂窝网络直连')
 	};
 
 	if (!ready())

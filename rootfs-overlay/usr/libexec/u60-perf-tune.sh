@@ -137,9 +137,9 @@ tune_ini_all() {
 tune_zram() {
 	if [ -b /dev/zram0 ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
 		if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" = "0" ]; then
-			echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || \
-				echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || :
-			echo 268435456 > /sys/block/zram0/disksize 2>/dev/null || :
+			{ echo zstd > /sys/block/zram0/comp_algorithm; } 2>/dev/null || \
+				{ echo lz4 > /sys/block/zram0/comp_algorithm; } 2>/dev/null || :
+			{ echo 268435456 > /sys/block/zram0/disksize; } 2>/dev/null || :
 		fi
 		mkswap /dev/zram0 >/dev/null 2>&1 || :
 		swapon -p 32758 /dev/zram0 >/dev/null 2>&1 || swapon /dev/zram0 >/dev/null 2>&1 || :

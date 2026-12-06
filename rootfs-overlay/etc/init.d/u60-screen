@@ -14,7 +14,7 @@ start_service() {
 	# Send SIGUSR1 so u60-bootsplash calls DRM_IOCTL_DROP_MASTER while keeping its dumb buffer fd open until
 	# u60-screen-ui flips the active QPIC CRTC directly onto the Home/Cover framebuffer!
 	rm -f /dev/.u60-bootsplash.dropped /dev/.u60-screen-ready 2>/dev/null || :
-	echo "3|启动服务" > /proc/1/root/tmp/.u60-boot-stage 2>/dev/null || :
+	{ echo "3|启动服务" > /proc/1/root/tmp/.u60-boot-stage; } 2>/dev/null || :
 	if [ -f /proc/1/root/tmp/.u60-bootsplash.pid ]; then
 		_bspid="$(cat /proc/1/root/tmp/.u60-bootsplash.pid 2>/dev/null || :)"
 		if [ -n "$_bspid" ] && kill -0 "$_bspid" 2>/dev/null; then

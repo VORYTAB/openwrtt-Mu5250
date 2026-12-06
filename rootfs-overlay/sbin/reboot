@@ -3,9 +3,15 @@
 # Symmetrically holds dummy_vote_for_reboot wakelock (matching Qualcomm proxy_vote.init), enforces single-entry
 # anti-crash lock + download_mode=0, stops QMI pollers & WDS 5G cleanly, syncs ext4, and triggers kernel reboot.
 
-echo off > /sys/power/autosleep 2>/dev/null || :
-echo "dummy_vote_for_reboot" > /sys/power/wake_lock 2>/dev/null || :
-echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
+trap '' HUP INT TERM
+
+sysw() {
+	[ -w "$1" ] && { printf '%s\n' "$2" > "$1"; } 2>/dev/null || :
+}
+
+sysw /sys/power/autosleep off
+sysw /sys/power/wake_lock dummy_vote_for_reboot
+sysw /sys/module/qcom_dload_mode/parameters/download_mode 0
 
 if [ "${1:-}" = "-d" ]; then
 	shift
