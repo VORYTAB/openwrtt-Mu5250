@@ -143,7 +143,7 @@ typedef struct {
     char net_sel_mode[12];  /* auto | manual */
     char apn_mode[12];      /* auto | manual */
     char cfg_apn[64];
-    char cfg_pdp[12];       /* IPV4V6 | IP | IPV6 */
+    char cfg_pdp[12];       /* IPV4V6 | IP | IPV6 | Ethernet */
     char imei[20];
     char iccid[24];
     char imsi[20];

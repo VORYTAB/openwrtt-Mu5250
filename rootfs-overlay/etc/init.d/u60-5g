@@ -18,11 +18,17 @@ start_service() {
 
 stop_service() {
 	killall -TERM u60-qmi-wwan 2>/dev/null || :
-	ip -4 route del default dev rmnet_data0 2>/dev/null || :
-	ip -6 route del default dev rmnet_data0 2>/dev/null || :
-	ip -4 addr flush dev rmnet_data0 2>/dev/null || :
-	ip -6 addr flush dev rmnet_data0 scope global 2>/dev/null || :
-	ip link set dev rmnet_data0 down 2>/dev/null || :
+	if [ -f /tmp/run/udhcpc-rmnet_eth0.pid ]; then
+		kill -TERM "$(cat /tmp/run/udhcpc-rmnet_eth0.pid 2>/dev/null)" 2>/dev/null || :
+		rm -f /tmp/run/udhcpc-rmnet_eth0.pid
+	fi
+	for _wdev in rmnet_data0 rmnet_eth0; do
+		ip -4 route del default dev "$_wdev" 2>/dev/null || :
+		ip -6 route del default dev "$_wdev" 2>/dev/null || :
+		ip -4 addr flush dev "$_wdev" 2>/dev/null || :
+		ip -6 addr flush dev "$_wdev" scope global 2>/dev/null || :
+		ip link set dev "$_wdev" down 2>/dev/null || :
+	done
 	rm -f /tmp/run/u60-5g.env
 	: > /tmp/.u60-force-slow 2>/dev/null || :
 }

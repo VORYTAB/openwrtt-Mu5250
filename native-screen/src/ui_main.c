@@ -4401,20 +4401,20 @@ static int draw_sub_netmode(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *
         gfx_hit_add(g, bx, by - 1, 88, 28, ACT_APN_PRESET, i);
     }
 
-    /* PDP IP Protocol Row (IPV4V6 | IP | IPV6) */
+    /* PDP / PDU Protocol Row (IPV4V6 | IP | IPV6 | Ethernet) */
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 163, "承载协议", th->txt_muted, 240, ALIGN_LEFT);
-    static const char *const pdp_codes[3] = { "IPV4V6", "IP", "IPV6" };
-    static const char *const pdp_lbls[3]  = { "双栈 v4/v6", "仅 IPv4", "仅 IPv6" };
+    static const char *const pdp_codes[4] = { "IPV4V6", "IP", "IPV6", "Ethernet" };
+    static const char *const pdp_lbls[4]  = { "双栈", "IPv4", "IPv6", "Eth" };
     const char *cur_pdp = s->cfg_pdp[0] ? s->cfg_pdp : "IPV4V6";
-    for (int i = 0; i < 3; i++) {
-        int bx = 94 + i * 71;
+    for (int i = 0; i < 4; i++) {
+        int bx = 78 + i * 57;
         int on = !strcasecmp(cur_pdp, pdp_codes[i]);
-        gfx_round_rect(g, bx, y + 150, 66, 26, 8,
+        gfx_round_rect(g, bx, y + 150, 53, 26, 8,
                        on ? RGB(45, 212, 191) : RGB(255, 255, 255), on ? 195 : 20,
                        RGB(255, 255, 255), 30);
-        gfx_text_vcenter(g, FONT_UI, 11, bx + 33, y + 163, pdp_lbls[i],
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 26, y + 163, pdp_lbls[i],
                          on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y + 148, 66, 30, ACT_APN_PDP, i);
+        gfx_hit_add(g, bx, y + 148, 53, 30, ACT_APN_PDP, i);
     }
 
     return y + 202;
@@ -6754,12 +6754,12 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         break;
     }
     case ACT_APN_PDP: {
-        static const char *const pdp_codes[3] = { "IPV4V6", "IP", "IPV6" };
-        static const char *const pdp_names[3] = { "IPv4/IPv6 双栈", "仅 IPv4", "仅 IPv6" };
-        if (param >= 0 && param < 3) {
+        static const char *const pdp_codes[4] = { "IPV4V6", "IP", "IPV6", "Ethernet" };
+        static const char *const pdp_names[4] = { "IPv4/IPv6 双栈", "仅 IPv4", "仅 IPv6", "Ethernet 二层承载" };
+        if (param >= 0 && param < 4) {
             const char *m = (!strcmp(s->apn_mode, "manual") && s->cfg_apn[0]) ? "manual" : "auto";
             state_act_apn_set(s, m, s->cfg_apn, pdp_codes[param], now_ms);
-            char tmsg[64];
+            char tmsg[80];
             snprintf(tmsg, sizeof(tmsg), "承载协议已设为 %s，正在重拨...", pdp_names[param]);
             show_toast(nv, tmsg, now_ms);
         }

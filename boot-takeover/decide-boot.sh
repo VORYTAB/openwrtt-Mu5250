@@ -221,6 +221,21 @@ case "$mode" in
 	persistent)
 		fails="$(cat "$STATE_DIR/boot_fail_count" 2>/dev/null || echo 0)"
 		case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+		if [ "$fails" -ge 1 ] && [ -f "$STATE_DIR/rollback_on_fail" ]; then
+			rm -f "$STATE_DIR/rollback_on_fail" "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :
+			_prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)"
+			_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+			case "$_prev_rf" in
+				"$CUSTOM_BASE/versions/"*)
+					if [ "$_prev_rf" != "$_cur_rf" ] && [ -x "$_prev_rf/sbin/procd" ]; then
+						ln -sfn "$_prev_rf" "$CUSTOM_BASE/current"
+						fails=0
+						echo "rolled_back_after_upgrade_boot_failure" > "$STATE_DIR/last_fallback_reason"
+						echo "[u60-boot] Upgrade boot failed -> auto-rolled back current rootfs to $_prev_rf" > /dev/kmsg 2>/dev/null || :
+					fi
+					;;
+			esac
+		fi
 		if [ "$fails" -ge 2 ]; then
 			echo "stock" > "$STATE_DIR/boot_mode"
 			echo "0" > "$STATE_DIR/boot_fail_count"

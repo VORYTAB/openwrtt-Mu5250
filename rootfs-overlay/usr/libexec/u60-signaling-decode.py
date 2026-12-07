@@ -4,7 +4,6 @@
 The C capture engine owns raw framing and de-duplication. This helper performs
 3GPP ASN.1 UPER RRC & NAS decoding via pycrate without ever discarding raw PDUs.
 """
-import fcntl
 import hashlib
 import importlib
 import json
@@ -14,7 +13,12 @@ import socket
 import sys
 import time
 import warnings
-from collections import deque
+import stat
+import tempfile
+import threading
+from queue import PriorityQueue
+from itertools import count
+from itertools import islice
 from contextlib import redirect_stdout
 
 warnings.filterwarnings("ignore", category=SyntaxWarning)
@@ -61,13 +65,27 @@ SEC_HDR_NAMES = {
     4: "Integrity protected and ciphered with new security context",
 }
 
-WORKER_HOST = "127.0.0.1"
-WORKER_PORT = 59525
+WORKER_SOCKET = '/tmp/u60-signaling-worker.sock'
+CAPTURE_PATH = '/tmp/u60-signaling.jsonl'
+MAX_COMMAND = 32
+MAX_RESPONSE = 4 * 1024 * 1024
+MAX_RECORD = 256 * 1024
+INDEX_BATCH = 2 * 1024 * 1024
+INDEX_LIMIT = 20000
 WORKER_IDLE_SEC = 600
 WORKER_STATUS = "/tmp/u60-signaling-decoder-status.json"
 WORKER_LOCK = "/tmp/u60-signaling-decoder.lock"
 CACHE_LIMIT = 512
-DETAIL_CACHE = {}
+CACHE_BYTES_LIMIT = 4 * 1024 * 1024
+DETAIL_CACHE = {}  # compact JSON bytes, one writer (DecodeLane)
+DETAIL_CACHE_BYTES = 0
+CACHE_LOCK = threading.Lock()
+INDEX_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
+IPC_CLIENTS = 6
+DETAIL_SLOTS = 3
+PREWARM_MODULES = {'NAS5G': 'pycrate_mobile.NAS5G', 'NASLTE': 'pycrate_mobile.NASLTE',
+                   'NR_RRC': 'pycrate_asn1dir.RRCNR', 'LTE_RRC': 'pycrate_asn1dir.RRCLTE'}
 NAME_CACHE = {}
 NAME_CACHE_LIMIT = 2048
 NAMES_DECODE_BUDGET = 8
@@ -307,6 +325,32 @@ def nas_text_tree(text):
     return root["children"][0] if len(root["children"]) == 1 else root
 
 
+def gsm_metadata(msg):
+    """Inspect only a parsed 5GSM message or N1 SM NAS transport container."""
+    if msg._name in ('5GMMULNASTransport', '5GMMDLNASTransport'):
+        if msg['PayloadContainerType']['V'].get_val() != 1:
+            return {}
+        # A successfully parsed N1 message replaces the raw V buffer in this IE.
+        msg = next((item for item in msg['PayloadContainer']
+                    if item._name.startswith('5GSM')), None)
+    if msg is None or not msg._name.startswith('5GSM'):
+        return {}
+    fields = {item._name: item for item in msg}  # skips transparent (absent) IEs
+    header = fields.get('5GSMHeader')
+    if header is None:
+        return {}
+    metadata = {'psi': header['PDUSessID'].get_val(), 'pti': header['PTI'].get_val()}
+    if '5GSMCause' in fields:
+        for field in fields['5GSMCause']:
+            if field._name == '5GSMCause':
+                code = field.get_val()
+                metadata['cause_code'] = code
+                label = field.get_dic().get(code)
+                if label:
+                    metadata['cause_text'] = label
+    return metadata
+
+
 def decode_nas(record):
     payload = bytes.fromhex(record.get("payload_hex", ""))
     if ciphered_nas(payload):
@@ -353,6 +397,8 @@ def decode_nas(record):
         "value": nas_text_tree(text) if text else None,
         "text": text,
     }
+    if result['decoded'] and record.get('rat') == 'NR':
+        result.update(gsm_metadata(msg))
     labels = []
 
     def header_names(node):
@@ -395,32 +441,105 @@ def inferred_nas_direction(record):
     return NAS_5GSM_DIRECTIONS.get(payload[3])
 
 
-def load_record(path, sequence):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not line.endswith("\n") or not line.strip():
+class CaptureIndex:
+    """Index complete JSONL records from one capture, advancing in bounded batches."""
+    def __init__(self):
+        self.identity = None
+        self.offset = self.size = 0
+        self.discard_line = False
+        self.prefix = b''
+        self.mtime = None
+        self.entries = {}
+        self.pending = False
+
+    def refresh(self, handle):
+        info = os.fstat(handle.fileno())
+        identity = (info.st_dev, info.st_ino)
+        # The producer may truncate and regrow the same inode between polls.
+        # Its first record begins with capture_id. Appending preserves this prefix.
+        handle.seek(0)
+        prefix = handle.read(min(info.st_size, 256))
+        if (self.identity != identity or info.st_size < self.size or not prefix.startswith(self.prefix)
+                or (info.st_size == self.size and self.mtime != info.st_mtime_ns)):
+            self.__init__()
+            self.identity = identity
+        self.prefix, self.mtime = prefix, info.st_mtime_ns
+        self.size = info.st_size
+        handle.seek(self.offset)
+        stop = min(self.size, self.offset + INDEX_BATCH)
+        scanned = 0
+        while self.offset < stop and scanned < 2048:
+            scanned += 1
+            start = self.offset
+            line = handle.readline(min(MAX_RECORD + 1, self.size - start))
+            if not line:
+                break
+            complete = line.endswith(b'\n')
+            if self.discard_line or len(line) > MAX_RECORD:
+                self.discard_line = not complete
+                self.offset = handle.tell()
+                continue
+            if not complete:
+                break
+            self.offset = handle.tell()
+            try:
+                record = json.loads(line)
+                seq = record.get('seq') if isinstance(record, dict) else None
+                if type(seq) is not int or seq <= 0:
                     continue
-                try:
-                    record = json.loads(line)
-                    if isinstance(record, dict) and int(record.get("seq", -1)) == sequence:
-                        return record
-                except (ValueError, TypeError, json.JSONDecodeError):
-                    continue
-    except FileNotFoundError:
+                key = detail_cache_key(record)
+            except (ValueError, TypeError, RecursionError):
+                continue
+            eligible = record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS
+            self.entries[seq] = (start, len(line), key, eligible)
+            if len(self.entries) > INDEX_LIMIT:
+                self.entries.pop(next(iter(self.entries)))
+        self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
+
+    def read(self, handle, seq):
+        entry = self.entries.get(seq)
+        if entry:
+            handle.seek(entry[0])
+            record = json.loads(handle.read(entry[1]))
+            if isinstance(record, dict) and record.get('seq') == seq:
+                return record
         return None
-    return None
+
+
+CAPTURE_INDEX = CaptureIndex()
+
+
+def lookup_record(path, sequence):
+    # Open under the lock: an fd from before a rotation must never switch the
+    # shared index back to the old generation. Release between scan batches.
+    deadline = time.monotonic() + 10
+    while True:
+        with INDEX_LOCK:
+            try:
+                with open(path, 'rb') as handle:
+                    CAPTURE_INDEX.refresh(handle)
+                    record = CAPTURE_INDEX.read(handle, sequence)
+            except FileNotFoundError:
+                CAPTURE_INDEX.__init__()
+                return None, False
+            if record is not None or not CAPTURE_INDEX.pending or time.monotonic() >= deadline:
+                return record, CAPTURE_INDEX.pending
+
+
+def load_record(path, sequence):
+    return lookup_record(path, sequence)[0]
 
 
 def update_worker_state(**changes):
-    WORKER_STATE.update(changes)
-    WORKER_STATE["cache_entries"] = len(DETAIL_CACHE)
-    WORKER_STATE["updated_ts"] = int(time.time())
-    tmp_path = "%s.tmp.%d" % (WORKER_STATUS, os.getpid())
-    with open(tmp_path, "w", encoding="utf-8") as handle:
-        json.dump(WORKER_STATE, handle, ensure_ascii=False)
-        handle.write("\n")
-    os.replace(tmp_path, WORKER_STATUS)
+    with STATE_LOCK:
+        WORKER_STATE.update(changes)
+        WORKER_STATE["cache_entries"] = len(DETAIL_CACHE)
+        WORKER_STATE["updated_ts"] = int(time.time())
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(WORKER_STATUS),
+                                         prefix='.decoder-status-', delete=False) as handle:
+            json.dump(WORKER_STATE, handle, ensure_ascii=False)
+            handle.write('\n')
+        os.replace(handle.name, WORKER_STATUS)
 
 
 def detail_cache_key(record):
@@ -438,11 +557,21 @@ def detail_cache_key(record):
     return hashlib.sha256(raw).hexdigest()
 
 
+def cached_detail(key):
+    with CACHE_LOCK:
+        encoded = DETAIL_CACHE.get(key)
+    if encoded is not None:
+        with STATE_LOCK:
+            WORKER_STATE["cache_hits"] += 1
+        return json.loads(encoded)
+
+
 def decode_record_cached(record):
+    global DETAIL_CACHE_BYTES
     key = detail_cache_key(record)
-    if key in DETAIL_CACHE:
-        WORKER_STATE["cache_hits"] += 1
-        return DETAIL_CACHE[key], True
+    cached = cached_detail(key)
+    if cached is not None:
+        return cached, True
     try:
         with redirect_stdout(sys.stderr):
             if record.get("layer") == "RRC":
@@ -461,56 +590,104 @@ def decode_record_cached(record):
     direction = inferred_nas_direction(record)
     if direction:
         detail["direction"] = direction
-    DETAIL_CACHE[key] = detail
-    NAME_CACHE[key] = (detail.get("name"), detail.get("direction"))
-    if len(NAME_CACHE) > NAME_CACHE_LIMIT:
-        NAME_CACHE.pop(next(iter(NAME_CACHE)))
-    while len(DETAIL_CACHE) > CACHE_LIMIT:
-        DETAIL_CACHE.pop(next(iter(DETAIL_CACHE)))
-    WORKER_STATE["decoded_records"] += 1
+    encoded = json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    with CACHE_LOCK:
+        if len(encoded) <= CACHE_BYTES_LIMIT:
+            while (len(DETAIL_CACHE) >= CACHE_LIMIT or
+                   DETAIL_CACHE_BYTES + len(encoded) > CACHE_BYTES_LIMIT):
+                DETAIL_CACHE_BYTES -= len(DETAIL_CACHE.pop(next(iter(DETAIL_CACHE))))
+            DETAIL_CACHE[key] = encoded
+            DETAIL_CACHE_BYTES += len(encoded)
+        NAME_CACHE[key] = (detail.get('name'), detail.get('direction'),
+                           {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text') if k in detail})
+        if len(NAME_CACHE) > NAME_CACHE_LIMIT:
+            NAME_CACHE.pop(next(iter(NAME_CACHE)))
+    with STATE_LOCK:
+        WORKER_STATE["decoded_records"] += 1
     return detail, False
 
 
-def decode_names(path, limit):
-    records = deque(maxlen=limit)
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not line.endswith("\n") or not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                    if isinstance(record, dict) and int(record.get("seq", 0) or 0) > 0:
-                        records.append(record)
-                except (ValueError, TypeError, json.JSONDecodeError):
-                    continue
-    except FileNotFoundError:
-        pass
-    names = {}
-    directions = {}
-    budget = NAMES_DECODE_BUDGET
-    for record in reversed(records):
-        key = detail_cache_key(record)
-        if key not in NAME_CACHE:
-            if budget <= 0 or (record.get("layer") == "RRC" and
-                               record.get("channel") not in NAMES_RRC_CHANNELS):
-                continue
-            detail, _ = decode_record_cached(record)
-            budget -= 1
-            name, direction = detail.get("name"), detail.get("direction")
+class DecodeLane:
+    """One pycrate owner. The IPC slots bound detail waiters and each queued record."""
+    def __init__(self):
+        self.jobs = PriorityQueue(maxsize=DETAIL_SLOTS + NAMES_DECODE_BUDGET + 2)
+        self.order = count()
+        self.detail_slots = threading.BoundedSemaphore(DETAIL_SLOTS)
+        self.names = set()
+        self.names_lock = threading.Lock()
+        self.thread = threading.Thread(target=self.run, name='pycrate')
+        self.thread.start()
+
+    def submit(self, priority, function, *args):
+        done, outcome = threading.Event(), []
+        self.jobs.put_nowait((priority, next(self.order), done, outcome, function, args))
+        return done, outcome
+
+    def run(self):
+        while True:
+            _, _, done, outcome, function, args = self.jobs.get()
+            if function is None:
+                return
+            try:
+                outcome.append(function(*args))
+            except Exception as exc:
+                outcome.append(exc)
+            finally:
+                done.set()
+            del done, outcome, function, args
+
+    def enqueue_name(self, key, record):
+        with self.names_lock:
+            if key in self.names or len(self.names) >= NAMES_DECODE_BUDGET:
+                return
+            self.names.add(key)
+        self.submit(1, self.decode_name, key, record)
+
+    def decode_name(self, key, record):
+        try:
+            decode_record_cached(record)
+        finally:
+            with self.names_lock:
+                self.names.remove(key)
+
+    def close(self):
+        self.submit(2, None)
+        self.thread.join()
+
+
+def decode_names(path, limit, lane=None):
+    names, directions, metadata = {}, {}, {}
+    misses = []
+    with INDEX_LOCK:
+        try:
+            with open(path, 'rb') as handle:
+                CAPTURE_INDEX.refresh(handle)
+                rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
+                for seq, (_, _, key, eligible) in rows:
+                    if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
+                        record = CAPTURE_INDEX.read(handle, seq)
+                        if record is not None:
+                            misses.append((key, record))
+        except FileNotFoundError:
+            CAPTURE_INDEX.__init__()
+            rows = []
+        pending = CAPTURE_INDEX.pending
+    for key, record in misses:
+        if lane is None:
+            decode_record_cached(record)
         else:
-            name, direction = NAME_CACHE[key]
-        if name:
-            names[str(record["seq"])] = name
-        if direction:
-            directions[str(record["seq"])] = direction
-    return {
-        "ok": True,
-        "names": names,
-        "directions": directions,
-        "records": min(len(records), limit),
-        "cache_entries": len(DETAIL_CACHE),
-    }
+            lane.enqueue_name(key, record)
+    with CACHE_LOCK:
+        for seq, (_, _, key, _) in rows:
+            name, direction, fields = NAME_CACHE.get(key, (None, None, None))
+            if name:
+                names[str(seq)] = name
+            if direction:
+                directions[str(seq)] = direction
+            if fields:
+                metadata[str(seq)] = fields
+    return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
+            'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
 
 def decoder_module(label, module_name):
@@ -521,29 +698,61 @@ def decoder_module(label, module_name):
         update_worker_state(state="loading", loading=label)
     try:
         module = importlib.import_module(module_name)
-        WORKER_STATE["loaded"].append(label)
-        return module
-    finally:
+    except Exception as exc:
+        error = '%s: %s' % (type(exc).__name__, exc)
+        with STATE_LOCK:
+            WORKER_STATE.setdefault('import_errors', {})[label] = error
+            if worker:
+                update_worker_state(state='error', loading=None, last_error=error)
+        raise
+    with STATE_LOCK:
+        WORKER_STATE['loaded'].append(label)
+        errors = WORKER_STATE.get('import_errors', {})
+        errors.pop(label, None)
         if worker:
-            update_worker_state(state="ready", loading=None)
+            update_worker_state(state='error' if errors else 'ready', loading=None,
+                                last_error=next(iter(errors.values()), None))
+    return module
 
 
-def worker_response(command):
-    if command == "PING":
-        return {"ok": True, "worker": dict(WORKER_STATE)}
-    if command.startswith("NAMES"):
-        parts = command.split()
-        limit = 500
-        if len(parts) > 1:
-            limit = max(1, min(2000, int(parts[1], 10)))
-        return decode_names("/tmp/u60-signaling.jsonl", limit)
-    sequence = int(command, 10)
-    if sequence <= 0:
-        raise ValueError("sequence must be positive")
-    record = load_record("/tmp/u60-signaling.jsonl", sequence)
+def parse_command(frame):
+    if len(frame) > MAX_COMMAND or not re.fullmatch(
+            rb'(?:PING|NAMES(?: [1-9][0-9]{0,3})?|[1-9][0-9]{0,9})\n', frame):
+        raise ValueError('invalid_command')
+    command = frame[:-1].decode('ascii')
+    if command.startswith('NAMES ') and int(command[6:]) > 2000:
+        raise ValueError('invalid_limit')
+    return command
+
+
+def worker_response(command, lane):
+    if command == 'PING':
+        with STATE_LOCK:
+            state = dict(WORKER_STATE)
+            state['loaded'] = list(state['loaded'])
+            if 'import_errors' in state:
+                state['import_errors'] = dict(state['import_errors'])
+            return {'ok': True, 'worker': state}
+    if command.startswith('NAMES'):
+        return decode_names(CAPTURE_PATH, int(command[6:]) if ' ' in command else 500, lane)
+    sequence = int(command)
+    record, pending = lookup_record(CAPTURE_PATH, sequence)
     if record is None:
-        return {"ok": False, "error": "record_not_found", "seq": sequence}
-    detail, cache_hit = decode_record_cached(record)
+        return {'ok': False, 'error': 'index_pending' if pending else 'record_not_found',
+                'seq': sequence}
+    detail = cached_detail(detail_cache_key(record))
+    cache_hit = detail is not None
+    if not cache_hit:
+        if not lane.detail_slots.acquire(blocking=False):
+            return {'ok': False, 'error': 'worker_busy', 'seq': sequence}
+        try:
+            done, outcome = lane.submit(0, decode_record_cached, record)
+            done.wait()
+            if isinstance(outcome[0], Exception):
+                raise outcome[0]
+            detail, cache_hit = outcome[0]
+        finally:
+            lane.detail_slots.release()
     if detail.get("name"):
         record["name"] = detail["name"]
     if detail.get("direction"):
@@ -556,22 +765,74 @@ def worker_response(command):
     }
 
 
-def worker_main():
-    lock_file = open(WORKER_LOCK, "w", encoding="utf-8")
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock_file.close()
-        return 0
+def receive_frame(conn, limit, timeout):
+    """One frame per connection: require the sender to finish its write side."""
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('frame_timeout')
+        conn.settimeout(remaining)
+        chunk = conn.recv(min(65536, limit + 1 - len(data)))
+        if not chunk:
+            if data.endswith(b'\n') and data.count(b'\n') == 1:
+                return bytes(data)
+            raise ValueError('incomplete_frame')
+        data.extend(chunk)
+    raise ValueError('oversized_frame')
 
-    WORKER_STATE["pid"] = os.getpid()
-    update_worker_state(state="starting", started_ts=int(time.time()), last_error=None)
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+def client_main():
     try:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((WORKER_HOST, WORKER_PORT))
-        server.listen(8)
-        update_worker_state(state="ready", loading=None)
+        frame = sys.stdin.buffer.read(MAX_COMMAND + 1)
+        parse_command(frame)
+        info = os.lstat(WORKER_SOCKET)
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError('invalid_worker_socket')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(2)
+            conn.connect(WORKER_SOCKET)
+            conn.sendall(frame)
+            conn.shutdown(socket.SHUT_WR)
+            response = receive_frame(conn, MAX_RESPONSE, 45)
+        sys.stdout.buffer.write(response)
+        return 0
+    except (OSError, ValueError) as exc:
+        print(json.dumps({'ok': False, 'error': str(exc)}))
+        return 1
+
+
+def serve_client(conn, lane, slots):
+    try:
+        with conn:
+            try:
+                frame = receive_frame(conn, MAX_COMMAND, 2)
+                response = worker_response(parse_command(frame), lane)
+            except Exception as exc:
+                response = {'ok': False, 'error': '%s: %s' % (type(exc).__name__, exc)}
+            with STATE_LOCK:
+                update_worker_state(requests=WORKER_STATE['requests'] + 1, last_request_ts=int(time.time()))
+            wire = json.dumps(response, ensure_ascii=False).encode('utf-8') + b'\n'
+            if len(wire) > MAX_RESPONSE:
+                wire = b'{"ok":false,"error":"response_too_large"}\n'
+            conn.settimeout(2)
+            conn.sendall(wire)
+    except OSError:
+        pass
+    finally:
+        slots.release()
+
+
+def serve_connections(server):
+    lane = DecodeLane()
+    slots = threading.BoundedSemaphore(IPC_CLIENTS)
+    clients = []
+    try:
+        prewarm = os.environ.get('U60_SIGNALING_PREWARM', '')
+        if prewarm in PREWARM_MODULES:
+            lane.submit(1, decoder_module, prewarm, PREWARM_MODULES[prewarm])
         server.settimeout(1.0)
         last_active = time.monotonic()
         while time.monotonic() - last_active < WORKER_IDLE_SEC:
@@ -580,27 +841,58 @@ def worker_main():
             except socket.timeout:
                 continue
             last_active = time.monotonic()
-            try:
-                conn.settimeout(45.0)
-                data = bytearray()
-                while len(data) < 128 and not data.endswith(b"\n"):
-                    chunk = conn.recv(128 - len(data))
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                try:
-                    command = bytes(data).decode("utf-8", "replace").strip()
-                    response = worker_response(command)
-                except Exception as exc:
-                    response = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
-                WORKER_STATE["requests"] += 1
-                WORKER_STATE["last_request_ts"] = int(time.time())
-                update_worker_state()
-                conn.sendall(json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")
-            except (BrokenPipeError, ConnectionError, socket.timeout):
-                pass
-            finally:
-                conn.close()
+            if not slots.acquire(blocking=False):
+                with conn:
+                    try:
+                        conn.settimeout(0.05)
+                        conn.sendall(b'{"ok":false,"error":"worker_busy"}\n')
+                    except OSError:
+                        pass
+                continue
+            clients = [client for client in clients if client.is_alive()]
+            client = threading.Thread(target=serve_client, args=(conn, lane, slots))
+            clients.append(client)
+            client.start()
+    finally:
+        for client in clients:
+            client.join()
+        lane.close()
+
+
+def worker_main():
+    import fcntl
+    os.umask(0o077)
+    fd = os.open(WORKER_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        os.close(fd)
+        raise ValueError('invalid_worker_lock')
+    lock_file = os.fdopen(fd, 'r+')
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return 0
+
+    WORKER_STATE["pid"] = os.getpid()
+    update_worker_state(state="starting", started_ts=int(time.time()), last_error=None)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound = False
+    try:
+        try:
+            stale = os.lstat(WORKER_SOCKET)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid != os.geteuid():
+                raise ValueError('invalid_stale_socket')
+            os.unlink(WORKER_SOCKET)
+        server.bind(WORKER_SOCKET)
+        bound = True
+        os.chmod(WORKER_SOCKET, 0o600)
+        server.listen(8)
+        update_worker_state(state="ready", loading=None)
+        serve_connections(server)
         update_worker_state(state="idle_timeout")
         return 0
     except Exception as exc:
@@ -610,20 +902,26 @@ def worker_main():
         return 1
     finally:
         server.close()
+        if bound:
+            os.unlink(WORKER_SOCKET)
         lock_file.close()
 
 
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--worker":
         return worker_main()
+    if len(sys.argv) == 2 and sys.argv[1] == '--client':
+        return client_main()
     if len(sys.argv) != 3:
-        print(json.dumps({"ok": False, "error": "usage: u60-signaling-decode.py JSONL SEQ | --worker"}))
+        print(json.dumps({'ok': False, 'error': 'usage: u60-signaling-decode.py JSONL SEQ | --worker | --client'}))
         return 2
     try:
         sequence = int(sys.argv[2], 10)
         if sequence <= 0:
             raise ValueError("sequence must be positive")
         record = load_record(sys.argv[1], sequence)
+        while record is None and CAPTURE_INDEX.pending:
+            record = load_record(sys.argv[1], sequence)
         if record is None:
             print(json.dumps({"ok": False, "error": "record_not_found", "seq": sequence}))
             return 3

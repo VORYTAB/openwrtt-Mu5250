@@ -15,6 +15,7 @@ config zone
 	option name 'wan'
 	list network 'wan'
 	list device 'rmnet_data0'
+	list device 'rmnet_eth0'
 	option input 'REJECT'
 	option output 'ACCEPT'
 	option forward 'DROP'

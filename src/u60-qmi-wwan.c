@@ -47,7 +47,7 @@ typedef struct {
     guint32 rx_pipe;
     guint32 tx_pipe;
     guint32 subscription; /* WDS: 0=firmware default, 1=primary, 2=secondary */
-    guint32 ip_family; /* 46 = dual-stack (default), 4 = IPv4-only, 6 = IPv6-only */
+    guint32 ip_family; /* 46 = dual-stack (default), 4 = IPv4-only, 6 = IPv6-only, 12 = Ethernet PDU */
 
     /* Output state */
     gchar ip4_addr[INET_ADDRSTRLEN];
@@ -124,7 +124,13 @@ static void on_packet_service_status(QmiClientWds *client,
 
 static void write_state_and_hold(AppCtx *ctx)
 {
+    const gchar *pdu_type = (ctx->ip_family == 12) ? "Ethernet"
+                          : ((ctx->ip_family == 4) ? "IP"
+                          : ((ctx->ip_family == 6) ? "IPV6" : "IPV4V6"));
+    const gchar *wan_iface = (ctx->ip_family == 12) ? "rmnet_eth0" : "rmnet_data0";
     GString *s = g_string_new("");
+    g_string_append_printf(s, "PDU_TYPE=%s\n", pdu_type);
+    g_string_append_printf(s, "WAN_IFACE=%s\n", wan_iface);
     g_string_append_printf(s, "WDS_SUBSCRIPTION=%u\n", ctx->subscription);
     g_string_append_printf(s, "MUX_ID=%u\n", ctx->mux_id);
     g_string_append_printf(s, "EP_IFACE=%u\n", ctx->ep_iface);
@@ -179,6 +185,15 @@ static void write_state_and_hold(AppCtx *ctx)
 
 static void finalize_or_fail(AppCtx *ctx)
 {
+    if (ctx->ip_family == 12) {
+        if (ctx->pdh4 == 0) {
+            g_printerr("u60-qmi-wwan: Ethernet PDU session not established; exiting\n");
+            start_teardown(ctx, 1);
+            return;
+        }
+        write_state_and_hold(ctx);
+        return;
+    }
     if (ctx->ip4_addr[0] == '\0' && ctx->ip6_addr[0] == '\0') {
         g_printerr("u60-qmi-wwan: neither IPv4 nor IPv6 PDU session established; exiting\n");
         start_teardown(ctx, 1);
@@ -413,11 +428,12 @@ static void on_v4_settings_ready(QmiClientWds *client, GAsyncResult *res, AppCtx
     QmiMessageWdsGetCurrentSettingsOutput *out =
         qmi_client_wds_get_current_settings_finish(client, res, &err);
     if (!out || !qmi_message_wds_get_current_settings_output_get_result(out, &err)) {
-        g_printerr("u60-qmi-wwan: IPv4 get_current_settings failed: %s\n",
+        g_printerr("u60-qmi-wwan: %s get_current_settings failed: %s\n",
+                   (ctx->ip_family == 12) ? "Ethernet" : "IPv4",
                    err ? err->message : "unknown");
         if (err) g_error_free(err);
         if (out) qmi_message_wds_get_current_settings_output_unref(out);
-        if (ctx->ip_family == 4) {
+        if (ctx->ip_family == 4 || ctx->ip_family == 12) {
             finalize_or_fail(ctx);
         } else {
             qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDS, QMI_CID_NONE, 10, NULL,
@@ -448,7 +464,7 @@ static void on_v4_settings_ready(QmiClientWds *client, GAsyncResult *res, AppCtx
 
     qmi_message_wds_get_current_settings_output_unref(out);
 
-    if (ctx->ip_family == 4) {
+    if (ctx->ip_family == 4 || ctx->ip_family == 12) {
         finalize_or_fail(ctx);
         return;
     }
@@ -464,12 +480,13 @@ static void on_v4_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *c
     QmiMessageWdsStartNetworkOutput *out =
         qmi_client_wds_start_network_finish(client, res, &err);
     if (!out || !qmi_message_wds_start_network_output_get_result(out, &err)) {
-        g_printerr("u60-qmi-wwan: IPv4 start_network failed: %s%s\n",
+        g_printerr("u60-qmi-wwan: %s start_network failed: %s%s\n",
+                   (ctx->ip_family == 12) ? "Ethernet" : "IPv4",
                    err ? err->message : "unknown",
-                   (ctx->ip_family == 4) ? "" : "; trying IPv6");
+                   (ctx->ip_family == 4 || ctx->ip_family == 12) ? "" : "; trying IPv6");
         if (err) g_error_free(err);
         if (out) qmi_message_wds_start_network_output_unref(out);
-        if (ctx->ip_family == 4) {
+        if (ctx->ip_family == 4 || ctx->ip_family == 12) {
             finalize_or_fail(ctx);
         } else {
             /* Proceed to IPv6 WDS client allocation for IPv6-only SIMs / APNs */
@@ -483,15 +500,16 @@ static void on_v4_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *c
     qmi_message_wds_start_network_output_unref(out);
 
     QmiMessageWdsGetCurrentSettingsInput *in = qmi_message_wds_get_current_settings_input_new();
-    qmi_message_wds_get_current_settings_input_set_requested_settings(
-        in,
+    QmiWdsRequestedSettings req_flags =
         QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_APN_NAME |
         QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_FAMILY |
-        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_ADDRESS |
-        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_GATEWAY_INFO |
-        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_DNS_ADDRESS |
-        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_MTU,
-        NULL);
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_MTU;
+    if (ctx->ip_family != 12) {
+        req_flags |= QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_ADDRESS |
+                     QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_GATEWAY_INFO |
+                     QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_DNS_ADDRESS;
+    }
+    qmi_message_wds_get_current_settings_input_set_requested_settings(in, req_flags, NULL);
     qmi_client_wds_get_current_settings(client, in, 15, NULL,
                                         (GAsyncReadyCallback)on_v4_settings_ready, ctx);
     qmi_message_wds_get_current_settings_input_unref(in);
@@ -525,13 +543,45 @@ static void on_v4_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCt
     qmi_message_wds_start_network_input_unref(in);
 }
 
+static void on_eth_ip_family_ready(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessage *reply = qmi_device_command_full_finish(dev, res, &err);
+    guint16 len = 0;
+    const guint8 *r = reply ? qmi_message_get_raw_tlv(reply, 0x02, &len) : NULL;
+    gboolean ok = r && len == 4 && r[0] == 0 && r[1] == 0;
+    if (!ok) {
+        g_printerr("u60-qmi-wwan: Ethernet set_ip_family (12) failed (%s, QMI error %d)\n",
+                   err ? err->message : "reply",
+                   (r && len == 4) ? (r[2] | (r[3] << 8)) : -1);
+        g_clear_error(&err);
+        if (reply) qmi_message_unref(reply);
+        start_teardown(ctx, 1);
+        return;
+    }
+    g_clear_error(&err);
+    if (reply) qmi_message_unref(reply);
+
+    QmiMessageWdsStartNetworkInput *in = qmi_message_wds_start_network_input_new();
+    configure_auth(in);
+    if (ctx->profile_3gpp > 0)
+        qmi_message_wds_start_network_input_set_profile_index_3gpp(in, ctx->profile_3gpp, NULL);
+    if (ctx->apn && ctx->apn[0])
+        qmi_message_wds_start_network_input_set_apn(in, ctx->apn, NULL);
+
+    qmi_client_wds_start_network(ctx->wds4, in, 45, NULL,
+                                 (GAsyncReadyCallback)on_v4_start_ready, ctx);
+    qmi_message_wds_start_network_input_unref(in);
+}
+
 static void on_v4_bind_mux_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
 {
     GError *err = NULL;
     QmiMessageWdsBindMuxDataPortOutput *out =
         qmi_client_wds_bind_mux_data_port_finish(client, res, &err);
     if (!out || !qmi_message_wds_bind_mux_data_port_output_get_result(out, &err)) {
-        g_printerr("u60-qmi-wwan: IPv4 bind_mux_data_port failed: %s\n",
+        g_printerr("u60-qmi-wwan: %s bind_mux_data_port failed: %s\n",
+                   (ctx->ip_family == 12) ? "Ethernet" : "IPv4",
                    err ? err->message : "unknown");
         if (err) g_error_free(err);
         if (out) qmi_message_wds_bind_mux_data_port_output_unref(out);
@@ -539,6 +589,21 @@ static void on_v4_bind_mux_ready(QmiClientWds *client, GAsyncResult *res, AppCtx
         return;
     }
     qmi_message_wds_bind_mux_data_port_output_unref(out);
+
+    if (ctx->ip_family == 12) {
+        /* WDS_SET_CLIENT_IP_FAMILY_PREF (0x004D) TLV 0x01 = 0x0C (WDS_IP_FAMILY_PREF_ETHERNET_V01) */
+        QmiClient *base = QMI_CLIENT(client);
+        guint8 fam_eth = 0x0c;
+        QmiMessage *req = qmi_message_new(QMI_SERVICE_WDS, qmi_client_get_cid(base),
+                                          qmi_client_get_next_transaction_id(base), 0x004d);
+        if (qmi_message_add_raw_tlv(req, 0x01, &fam_eth, sizeof(fam_eth), NULL))
+            qmi_device_command_full(ctx->dev, req, NULL, 10, NULL,
+                                    (GAsyncReadyCallback)on_eth_ip_family_ready, ctx);
+        else
+            start_teardown(ctx, 1);
+        qmi_message_unref(req);
+        return;
+    }
 
     QmiMessageWdsSetIpFamilyInput *in = qmi_message_wds_set_ip_family_input_new();
     qmi_message_wds_set_ip_family_input_set_preference(in, QMI_WDS_IP_FAMILY_IPV4, NULL);
@@ -637,6 +702,69 @@ static void on_wda_get_format_ready(QmiClientWda *client, GAsyncResult *res, App
     qmi_message_wda_set_data_format_input_unref(in);
 }
 
+static void on_wda_eth_format_ready(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessage *reply = qmi_device_command_full_finish(dev, res, &err);
+    guint16 len = 0;
+    const guint8 *r = reply ? qmi_message_get_raw_tlv(reply, 0x02, &len) : NULL;
+    if (!(r && len == 4 && r[0] == 0 && r[1] == 0)) {
+        g_printerr("u60-qmi-wwan: WDA ETH set_data_format warning (%s, QMI error %d)\n",
+                   err ? err->message : "reply",
+                   (r && len == 4) ? (r[2] | (r[3] << 8)) : -1);
+    }
+    g_clear_error(&err);
+    if (reply) qmi_message_unref(reply);
+    if (ctx->shutting_down) return;
+    start_wds_dial(ctx);
+}
+
+static void on_wda_eth_cap_ready(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessage *reply = qmi_device_command_full_finish(dev, res, &err);
+    guint16 len = 0;
+    const guint8 *r = reply ? qmi_message_get_raw_tlv(reply, 0x02, &len) : NULL;
+    if (!(r && len == 4 && r[0] == 0 && r[1] == 0)) {
+        g_printerr("u60-qmi-wwan: WDA set_capability ETH warning (%s, QMI error %d)\n",
+                   err ? err->message : "reply",
+                   (r && len == 4) ? (r[2] | (r[3] << 8)) : -1);
+    }
+    g_clear_error(&err);
+    if (reply) qmi_message_unref(reply);
+    if (ctx->shutting_down) return;
+
+    /*
+     * WDA_SET_DATA_FORMAT (0x0020) for SDX75 Ethernet PDU endpoint (ep_iface = eth_epid = 6):
+     *   TLV 0x10: qos_format = 0
+     *   TLV 0x11: link_prot  = 3 (WDA_LINK_LAYER_ETH_PDU_MODE_V01)
+     *   TLV 0x12: ul_agg     = 9 (WDA_UL_DATA_AGG_QMAP_V5_V01)
+     *   TLV 0x13: dl_agg     = 9 (WDA_DL_DATA_AGG_QMAP_V5_V01)
+     *   TLV 0x15: dl_max_dgrams = 30
+     *   TLV 0x16: dl_max_size   = 32000
+     *   TLV 0x17: ep_id = { EMBEDDED (2), ctx->ep_iface }
+     */
+    QmiClient *base = QMI_CLIENT(ctx->wda);
+    QmiMessage *req = qmi_message_new(QMI_SERVICE_WDA, qmi_client_get_cid(base),
+                                      qmi_client_get_next_transaction_id(base), 0x0020);
+    guint8 qos = 0;
+    guint32 llp = GUINT32_TO_LE(3U);
+    guint32 agg = GUINT32_TO_LE(9U);
+    guint32 max_dg = GUINT32_TO_LE(30U);
+    guint32 max_sz = GUINT32_TO_LE(32000U);
+    guint32 ep[2] = { GUINT32_TO_LE((guint32)QMI_DATA_ENDPOINT_TYPE_EMBEDDED), GUINT32_TO_LE(ctx->ep_iface) };
+    (void)qmi_message_add_raw_tlv(req, 0x10, &qos, sizeof(qos), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x11, (const guint8 *)&llp, sizeof(llp), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x12, (const guint8 *)&agg, sizeof(agg), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x13, (const guint8 *)&agg, sizeof(agg), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x15, (const guint8 *)&max_dg, sizeof(max_dg), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x16, (const guint8 *)&max_sz, sizeof(max_sz), NULL);
+    (void)qmi_message_add_raw_tlv(req, 0x17, (const guint8 *)ep, sizeof(ep), NULL);
+    qmi_device_command_full(dev, req, NULL, 10, NULL,
+                            (GAsyncReadyCallback)on_wda_eth_format_ready, ctx);
+    qmi_message_unref(req);
+}
+
 static void on_wda_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
 {
     GError *err = NULL;
@@ -648,6 +776,24 @@ static void on_wda_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
         return;
     }
     ctx->wda = QMI_CLIENT_WDA(client);
+
+    if (ctx->ip_family == 12) {
+        /*
+         * WDA_SET_CAPABILITY (0x0030) matching SDX75 netmgr_wda_set_capability():
+         *   TLV 0x01: ep_id = { EMBEDDED (2), ctx->ep_iface (6) }
+         *   TLV 0x14: eth_pdu_capability = 1
+         */
+        guint32 ep[2] = { GUINT32_TO_LE((guint32)QMI_DATA_ENDPOINT_TYPE_EMBEDDED), GUINT32_TO_LE(ctx->ep_iface) };
+        guint8 eth_cap = 1;
+        QmiMessage *req = qmi_message_new(QMI_SERVICE_WDA, qmi_client_get_cid(client),
+                                          qmi_client_get_next_transaction_id(client), 0x0030);
+        (void)qmi_message_add_raw_tlv(req, 0x01, (const guint8 *)ep, sizeof(ep), NULL);
+        (void)qmi_message_add_raw_tlv(req, 0x14, &eth_cap, sizeof(eth_cap), NULL);
+        qmi_device_command_full(dev, req, NULL, 10, NULL,
+                                (GAsyncReadyCallback)on_wda_eth_cap_ready, ctx);
+        qmi_message_unref(req);
+        return;
+    }
 
     QmiMessageWdaGetDataFormatInput *in = qmi_message_wda_get_data_format_input_new();
     qmi_message_wda_get_data_format_input_set_endpoint_info(
@@ -923,7 +1069,7 @@ int main(int argc, char **argv)
         { "mux-id",     'm', 0, G_OPTION_ARG_INT,      &opt_mux,   "RMNET mux ID (default: 1)", "MUX" },
         { "profile",    'p', 0, G_OPTION_ARG_INT,      &opt_prof,  "3GPP profile index (default: 1, 0 to omit)", "IDX" },
         { "apn",        'a', 0, G_OPTION_ARG_STRING,   &opt_apn,   "Explicit APN override", "APN" },
-        { "ip-family",   0,  0, G_OPTION_ARG_INT,      &opt_ipf,   "IP family: 46=dual-stack, 4=IPv4-only, 6=IPv6-only", "FAM" },
+        { "ip-family",   0,  0, G_OPTION_ARG_INT,      &opt_ipf,   "IP family: 46=dual-stack, 4=IPv4-only, 6=IPv6-only, 12=Ethernet PDU", "FAM" },
         { "state-file", 's', 0, G_OPTION_ARG_FILENAME, &opt_state, "Write KEY=VALUE session parameters to file", "PATH" },
         { "cold-init",  'c', 0, G_OPTION_ARG_NONE,     &opt_cold,  "Send DPM open-port + WDA QMAPv5 format before dialing", NULL },
         { "rx-pipe",     0,  0, G_OPTION_ARG_INT,      &opt_rx,    "IPA consumer pipe ID for DPM (default: 2)", "ID" },
@@ -953,7 +1099,7 @@ int main(int argc, char **argv)
     ctx.cold_init = opt_cold;
     ctx.rx_pipe = (guint32)opt_rx;
     ctx.tx_pipe = (guint32)opt_tx;
-    ctx.ip_family = (opt_ipf == 4 || opt_ipf == 6) ? (guint32)opt_ipf : 46;
+    ctx.ip_family = (opt_ipf == 4 || opt_ipf == 6 || opt_ipf == 12) ? (guint32)opt_ipf : 46;
 
     ctx.loop = g_main_loop_new(NULL, FALSE);
     g_unix_signal_add(SIGINT, on_unix_signal, &ctx);

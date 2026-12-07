@@ -128,6 +128,10 @@ config device 'wan_dev'
 \toption name 'rmnet_data0'
 \toption external '1'
 
+config device 'wan_eth_dev'
+\toption name 'rmnet_eth0'
+\toption external '1'
+
 config interface 'wan'
 \toption device 'rmnet_data0'
 \toption proto 'none'
@@ -321,6 +325,10 @@ def main():
             overlay_dirs.add(rel)
         elif p.is_file():
             overlay_files[rel] = p
+
+    compiled_runtime = os.environ.get("U60_SIGNALING_RUNTIME_ZIP")
+    if compiled_runtime:
+        overlay_files['usr/lib/u60-signaling/pycrate.zip'] = pathlib.Path(compiled_runtime)
 
     replaced_paths = (
         set(overlay_files.keys())

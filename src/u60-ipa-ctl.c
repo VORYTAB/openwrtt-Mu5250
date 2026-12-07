@@ -234,7 +234,7 @@ static int cmd_query(int fd, const char *ifname)
         memset(&ext, 0, sizeof(ext));
         ext.extended_ioctl = RMNET_IOCTL_GET_EP_PAIR_ETH;
         if (do_ext_ioctl(fd, ifname, &ext) == 0) {
-            printf("eth_epid=%u eth_consumer_pipe=%u eth_producer_pipe=%u\n",
+            printf("eth_epid=%u\neth_consumer_pipe=%u\neth_producer_pipe=%u\n",
                    epid_eth, ext.u.ipa_ep_pair.consumer_pipe_num, ext.u.ipa_ep_pair.producer_pipe_num);
         }
     }
@@ -356,12 +356,16 @@ static void rtnl_nest_end(struct nlmsghdr *nlh, struct rtattr *nest)
     nest->rta_len = (unsigned short)((char *)NLMSG_TAIL_PTR(nlh) - (char *)nest);
 }
 
-static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
-                                 const char *vnd_name, bool allow_create)
+static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
+                                      const char *vnd_name, const char *kind,
+                                      bool allow_create)
 {
     unsigned int real_idx = if_nametoindex(real_dev);
     if (real_idx == 0)
         return -ENODEV;
+
+    bool is_eth = (kind && strcmp(kind, "rmnet_eth") == 0);
+    const char *kstr = is_eth ? "rmnet_eth" : "rmnet";
 
     unsigned int vnd_idx = if_nametoindex(vnd_name);
     if (vnd_idx == 0 && !allow_create)
@@ -399,7 +403,7 @@ static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
     req.ifm.ifi_family = AF_UNSPEC;
     req.ifm.ifi_index = creating ? 0 : (int)vnd_idx;
 
-    if (creating) {
+    if (creating && !is_eth) {
         uint32_t txqs = RMNET_NL_NUM_TX_QUEUES;
         if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_NL_IFLA_NUM_TX_QUEUES, &txqs, sizeof(txqs)) < 0)
             goto nla_err;
@@ -414,7 +418,7 @@ static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
     struct rtattr *linkinfo = rtnl_nest_start(&req.nlh, sizeof(req), IFLA_LINKINFO);
     if (!linkinfo)
         goto nla_err;
-    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_INFO_KIND, "rmnet", 6) < 0)
+    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_INFO_KIND, kstr, strlen(kstr) + 1) < 0)
         goto nla_err;
 
     struct rtattr *infodata = rtnl_nest_start(&req.nlh, sizeof(req), IFLA_INFO_DATA);
@@ -426,21 +430,23 @@ static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
             goto nla_err;
     }
 
-    struct rmnet_ifla_flags_msg fmsg = {
-        .flags = RMNET_SDXPINN_VND_FLAGS,
-        .mask  = 0xFFFFFFFFU,
-    };
-    if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_FLAGS, &fmsg, sizeof(fmsg)) < 0)
-        goto nla_err;
+    if (!is_eth) {
+        struct rmnet_ifla_flags_msg fmsg = {
+            .flags = RMNET_SDXPINN_VND_FLAGS,
+            .mask  = 0xFFFFFFFFU,
+        };
+        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_FLAGS, &fmsg, sizeof(fmsg)) < 0)
+            goto nla_err;
 
-    struct rmnet_ul_agg_params_msg agg = {
-        .byte_count   = RMNET_UL_AGG_BYTE_COUNT,
-        .packet_count = RMNET_UL_AGG_PKT_COUNT,
-        .features     = RMNET_UL_AGG_PAGE_RECYCLE,
-        .time_limit   = RMNET_UL_AGG_TIME_NS,
-    };
-    if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_UL_AGG_PARAMS, &agg, sizeof(agg)) < 0)
-        goto nla_err;
+        struct rmnet_ul_agg_params_msg agg = {
+            .byte_count   = RMNET_UL_AGG_BYTE_COUNT,
+            .packet_count = RMNET_UL_AGG_PKT_COUNT,
+            .features     = RMNET_UL_AGG_PAGE_RECYCLE,
+            .time_limit   = RMNET_UL_AGG_TIME_NS,
+        };
+        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_UL_AGG_PARAMS, &agg, sizeof(agg)) < 0)
+            goto nla_err;
+    }
 
     rtnl_nest_end(&req.nlh, infodata);
     rtnl_nest_end(&req.nlh, linkinfo);
@@ -473,6 +479,12 @@ static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
 nla_err:
     close(nlfd);
     return -EMSGSIZE;
+}
+
+static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
+                                 const char *vnd_name, bool allow_create)
+{
+    return ensure_rmnet_vnd_rtnl_kind(real_dev, mux_id, vnd_name, "rmnet", allow_create);
 }
 
 static int cmd_offload(int fd)
@@ -658,11 +670,37 @@ out_sleep:
     return 1;
 }
 
+static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vchan)
+{
+    int nrc = ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", true);
+    if (nrc < 0 && nrc != -EEXIST && nrc != -EBUSY) {
+        fprintf(stderr, "ensure_rmnet_vnd_rtnl_kind(%s -> %s rmnet_eth): %s\n",
+                ifname, vchan, strerror(-nrc));
+        return 1;
+    }
+
+    struct rmnet_ioctl_extended_s ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.extended_ioctl = RMNET_IOCTL_ADD_MUX_CHANNEL;
+    ext.u.rmnet_mux_val.mux_id = mux_id;
+    snprintf(ext.u.rmnet_mux_val.vchannel_name, IFNAMSIZ, "%s", vchan);
+    if (do_ext_ioctl(fd, ifname, &ext) != 0 && errno != EEXIST && errno != EBUSY && errno != EPERM) {
+        perror("RMNET_IOCTL_ADD_MUX_CHANNEL(rmnet_eth)");
+    }
+
+    static const char *const eth_en[] = { "rx-gro", "rx-udp-gro-forwarding", NULL };
+    if (if_nametoindex(vchan) != 0)
+        (void)set_netdev_features(fd, vchan, eth_en, NULL);
+
+    printf("ipa_eth_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s offload\n",
-                argv[0], argv[0], argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -688,6 +726,10 @@ int main(int argc, char **argv)
         int nrc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
         (void)cmd_offload(fd);
         rc = (nrc < 0 && nrc != -EEXIST && nrc != -EBUSY) ? 1 : 0;
+    } else if (strcmp(sub, "eth") == 0) {
+        uint32_t mux_id = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 0) : 2;
+        const char *vchan = (argc >= 5) ? argv[4] : "rmnet_eth0";
+        rc = cmd_eth(fd, ifname, mux_id, vchan);
     } else if (strcmp(sub, "offload") == 0) {
         rc = cmd_offload(fd);
     } else {

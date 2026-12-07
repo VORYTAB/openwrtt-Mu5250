@@ -69,8 +69,9 @@ var callNotifySync = rpc.declare({
 /* Use <div> / <span> instead of <button> or <h3> inside cards so Argon Theme's
  * global button/heading CSS rules never clip heights or distort flex layouts. */
 var EUICC_CSS = [
-	'.u60-eu-body { display:flex; flex-direction:column; gap:16px; }',
-	'.u60-eu-hero { padding:18px 22px; border-radius:14px; background-color:var(--surface-color, #ffffff); background-image:linear-gradient(135deg, rgba(37,99,235,0.10), rgba(16,185,129,0.07)); border:1px solid rgba(59,130,246,0.28); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
+	'.u60-eu-body { --eu-hero-bg:var(--surface-raised, var(--surface-color, #ffffff)); display:flex; flex-direction:column; gap:16px; }',
+	'[data-darkmode="true"] .u60-eu-body { --eu-hero-bg:var(--surface-raised, var(--surface-color, #1e293b)); }',
+	'.u60-eu-hero { padding:18px 22px; border-radius:14px; background-color:var(--eu-hero-bg); background-image:linear-gradient(135deg, rgba(37,99,235,0.10), rgba(16,185,129,0.07)); border:1px solid rgba(59,130,246,0.28); box-shadow:var(--section-shadow, 0 4px 12px rgba(15,23,42,0.04)); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
 	'.u60-eu-sec { margin:0 !important; padding:20px 22px !important; border-radius:14px !important; display:flex; flex-direction:column; gap:14px; }',
 	'.u60-eu-sec-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-bottom:10px; border-bottom:1px solid rgba(148,163,184,0.18); }',
 	'.u60-eu-sec-title { font-size:16px; font-weight:700; line-height:1.35; display:flex; align-items:center; gap:8px; }',

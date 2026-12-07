@@ -1097,7 +1097,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 if ((now_ms - s->apn_cmd_ms) >= 3500 &&
                     !strcmp(live_am, s->apn_pend_mode) &&
                     !strcmp(live_apn, s->apn_pend_val) &&
-                    !strcmp(live_pdp, s->apn_pend_pdp)) {
+                    !strcasecmp(live_pdp, s->apn_pend_pdp)) {
                     s->apn_pend_until = 0;
                 }
                 snprintf(s->apn_mode, sizeof(s->apn_mode), "%s", s->apn_pend_mode);
@@ -2083,7 +2083,15 @@ void state_act_apn_set(u60_state_t *s, const char *mode, const char *apn, const 
     if (!s) return;
     const char *eff_mode = (mode && !strcmp(mode, "manual") && apn && apn[0]) ? "manual" : "auto";
     const char *eff_apn  = (!strcmp(eff_mode, "manual")) ? apn : "";
-    const char *eff_pdp  = (pdp_type && (!strcmp(pdp_type, "IP") || !strcmp(pdp_type, "IPV6"))) ? pdp_type : "IPV4V6";
+    const char *eff_pdp  = "IPV4V6";
+    if (pdp_type) {
+        if (!strcasecmp(pdp_type, "IP") || !strcasecmp(pdp_type, "IPV4"))
+            eff_pdp = "IP";
+        else if (!strcasecmp(pdp_type, "IPV6"))
+            eff_pdp = "IPV6";
+        else if (!strcasecmp(pdp_type, "Ethernet") || !strcasecmp(pdp_type, "ETH"))
+            eff_pdp = "Ethernet";
+    }
 
     char clean_apn[64];
     size_t j = 0;

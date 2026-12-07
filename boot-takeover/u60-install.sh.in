@@ -30,6 +30,7 @@ ENABLE_VOICE=1
 AUTO_REBOOT=1
 ASSUME_YES=0
 RESET_CONFIG=0
+PRUNE_OLD_ROOTFS=0
 DO_UNINSTALL=0
 PURGE_DATA=0
 
@@ -53,6 +54,7 @@ usage() {
   --password <PASS>    指定 OpenWrt 网页后台与 SSH 初始密码 (root/admin 同步)
   --no-voice           跳过基带 5G VoNR/VoLTE 语音 NV 解锁 (仅安装路由与小屏系统)
   --reset-config       覆盖升级时不保留旧版 OpenWrt 配置，重新从原厂同步
+  --prune-old          新系统首次启动通过 90 秒健康自检后自动清理上一版回退 rootfs 释放空间
   --no-reboot          安装完成后暂不自动重启
   -y, --yes            非交互静默模式 (未指定密码时默认设为 admin)
   --uninstall          无损卸载引导钩子、还原原厂基带语音 NV 并切回原厂中兴系统
@@ -68,6 +70,7 @@ while [ "$#" -gt 0 ]; do
 		--password)     [ "$#" -ge 2 ] || die "--password 需要参数"; ADMIN_PASS="$2"; shift 2 ;;
 		--no-voice)     ENABLE_VOICE=0; shift ;;
 		--reset-config) RESET_CONFIG=1; shift ;;
+		--prune-old)    PRUNE_OLD_ROOTFS=1; shift ;;
 		--no-reboot)    AUTO_REBOOT=0; shift ;;
 		-y|--yes)       ASSUME_YES=1; shift ;;
 		--uninstall)    DO_UNINSTALL=1; shift ;;
@@ -86,9 +89,19 @@ if [ / -ef "$CUSTOM_BASE/current" ] || [ ! / -ef /proc/1/root ] || [ "${containe
 	[ -d /proc/1/root/etc ] || die "检测到处于容器环境但无法访问 /proc/1/root。"
 	IN_CUSTOM_OPENWRT=1
 	HOST_ROOT="/proc/1/root"
-	# 在运行中的 OpenWrt 容器内在线升级时，切到备用版本槽位避免覆盖/删除当前挂载中的 `/` 根目录 inode
-	_cur_ver="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
-	if [ "$_cur_ver" = "$CUSTOM_BASE/versions/${VER_NAME}-b" ] || [ / -ef "$CUSTOM_BASE/versions/${VER_NAME}-b" ] 2>/dev/null; then
+fi
+
+# 无论从原厂 WebSSH 还是从运行中的 OpenWrt 升级，只要 current 已存在有效槽位，均自动交替写入 A/B 备用槽位：
+# 既避免覆盖正在挂载的 `/` 根目录，也完整保留上一版可用 rootfs 供看门狗或 `u60-bootctl rollback` 回退。
+_cur_ver="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+if [ -n "$_cur_ver" ] && [ -d "$_cur_ver" ]; then
+	if [ "$_cur_ver" = "$CUSTOM_BASE/versions/${VER_NAME}-b" ] || { [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$CUSTOM_BASE/versions/${VER_NAME}-b" ] 2>/dev/null; }; then
+		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}"
+	else
+		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}-b"
+	fi
+elif [ "$IN_CUSTOM_OPENWRT" = "1" ]; then
+	if [ / -ef "$CUSTOM_BASE/versions/${VER_NAME}-b" ] 2>/dev/null; then
 		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}"
 	else
 		VER_DIR="$CUSTOM_BASE/versions/${VER_NAME}-b"
@@ -126,7 +139,7 @@ if [ "$DO_UNINSTALL" = "1" ]; then
 	if [ -d "$STATE_DIR" ]; then
 		echo "stock" > "$STATE_DIR/boot_mode"
 		echo "0" > "$STATE_DIR/boot_fail_count"
-		rm -f "$STATE_DIR/promote_on_healthy"
+		rm -f "$STATE_DIR/promote_on_healthy" "$STATE_DIR/rollback_on_fail" "$STATE_DIR/cleanup_old_rootfs"
 	fi
 
 	# 1. 还原原厂基带 NV 5280 / Thin_UI / IMS / 锁小区配置及原厂 WCNSS_qcom_cfg.ini
@@ -254,8 +267,21 @@ for _vreq in \
 	fi
 done
 
-# 检查 /data 分区可写与剩余空间
+# 检查 /data 分区可写与剩余空间（先清理非当前激活且非目标槽位的历史废弃版本目录）
 mkdir -p "$CUSTOM_BASE" || die "/data 分区不可写！"
+if [ -d "$CUSTOM_BASE/versions" ]; then
+	for _vdir in "$CUSTOM_BASE/versions"/*; do
+		[ -e "$_vdir" ] || continue
+		[ "$_vdir" = "$_cur_ver" ] && continue
+		if [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$_vdir" ] 2>/dev/null; then
+			continue
+		fi
+		# 回收即将被本次安装覆盖的目标备用槽位或更早的历史残留目录，保留当前激活槽位不动
+		if [ "$_vdir" = "$VER_DIR" ] || { [ "$_vdir" != "$CUSTOM_BASE/versions/${VER_NAME}" ] && [ "$_vdir" != "$CUSTOM_BASE/versions/${VER_NAME}-b" ]; }; then
+			rm -rf "$_vdir" 2>/dev/null || :
+		fi
+	done
+fi
 AVAIL_KB="$(df -Pk "$CUSTOM_BASE" 2>/dev/null | awk 'NR==2 {print $4}')"
 case "${AVAIL_KB:-0}" in ''|*[!0-9]*) AVAIL_KB=0 ;; esac
 MIN_KB=286720
@@ -617,11 +643,11 @@ chmod 0600 "$NEW_ROOT/etc/dropbear/dropbear_ed25519_host_key"
 cp -pf "$NEW_ROOT/etc/dropbear/dropbear_ed25519_host_key" "$STATE_DIR/dropbear_ed25519_host_key"
 chmod 0600 "$STATE_DIR/dropbear_ed25519_host_key"
 
-# 原子切换 rootfs 版本目录
+# 原子切换 rootfs 版本目录（默认完整保留上一版 rootfs 作为回退槽位）
 _prev=""
+rm -f "$STATE_DIR/cleanup_old_rootfs" "$STATE_DIR/rollback_on_fail"
 if [ -L "$CUSTOM_BASE/current" ]; then
 	_prev="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
-	[ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && echo "$_prev" > "$STATE_DIR/previous_rootfs"
 fi
 rm -rf "${VER_DIR}.old"
 if [ -d "$VER_DIR" ] && ! { [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$VER_DIR" ] 2>/dev/null; }; then
@@ -630,13 +656,17 @@ fi
 mv "$NEW_ROOT" "$VER_DIR"
 ln -sfn "$VER_DIR" "$CUSTOM_BASE/current"
 rm -rf "${VER_DIR}.old" "$STAGE_DIR"
-if [ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && [ -d "$_prev" ]; then
-	if [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$_prev" ] 2>/dev/null; then
+if [ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && [ -x "$_prev/sbin/procd" ]; then
+	echo "$_prev" > "$STATE_DIR/previous_rootfs"
+	touch "$STATE_DIR/rollback_on_fail"
+	POST_AVAIL_KB="$(df -Pk "$CUSTOM_BASE" 2>/dev/null | awk 'NR==2 {print $4}')"
+	case "${POST_AVAIL_KB:-0}" in ''|*[!0-9]*) POST_AVAIL_KB=0 ;; esac
+	if [ "$PRUNE_OLD_ROOTFS" = "1" ] || { [ "$POST_AVAIL_KB" -gt 0 ] && [ "$POST_AVAIL_KB" -lt 65536 ]; }; then
+		# 仅在用户显式指定 --prune-old 或 /data 剩余空间低于 64 MB 时，延后至新系统通过 90 秒健康检查后再回收旧槽位
 		echo "$_prev" > "$STATE_DIR/cleanup_old_rootfs"
+		info "已记录回退槽位 $_prev（将在新系统首次启动通过 90 秒健康检查后回收旧槽位空间）。"
 	else
-		case "$_prev" in
-			"$CUSTOM_BASE/versions/"*) rm -rf "$_prev" ;;
-		esac
+		ok "已保留上一版系统回退槽位 ($_prev)，支持升级异常自动回退或随时执行 u60-bootctl rollback。"
 	fi
 fi
 

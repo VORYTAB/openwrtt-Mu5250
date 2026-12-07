@@ -23,6 +23,16 @@ show_status() {
 	last_st="$(cat "$STATUS_FILE" 2>/dev/null || echo none)"
 	last_rsn="$(cat "$REASON_FILE" 2>/dev/null || echo none)"
 	cur_link="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || echo none)"
+	prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)"
+	if [ -n "$prev_rf" ]; then
+		if [ -x "$prev_rf/sbin/procd" ]; then
+			prev_info="$prev_rf (ready)"
+		else
+			prev_info="$prev_rf (missing)"
+		fi
+	else
+		prev_info="none"
+	fi
 	disabled="no"
 	[ -f "$CUSTOM_BASE/DISABLE" ] && disabled="yes"
 
@@ -33,6 +43,7 @@ show_status() {
 	printf 'last_boot_status=%s\n' "$last_st"
 	printf 'last_fallback_reason=%s\n' "$last_rsn"
 	printf 'current_rootfs=%s\n' "$cur_link"
+	printf 'previous_rootfs=%s\n' "$prev_info"
 }
 
 case "$cmd" in
@@ -106,6 +117,36 @@ case "$cmd" in
 		echo "Set next boot to Stock B31 firmware (restored MBB Thin_UI=1 & cleared cell locks)."
 		show_status
 		;;
+	rollback)
+		prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)"
+		cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+		case "$prev_rf" in
+			"$CUSTOM_BASE/versions/"*) ;;
+			*)
+				echo "Error: no valid rollback rootfs recorded in $STATE_DIR/previous_rootfs." >&2
+				exit 1
+				;;
+		esac
+		if [ "$prev_rf" = "$cur_rf" ]; then
+			echo "Error: previous_rootfs ($prev_rf) is already the active current_rootfs." >&2
+			exit 1
+		fi
+		if [ ! -x "$prev_rf/sbin/procd" ]; then
+			echo "Error: rollback rootfs $prev_rf is missing or incomplete (sbin/procd not executable)." >&2
+			exit 1
+		fi
+		ln -sfn "$prev_rf" "$CUSTOM_BASE/current"
+		if [ -n "$cur_rf" ] && [ -x "$cur_rf/sbin/procd" ]; then
+			echo "$cur_rf" > "$STATE_DIR/previous_rootfs"
+		else
+			rm -f "$STATE_DIR/previous_rootfs"
+		fi
+		rm -f "$STATE_DIR/rollback_on_fail" "$STATE_DIR/cleanup_old_rootfs"
+		echo "0" > "$FAIL_FILE"
+		sync
+		echo "Rolled back $CUSTOM_BASE/current -> $prev_rf (reboot to activate)."
+		show_status
+		;;
 	uninstall-hook)
 		echo "stock" > "$MODE_FILE"
 		umount /etc/init.d/zte_topsw_devui /usr/ui/startdui.sh 2>/dev/null || :
@@ -118,7 +159,7 @@ case "$cmd" in
 		fi
 		;;
 	*)
-		echo "Usage: $0 {status|once|persistent|stock|uninstall-hook}" >&2
+		echo "Usage: $0 {status|once|persistent|stock|rollback|uninstall-hook}" >&2
 		exit 2
 		;;
 esac

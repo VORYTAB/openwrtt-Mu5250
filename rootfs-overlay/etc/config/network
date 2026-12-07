@@ -35,6 +35,10 @@ config device 'wan_dev'
 	option name 'rmnet_data0'
 	option external '1'
 
+config device 'wan_eth_dev'
+	option name 'rmnet_eth0'
+	option external '1'
+
 config interface 'wan'
 	option device 'rmnet_data0'
 	option proto 'none'

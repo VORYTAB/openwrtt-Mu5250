@@ -16,6 +16,7 @@ config dnsmasq
 	option nonwildcard '1'
 	option localservice '1'
 	list notinterface 'rmnet_data0'
+	list notinterface 'rmnet_eth0'
 	list notinterface 'rmnet_ipa0'
 	option ednspacket_max '1232'
 	option all_servers '1'

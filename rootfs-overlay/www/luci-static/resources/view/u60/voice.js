@@ -1537,6 +1537,7 @@ return view.extend({
 
 	switchTab: function(tabId) {
 		this.activeTab = tabId;
+		if (tabId === 'settings') this.readImsSwitch(false);
 		var btns = document.querySelectorAll('#u60-voice-app [data-uv-tab]');
 		for (var i = 0; i < btns.length; i++) {
 			var match = btns[i].getAttribute('data-uv-tab') === tabId;
@@ -1548,6 +1549,31 @@ return view.extend({
 		}
 		var bodyEl = document.querySelector('#u60-voice-app .uv-body');
 		if (bodyEl) bodyEl.scrollTop = 0;
+	},
+
+	readImsSwitch: function(enable) {
+		var label = document.getElementById('u60-ims-switch-value');
+		var button = document.getElementById('u60-ims-switch-enable');
+		if (!label || !button || button.disabled) return;
+		button.disabled = true;
+		label.textContent = enable ? '正在操作基带…' : '读取基带中…';
+		var action = enable ? (button.dataset.enabled === '1' ? 'voice-ims-restart' : 'voice-ims-enable') : 'voice-ims-switch';
+		var self = this;
+		return fs.exec('/usr/bin/u60-ctl', [ action ]).then(function(res) {
+			var state = JSON.parse((res && res.stdout) || '{}');
+			if (!res || res.code || !state.ok || typeof state.ims_switch !== 'boolean')
+				throw Error(state.error || '无法读取基带 IMS 状态');
+			label.textContent = state.ims_switch ? '已开启' : '已关闭';
+			button.dataset.enabled = state.ims_switch ? '1' : '0';
+			button.textContent = state.ims_switch ? '重新注册 IMS' : '开启 IMS 注册';
+			if (enable) {
+				toastInfo(action === 'voice-ims-restart' ? '已触发基带 IMS 重新注册' : '已开启基带 IMS 注册开关');
+				window.setTimeout(function() { self.refreshVoice(); }, 1200);
+			}
+		}).catch(function(err) {
+			label.textContent = '无法确认';
+			ui.addNotification(null, E('p', (err && err.message) || '无法读取基带 IMS 状态'), 'danger');
+		}).finally(function() { button.disabled = false; });
 	},
 
 	vmWavUrl: function(id, download) {
@@ -1879,6 +1905,17 @@ return view.extend({
 		var inCall = [ 'incoming', 'dialing', 'alerting', 'active', 'holding', 'ending' ].indexOf(cst) >= 0;
 		var vmAct = !!v.vm_active;
 
+		var regEl = document.getElementById('u60-ims-registration-state');
+		var regLabels = [ '未注册', '注册中', '已注册', '受限注册' ];
+		if (regEl) {
+			regEl.textContent = v.enabled === false ? '语音服务已关闭' :
+				(regLabels[v.ims_registration_status] || '等待基带回报');
+		}
+		var prefDataBox = document.getElementById('u60-vc-prefer-data');
+		if (prefDataBox && !prefDataBox.disabled) {
+			prefDataBox.checked = !!v.prefer_data;
+		}
+
 		var appEl = document.getElementById('u60-voice-app');
 		if (appEl) appEl.classList.toggle('uv-dark', detectDarkTheme());
 
@@ -1940,7 +1977,7 @@ return view.extend({
 		var lineParts = [];
 		if (v.own_number) lineParts.push(v.own_number);
 		if (v.call_rat) lineParts.push(v.call_rat);
-		else if (v.ims_voice_full) lineParts.push('5G VoNR');
+		else if (v.ims_voice_full) lineParts.push(v.ims_tech === 'VoNR/VoLTE' ? '5G VoNR' : (v.ims_tech || '5G VoNR'));
 		else if (v.ims_registered) lineParts.push('IMS 已注册');
 		if (slotSub) slotSub.textContent = lineParts.length ? lineParts.join(' · ') : '5G VoNR / VoLTE 语音通道';
 
@@ -2125,7 +2162,7 @@ return view.extend({
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
 					E('span', { 'id': 'u60-vc-ims-pill', 'class': 'uv-pill' }, [
 						E('span', { 'class': 'uv-dot' }),
-						v.ims_voice_full ? '5G VoNR 已就绪' : 'IMS 检测中'
+						v.ims_voice_full ? ((v.ims_tech === 'VoNR/VoLTE' ? '5G VoNR' : (v.ims_tech || '5G VoNR')) + ' 已就绪') : 'IMS 检测中'
 					]),
 					E('span', { 'id': 'u60-vc-sip-pill', 'class': 'uv-pill' }, [
 						E('span', { 'class': 'uv-dot' }),
@@ -2195,7 +2232,9 @@ return view.extend({
 									callLabel(v.call_state || 'idle', !!v.vm_active, gVoiceAudio.active)
 								]),
 								E('div', { 'id': 'u60-dial-slot-sub', 'style': 'font-size:12.5px;color:var(--uv-muted);margin-top:2px;' }, [
-									v.own_number ? (v.own_number + (v.ims_voice_full ? ' · 5G VoNR' : '')) : (v.ims_voice_full ? '5G VoNR 已就绪' : '5G VoNR / VoLTE 语音通道')
+									v.own_number
+										? (v.own_number + (v.ims_voice_full ? (' · ' + (v.ims_tech === 'VoNR/VoLTE' ? '5G VoNR' : (v.ims_tech || '5G VoNR'))) : ''))
+										: (v.ims_voice_full ? ((v.ims_tech === 'VoNR/VoLTE' ? '5G VoNR' : (v.ims_tech || '5G VoNR')) + ' 已就绪') : '5G VoNR / VoLTE 语音通道')
 								])
 							])
 						]),
@@ -2654,6 +2693,28 @@ return view.extend({
 			]),
 
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:18px;' }, [
+				// IMS Registration Status & Re-register Card
+				E('div', { 'class': 'uv-card' }, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px;' }, [
+						E('div', { 'style': 'font-size:16px;font-weight:700;' }, [ 'IMS 语音注册状态与控制' ]),
+						E('button', {
+							'class': 'uv-btn uv-btn-primary',
+							'id': 'u60-ims-switch-enable',
+							'type': 'button',
+							'click': function() { return self.readImsSwitch(true); }
+						}, [ '开启 IMS 注册' ])
+					]),
+					E('div', { 'style': 'display:flex;gap:24px;flex-wrap:wrap;font-size:13.5px;margin-bottom:6px;' }, [
+						E('span', {}, [ '基带注册开关：', E('strong', { 'id': 'u60-ims-switch-value' }, [ '读取中…' ]) ]),
+						E('span', {}, [ '运营商注册状态：', E('strong', { 'id': 'u60-ims-registration-state' }, [
+							v.enabled === false ? '语音服务已关闭' : ([ '未注册', '注册中', '已注册', '受限注册' ][v.ims_registration_status] || '等待基带回报')
+						]) ])
+					]),
+					E('p', { 'style': 'margin:0;font-size:13px;color:var(--uv-muted);line-height:1.6;' }, [
+						'当切卡、漫游或运营商 IMS 会话失步导致语音无法拨打时，可点击右侧按钮触发基带重新向运营商 IMS 核心网发起注册。'
+					])
+				]),
+
 				// Master Switch Card
 				E('div', { 'class': 'uv-card' }, [
 					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px;' }, [
@@ -2674,8 +2735,33 @@ return view.extend({
 							'启用蜂窝语音通话功能'
 						])
 					]),
-					E('p', { 'style': 'margin:0;font-size:13px;color:var(--uv-muted);line-height:1.6;' }, [
+					E('p', { 'style': 'margin:0 0 12px 0;font-size:13px;color:var(--uv-muted);line-height:1.6;' }, [
 						'开启后自动激活骁龙 X75 原生 IMS 5G VoNR / 4G VoLTE 注册与 AudioReach DSP 音频桥接；若使用纯流量物联卡，关闭此开关即可恢复仅数据/短信模式。'
+					]),
+					E('div', { 'style': 'padding-top:10px;border-top:1px solid var(--uv-border, rgba(148,163,184,0.2));' }, [
+						E('label', { 'style': 'display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;' }, [
+							E('input', {
+								'id': 'u60-vc-prefer-data',
+								'type': 'checkbox',
+								'checked': v.prefer_data ? '' : null,
+								'change': function(ev) {
+									var box = ev.target;
+									var cfg = { prefer_data: box.checked };
+									box.disabled = true;
+									fs.exec('/usr/bin/u60-ctl', [ 'voice-set', JSON.stringify(cfg) ]).then(function(res) {
+										var state = JSON.parse((res && res.stdout) || '{}');
+										if (!res || res.code || !state.ok || state.prefer_data !== cfg.prefer_data)
+											throw Error();
+										self.updateLiveUi(state);
+										toastInfo(cfg.prefer_data ? '已设为数据中心优先（抑制语音回落 4G）' : '已恢复标准语音优先选网策略');
+									}).catch(function() {
+										box.checked = !cfg.prefer_data;
+										ui.addNotification(null, E('p', '未能保存语音偏好设置'), 'danger');
+									}).finally(function() { box.disabled = false; });
+								}
+							}),
+							'优先维持 5G SA 数据驻留（抑制基带为语音回落 4G）'
+						])
 					])
 				]),
 

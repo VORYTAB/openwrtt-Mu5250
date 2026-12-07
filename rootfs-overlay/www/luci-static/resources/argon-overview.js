@@ -306,7 +306,7 @@ const provider = {
 		if (!m || !m.netdevs) return null;
 		const out = {};
 		Object.keys(m.netdevs).forEach((k) => {
-			if (/^(rmnet_data0|br-lan|usb0|ecm0|rndis0|ncm0|wlan0|wlan2)$/.test(k))
+			if (/^(rmnet_data0|rmnet_eth0|br-lan|usb0|ecm0|rndis0|ncm0|wlan0|wlan2)$/.test(k))
 				out[k] = { name: k, up: true, stats: m.netdevs[k] };
 		});
 		return Object.keys(out).length ? out : null;

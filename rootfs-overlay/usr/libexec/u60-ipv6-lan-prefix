@@ -1,0 +1,20 @@
+#!/usr/bin/ucode
+// Derive canonical RFC 5952 IPv6 /64 LAN SLAAC prefix and ::1/64 router address
+// Usage: u60-ipv6-lan-prefix <ipv6_address>  ->  "<net64>/64 <net64_plus_1>/64"
+
+let raw = ARGV[0];
+if (type(raw) != 'string' || !length(raw) || index(raw, '/') >= 0)
+	exit(1);
+
+let b = iptoarr(raw);
+if (type(b) != 'array' || length(b) != 16)
+	exit(1);
+
+let net = [ b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 0, 0, 0, 0, 0, 0, 0, 0 ];
+let lan = [ b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 0, 0, 0, 0, 0, 0, 0, 1 ];
+let pfx = arrtoip(net);
+let addr = arrtoip(lan);
+if (!pfx || !addr)
+	exit(1);
+
+print(sprintf('%s/64 %s/64\n', pfx, addr));

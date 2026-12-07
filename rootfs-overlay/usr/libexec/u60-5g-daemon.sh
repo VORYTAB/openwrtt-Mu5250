@@ -9,6 +9,7 @@ DIAG_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
 DIAG_LIBPATH="/proc/1/root/usr/lib:/proc/1/root/lib"
 QMI_PID=""
 SLP_PID=""
+ETH_DHCP_PID=""
 
 run_qmi_diag() {
 	if [ -x "$DIAG_LOADER" ] && [ -x /usr/libexec/u60-qmi-diag ]; then
@@ -23,6 +24,13 @@ run_qmi_diag() {
 cleanup() {
 	if [ -n "$SLP_PID" ] && kill -0 "$SLP_PID" 2>/dev/null; then
 		kill -TERM "$SLP_PID" 2>/dev/null || :
+	fi
+	if [ -n "$ETH_DHCP_PID" ] && kill -0 "$ETH_DHCP_PID" 2>/dev/null; then
+		kill -TERM "$ETH_DHCP_PID" 2>/dev/null || :
+	fi
+	if [ -f /tmp/run/udhcpc-rmnet_eth0.pid ]; then
+		kill -TERM "$(cat /tmp/run/udhcpc-rmnet_eth0.pid 2>/dev/null)" 2>/dev/null || :
+		rm -f /tmp/run/udhcpc-rmnet_eth0.pid
 	fi
 	if [ -n "$QMI_PID" ] && kill -0 "$QMI_PID" 2>/dev/null; then
 		kill -TERM "$QMI_PID" 2>/dev/null || :
@@ -47,6 +55,8 @@ optimize_modem_once() {
 	if [ -x /usr/sbin/u60-nas-ctl ]; then
 		nas_pref="$(qmicli --device=qrtr://3 --nas-get-system-selection-preference 2>/dev/null || :)"
 		if [ ! -f /data/openwrt-custom/state/nas-5g4g-migrated ] && \
+		   [ ! -f /data/openwrt-custom/state/nas-mode-user-set ] && \
+		   printf '%s\n' "$nas_pref" | grep -q "Network selection preference: 'automatic'" && \
 		   printf '%s\n' "$nas_pref" | grep -q "Mode preference: 'umts, lte, 5gnr'"; then
 			log "Optimizing NAS default RAT mode -> 5G+4G (disabling legacy 3G fallback) & 5G-first acquisition"
 			if /usr/sbin/u60-nas-ctl set-mode 5g_4g >/dev/null 2>&1; then
@@ -195,17 +205,84 @@ else
 	/usr/sbin/u60-ipa-ctl vnd rmnet_ipa0 1 rmnet_data0 >/dev/null 2>&1 || :
 fi
 
-# 3. Send QMI_DPM_OPEN_PORT (rx=2, tx=30) + WDA QMAPv5 (32000B DL aggr) once per MPSS boot/SSR
-#    (tracked via rmnet_ipa0 ifindex) or after any data-stall recycle.
+# Pre-read user APN & PDP / PDU protocol configuration so IPA endpoint & mux channel match IP vs L2 Ethernet PDU
+APN_CFG="/data/openwrt-custom/state/apn-cfg.json"
+IP_FAM=46
+cfg_mode="auto"
+cfg_apn=""
+cfg_pdp="IPV4V6"
+cfg_auth="NONE"
+cfg_user=""
+cfg_pass=""
+if [ -s "$APN_CFG" ]; then
+	cfg_mode="$(jsonfilter -i "$APN_CFG" -e '@.mode' 2>/dev/null || echo auto)"
+	cfg_apn="$(jsonfilter -i "$APN_CFG" -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
+	cfg_pdp="$(jsonfilter -i "$APN_CFG" -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
+	cfg_auth="$(jsonfilter -i "$APN_CFG" -e '@.auth' 2>/dev/null || echo NONE)"
+	cfg_user="$(jsonfilter -i "$APN_CFG" -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
+	cfg_pass="$(jsonfilter -i "$APN_CFG" -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
+	case "$cfg_pdp" in
+		IP|IPV4|ip|ipv4)                 cfg_pdp="IP";       IP_FAM=4 ;;
+		IPV6|ipv6)                       cfg_pdp="IPV6";     IP_FAM=6 ;;
+		Ethernet|ETHERNET|ethernet|ETH|eth) cfg_pdp="Ethernet"; IP_FAM=12 ;;
+		*)                               cfg_pdp="IPV4V6";   IP_FAM=46 ;;
+	esac
+	case "$cfg_auth" in
+		PAP|CHAP|BOTH) ;;
+		*) cfg_auth="NONE" ;;
+	esac
+fi
+
+# 3. Resolve IPA hardware pipes & virtual RMNET / RMNET_ETH mux device
 ipa_q="$(/usr/sbin/u60-ipa-ctl query rmnet_ipa0 2>/dev/null || :)"
-RX_PIPE="$(printf '%s\n' "$ipa_q" | awk -F= '/^ip_consumer_pipe=/{print $2; exit}')"
-TX_PIPE="$(printf '%s\n' "$ipa_q" | awk -F= '/^ip_producer_pipe=/{print $2; exit}')"
-[ "${RX_PIPE:-0}" -gt 0 ] 2>/dev/null || RX_PIPE=2
-[ "${TX_PIPE:-0}" -gt 0 ] 2>/dev/null || TX_PIPE=30
+if [ "$IP_FAM" = "12" ]; then
+	WAN_DEV="rmnet_eth0"
+	MUX_ID=2
+	[ -d /sys/module/rmnet_eth ] || insmod /proc/1/root/lib/modules/rmnet_eth.ko 2>/dev/null || :
+	if [ ! -d /sys/class/net/rmnet_eth0 ]; then
+		log "Creating rmnet_eth0 (type rmnet_eth, mux_id=2) for 5G Ethernet PDU session"
+		/usr/sbin/u60-ipa-ctl eth rmnet_ipa0 2 rmnet_eth0 || log "u60-ipa-ctl eth warning"
+		rm -f /tmp/run/u60-dpm.ifindex
+	fi
+	ip -4 route del default dev rmnet_data0 2>/dev/null || :
+	ip -6 route del default dev rmnet_data0 2>/dev/null || :
+	ip -4 addr flush dev rmnet_data0 2>/dev/null || :
+	ip -6 addr flush dev rmnet_data0 scope global 2>/dev/null || :
+	ip link set dev rmnet_data0 down 2>/dev/null || :
+	EP_IFACE="$(printf '%s\n' "$ipa_q" | awk -F'[= ]' '/^eth_epid=/{print $2; exit}')"
+	RX_PIPE="$(printf '%s\n' "$ipa_q" | awk '/eth_consumer_pipe=/{for(i=1;i<=NF;i++) if($i ~ /^eth_consumer_pipe=/){sub(/^eth_consumer_pipe=/,"",$i); print $i; exit}}')"
+	TX_PIPE="$(printf '%s\n' "$ipa_q" | awk '/eth_producer_pipe=/{for(i=1;i<=NF;i++) if($i ~ /^eth_producer_pipe=/){sub(/^eth_producer_pipe=/,"",$i); print $i; exit}}')"
+	[ "${EP_IFACE:-0}" -gt 0 ] 2>/dev/null || EP_IFACE=6
+	[ "${RX_PIPE:-0}" -gt 0 ] 2>/dev/null || RX_PIPE=13
+	[ "${TX_PIPE:-0}" -gt 0 ] 2>/dev/null || TX_PIPE=30
+else
+	WAN_DEV="rmnet_data0"
+	MUX_ID=1
+	EP_IFACE=1
+	if [ -f /tmp/run/udhcpc-rmnet_eth0.pid ]; then
+		kill -TERM "$(cat /tmp/run/udhcpc-rmnet_eth0.pid 2>/dev/null)" 2>/dev/null || :
+		rm -f /tmp/run/udhcpc-rmnet_eth0.pid
+	fi
+	if [ -d /sys/class/net/rmnet_eth0 ]; then
+		ip -4 route del default dev rmnet_eth0 2>/dev/null || :
+		ip -6 route del default dev rmnet_eth0 2>/dev/null || :
+		ip -4 addr flush dev rmnet_eth0 2>/dev/null || :
+		ip -6 addr flush dev rmnet_eth0 scope global 2>/dev/null || :
+		ip link set dev rmnet_eth0 down 2>/dev/null || :
+	fi
+	RX_PIPE="$(printf '%s\n' "$ipa_q" | awk -F= '/^ip_consumer_pipe=/{print $2; exit}')"
+	TX_PIPE="$(printf '%s\n' "$ipa_q" | awk -F= '/^ip_producer_pipe=/{print $2; exit}')"
+	[ "${RX_PIPE:-0}" -gt 0 ] 2>/dev/null || RX_PIPE=2
+	[ "${TX_PIPE:-0}" -gt 0 ] 2>/dev/null || TX_PIPE=30
+fi
 CUR_IPA_IFIDX="$(cat /sys/class/net/rmnet_ipa0/ifindex 2>/dev/null || echo 0)"
+CUR_DPM_KEY="${CUR_IPA_IFIDX}:${EP_IFACE}"
 SAVED_IPA_IFIDX="$(cat /tmp/run/u60-dpm.ifindex 2>/dev/null || echo none)"
 COLD_FLAG=""
-if [ "$CUR_IPA_IFIDX" != "$SAVED_IPA_IFIDX" ] || [ -f /tmp/run/u60-post-ssr ]; then
+if [ "$CUR_DPM_KEY" != "$SAVED_IPA_IFIDX" ] && ! { [ "$EP_IFACE" = "1" ] && [ "$CUR_IPA_IFIDX" = "$SAVED_IPA_IFIDX" ]; }; then
+	COLD_FLAG="--cold-init"
+fi
+if [ -f /tmp/run/u60-post-ssr ]; then
 	COLD_FLAG="--cold-init"
 fi
 
@@ -265,26 +342,64 @@ PROFILE=1
 [ "$SUB" = "2" ] && PROFILE=0
 unset U60_CALL_USER U60_CALL_PASS U60_CALL_AUTH
 
-# Apply user APN & PDP IP-family configuration from /data/openwrt-custom/state/apn-cfg.json if present
-APN_CFG="/data/openwrt-custom/state/apn-cfg.json"
-IP_FAM=46
+# Apply user APN & PDP / PDU protocol configuration
 APN_ARGS=""
-if [ -s "$APN_CFG" ]; then
-	cfg_mode="$(jsonfilter -i "$APN_CFG" -e '@.mode' 2>/dev/null || echo auto)"
-	cfg_apn="$(jsonfilter -i "$APN_CFG" -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
-	cfg_pdp="$(jsonfilter -i "$APN_CFG" -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
-	cfg_auth="$(jsonfilter -i "$APN_CFG" -e '@.auth' 2>/dev/null || echo NONE)"
-	cfg_user="$(jsonfilter -i "$APN_CFG" -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
-	cfg_pass="$(jsonfilter -i "$APN_CFG" -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
-	case "$cfg_pdp" in
-		IP|IPV4)     cfg_pdp="IP";     IP_FAM=4 ;;
-		IPV6)        cfg_pdp="IPV6";   IP_FAM=6 ;;
-		*)           cfg_pdp="IPV4V6"; IP_FAM=46 ;;
+auto_apn=""
+if [ "$SUB" != "2" ] && { [ "$cfg_mode" != "manual" ] || [ -z "$cfg_apn" ]; }; then
+	imsi_cur=""
+	if [ -x /usr/sbin/u60-nas-ctl ]; then
+		ef_hex="$(/usr/sbin/u60-nas-ctl uim-read-ef external imsi 2>/dev/null || :)"
+		imsi_cur="$(printf '%s\n' "$ef_hex" | awk '/^[0-9a-fA-F]{16,}$/ {
+			s = substr($0, 3, 1)
+			for (i = 5; i + 1 <= length($0); i += 2) {
+				lo = substr($0, i + 1, 1); hi = substr($0, i, 1)
+				if (lo ~ /^[0-9]$/) s = s lo
+				if (hi ~ /^[0-9]$/) s = s hi
+			}
+			if (length(s) >= 14) print s
+		}')"
+	fi
+	if [ -z "$imsi_cur" ] && [ -s /tmp/u60-state.json ]; then
+		imsi_cur="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.imsi' 2>/dev/null || :)"
+	fi
+	case "$imsi_cur" in
+		46000*|46002*|46004*|46007*|46008*|46013*|46020*) auto_apn="cmnet" ;;
+		46001*|46006*|46009*|46010*)                      auto_apn="3gnet" ;;
+		46003*|46005*|46011*|46012*)                      auto_apn="ctnet" ;;
+		46015*)                                           auto_apn="cbnet" ;;
+		[0-9][0-9][0-9][0-9][0-9]*)                       auto_apn="" ;;
+		*)
+			srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
+			if ! printf '%s\n' "$srv_out" | grep -q "Roaming status: 'on'"; then
+				mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+				mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+				if [ "$mcc_cur" = "460" ]; then
+					case "$mnc_cur" in
+						0|00|2|02|4|04|7|07|8|08|13|20) auto_apn="cmnet" ;;
+						1|01|6|06|9|09|10)              auto_apn="3gnet" ;;
+						3|03|5|05|11|12)                auto_apn="ctnet" ;;
+						15)                             auto_apn="cbnet" ;;
+					esac
+				fi
+			fi
+			;;
 	esac
-	case "$cfg_auth" in
-		PAP|CHAP|BOTH) ;;
-		*) cfg_auth="NONE" ;;
-	esac
+fi
+
+if [ "$IP_FAM" = "12" ]; then
+	# Provision dedicated 3GPP Profile 24 with PDP/PDU type "Ethernet" (never overwriting CID 1..5 IMS/SOS profiles)
+	eth_apn="$auto_apn"
+	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
+		eth_apn="$cfg_apn"
+		export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
+	else
+		export U60_CALL_AUTH=NONE
+	fi
+	/usr/sbin/u60-nas-ctl at "AT+CGDCONT=24,\"Ethernet\",\"${eth_apn}\"" >/dev/null 2>&1 || :
+	PROFILE=24
+	[ -n "$eth_apn" ] && APN_ARGS="--apn=$eth_apn"
+	log "Applying 5G L2 Ethernet PDU configuration: cid=24 apn=${eth_apn:-auto} auth=$cfg_auth sub=$SUB"
+elif [ -s "$APN_CFG" ]; then
 	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
 		# Scope custom APNs to the WDS data call; never overwrite stored 3GPP Profile 1
 		# which may belong to IMS / SOS or other dedicated modem services.
@@ -292,57 +407,16 @@ if [ -s "$APN_CFG" ]; then
 		export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
 		APN_ARGS="--apn=$cfg_apn"
 		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
-	elif [ "$SUB" != "2" ]; then
-		auto_apn=""
-		imsi_cur=""
-		if [ -x /usr/sbin/u60-nas-ctl ]; then
-			ef_hex="$(/usr/sbin/u60-nas-ctl uim-read-ef external imsi 2>/dev/null || :)"
-			imsi_cur="$(printf '%s\n' "$ef_hex" | awk '/^[0-9a-fA-F]{16,}$/ {
-				s = substr($0, 3, 1)
-				for (i = 5; i + 1 <= length($0); i += 2) {
-					lo = substr($0, i + 1, 1); hi = substr($0, i, 1)
-					if (lo ~ /^[0-9]$/) s = s lo
-					if (hi ~ /^[0-9]$/) s = s hi
-				}
-				if (length(s) >= 14) print s
-			}')"
-		fi
-		if [ -z "$imsi_cur" ] && [ -s /tmp/u60-state.json ]; then
-			imsi_cur="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.imsi' 2>/dev/null || :)"
-		fi
-		case "$imsi_cur" in
-			46000*|46002*|46004*|46007*|46008*|46013*|46020*) auto_apn="cmnet" ;;
-			46001*|46006*|46009*|46010*)                      auto_apn="3gnet" ;;
-			46003*|46005*|46011*|46012*)                      auto_apn="ctnet" ;;
-			46015*)                                           auto_apn="cbnet" ;;
-			[0-9][0-9][0-9][0-9][0-9]*)                       auto_apn="" ;;
-			*)
-				srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
-				if ! printf '%s\n' "$srv_out" | grep -q "Roaming status: 'on'"; then
-					mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
-					mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
-					if [ "$mcc_cur" = "460" ]; then
-						case "$mnc_cur" in
-							0|00|2|02|4|04|7|07|8|08|13|20) auto_apn="cmnet" ;;
-							1|01|6|06|9|09|10)              auto_apn="3gnet" ;;
-							3|03|5|05|11|12)                auto_apn="ctnet" ;;
-							15)                             auto_apn="cbnet" ;;
-						esac
-					fi
-				fi
-				;;
-		esac
-		if [ -n "$auto_apn" ]; then
-			PROFILE=0
-			export U60_CALL_AUTH=NONE
-			APN_ARGS="--apn=$auto_apn"
-		fi
+	elif [ -n "$auto_apn" ]; then
+		PROFILE=0
+		export U60_CALL_AUTH=NONE
+		APN_ARGS="--apn=$auto_apn"
 	fi
 fi
 
-log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
+log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
 # shellcheck disable=SC2086
-/usr/sbin/u60-qmi-wwan --node=3 --ep-iface=1 --mux-id=1 --profile="$PROFILE" --subscription="$SUB" \
+/usr/sbin/u60-qmi-wwan --node=3 --ep-iface="$EP_IFACE" --mux-id="$MUX_ID" --profile="$PROFILE" --subscription="$SUB" \
 	--ip-family="$IP_FAM" $APN_ARGS \
 	--rx-pipe="$RX_PIPE" --tx-pipe="$TX_PIPE" \
 	$COLD_FLAG --state-file="$STATE_FILE" &
@@ -377,6 +451,25 @@ mtu="${IPV4_MTU:-1500}"
 if [ -n "${IPV6_MTU:-}" ] && [ "${IPV6_MTU:-0}" -ge 1280 ] 2>/dev/null && [ "$IPV6_MTU" -lt "$mtu" ]; then
 	mtu="$IPV6_MTU"
 fi
+
+if [ "$IP_FAM" = "12" ] || [ "${PDU_TYPE:-}" = "Ethernet" ]; then
+	sysctl -qw net.ipv6.conf.rmnet_eth0.disable_ipv6=0 2>/dev/null || :
+	sysctl -qw net.ipv6.conf.rmnet_eth0.accept_ra=2 2>/dev/null || :
+	ip link set dev rmnet_eth0 mtu "$mtu" up
+	[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime >/dev/null 2>&1 || :
+	old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
+	if [ -n "$old_pfx" ]; then
+		uci -q delete network.lan.ip6prefix || :
+		uci commit network
+		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+	fi
+	if [ -x /sbin/udhcpc ] && [ -f /usr/share/udhcpc/default.script ]; then
+		/sbin/udhcpc -i rmnet_eth0 -p /tmp/run/udhcpc-rmnet_eth0.pid \
+			-s /usr/share/udhcpc/default.script -f -t 5 -T 3 -A 15 -R >/dev/null 2>&1 &
+		ETH_DHCP_PID=$!
+	fi
+	log "Ethernet PDU session UP on rmnet_eth0 (PDH=${PDH4:-0} mtu=$mtu)"
+else
 ip link set dev rmnet_data0 mtu "$mtu" up
 # Apply sdxpinn dual-stage RPS (8/6), IPAv5.5 hardware offloads (rx-gro-hw, GSO, csum), fq_codel ECN & GRO batching
 [ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime >/dev/null 2>&1 || :
@@ -402,12 +495,14 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 	# while rmnet_data0 holds its /128 address + default route via carrier gateway.
 	# IMPORTANT: When Wi-Fi Repeater (wlan0 STA) is actively connected, keep IPV6_ADDR/128 on rmnet_data0
 	# for fast fallback, but DO NOT install cellular IPv6 default route or LAN SLAAC /64 prefix!
-	pfx64="$(printf '%s\n' "$IPV6_ADDR" | awk -F: '{printf "%s:%s:%s:%s", $1, $2, $3, $4}')"
+	lan6="$(/usr/libexec/u60-ipv6-lan-prefix "$IPV6_ADDR" 2>/dev/null)" || lan6=""
+	pfx64="${lan6% *}"
+	lan_addr="${lan6#* }"
 	rep_active=0
 	grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null && rep_active=1
 	ip -6 route flush dev rmnet_data0 scope global 2>/dev/null || :
 	ip -6 addr flush dev rmnet_data0 scope global 2>/dev/null || :
-	ip -6 route del "${pfx64}::/64" dev rmnet_data0 2>/dev/null || :
+	[ -n "$pfx64" ] && ip -6 route del "$pfx64" dev rmnet_data0 2>/dev/null || :
 	ip -6 addr replace "${IPV6_ADDR}/128" dev rmnet_data0
 	if [ -n "${IPV6_GW:-}" ]; then
 		ip -6 route replace "${IPV6_GW}/128" dev rmnet_data0
@@ -428,17 +523,18 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 	# (f_ncm NOTIFY_NETWORK_CONNECTION 0->1), which wedges macOS AppleUSBNCMData TX!
 	if [ -n "$pfx64" ] && [ "$rep_active" = "0" ]; then
 		old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
-		if [ "$old_pfx" != "${pfx64}::/64" ]; then
+		if [ "$old_pfx" != "$pfx64" ]; then
 			[ -n "$old_pfx" ] && ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
 			[ -n "$old_pfx" ] && ip -6 route del unreachable "$old_pfx" dev lo 2>/dev/null || :
-			uci set network.lan.ip6prefix="${pfx64}::/64"
+			uci set network.lan.ip6prefix="$pfx64"
 			uci commit network
 		fi
 		# Purge any rotated global IPv6 address on br-lan (keep ULA fd*/fc* and current pfx64)
 		ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
 			case "$a6" in
-				fd*|fc*|"${pfx64}:"*) ;;
-				*) ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
+				fd*|fc*|"$lan_addr") ;;
+				*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null)" || continue
+				   [ "${existing% *}" = "$pfx64" ] || ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
 			esac
 		done
 		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
@@ -456,10 +552,10 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 			ip link set dev "$_bp" up 2>/dev/null || :
 		done
 		[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
-		ip -6 addr replace "${pfx64}::1/64" dev br-lan 2>/dev/null || :
-		ip -6 route replace "${pfx64}::/64" dev br-lan metric 256 2>/dev/null || :
+		ip -6 addr replace "$lan_addr" dev br-lan 2>/dev/null || :
+		ip -6 route replace "$pfx64" dev br-lan metric 256 2>/dev/null || :
 		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
-		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC ${pfx64}::/64"
+		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC $pfx64"
 	fi
 else
 	# Carrier PDU is IPv4-only (e.g. CMHK roaming): purge any stale global IPv6 routes/prefixes
@@ -506,6 +602,7 @@ fi
 if ! grep -q '^# u60-repeater$' "$RESOLV_AUTO" 2>/dev/null; then
 	cp -f "/tmp/resolv.conf.d/resolv.conf.5g" "$RESOLV_AUTO"
 fi
+fi # end non-Ethernet L3 IP configuration
 /usr/libexec/mihomo-tproxy.sh clean >/dev/null 2>&1 || :
 /etc/init.d/firewall reload >/dev/null 2>&1 || :
 if [ -x /etc/init.d/openclash ] && [ "$(uci -q get openclash.config.enable 2>/dev/null)" = "1" ]; then
@@ -521,7 +618,7 @@ elif [ -x /usr/libexec/mihomo-tproxy.sh ] && pidof mihomo >/dev/null 2>&1; then
 fi
 
 if [ -n "${CUR_IPA_IFIDX:-}" ] && [ "$CUR_IPA_IFIDX" != "0" ]; then
-	printf '%s\n' "$CUR_IPA_IFIDX" > /tmp/run/u60-dpm.ifindex 2>/dev/null || :
+	printf '%s\n' "$CUR_DPM_KEY" > /tmp/run/u60-dpm.ifindex 2>/dev/null || :
 fi
 
 # Signal u60-modemd to refresh QCI / AMBR / SIM / WAN state immediately on PDU session up
@@ -537,8 +634,8 @@ fi
 # Supervise resident u60-qmi-wwan + zero-overhead passive cellular data-stall watchdog:
 #   - 0 probe packets & 0 RRC wakeups whenever rx_packets advances OR device is idle (<8 TX pkts/15s)
 #   - Only probes directly over rmnet_data0 when active TX sees 0 RX progress, recycling stuck PDU after 3 strikes
-prev_rx="$(cat /sys/class/net/rmnet_data0/statistics/rx_packets 2>/dev/null || echo 0)"
-prev_tx="$(cat /sys/class/net/rmnet_data0/statistics/tx_packets 2>/dev/null || echo 0)"
+prev_rx="$(cat "/sys/class/net/$WAN_DEV/statistics/rx_packets" 2>/dev/null || echo 0)"
+prev_tx="$(cat "/sys/class/net/$WAN_DEV/statistics/tx_packets" 2>/dev/null || echo 0)"
 stall_strikes=0
 
 while kill -0 "$QMI_PID" 2>/dev/null; do
@@ -548,9 +645,9 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 	SLP_PID=""
 	kill -0 "$QMI_PID" 2>/dev/null || break
 
-	# If MPSS underwent an SSR recovery (rmnet_data0 disappeared when rmnet_ipa0 reset), recycle immediately
-	if [ ! -d /sys/class/net/rmnet_data0 ] || [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != "running" ]; then
-		log "Detected MPSS SSR / rmnet_data0 reset; recycling u60-qmi-wwan to re-establish 5G session"
+	# If MPSS underwent an SSR recovery ($WAN_DEV disappeared when rmnet_ipa0 reset), recycle immediately
+	if [ ! -d "/sys/class/net/$WAN_DEV" ] || [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != "running" ]; then
+		log "Detected MPSS SSR / $WAN_DEV reset; recycling u60-qmi-wwan to re-establish 5G session"
 		rm -f /tmp/run/u60-modem-opt.done /tmp/run/u60-dpm.ifindex
 		: > /tmp/run/u60-post-ssr
 		kill -TERM "$QMI_PID" 2>/dev/null || :
@@ -558,6 +655,11 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 		rm -f "$STATE_FILE"
 		: > /tmp/.u60-force-slow 2>/dev/null || :
 		exit 1
+	fi
+
+	# Skip L3 public-DNS ping watchdog on L2 Ethernet PDU sessions (may carry private/non-IP L2 traffic)
+	if [ "$IP_FAM" = "12" ]; then
+		continue
 	fi
 
 	cur_rx="$(cat /sys/class/net/rmnet_data0/statistics/rx_packets 2>/dev/null || echo 0)"

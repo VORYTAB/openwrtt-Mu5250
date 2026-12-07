@@ -62,6 +62,9 @@ return view.extend({
 			} else if (rep.internet_ready) {
 				badgeBg = '#10b981';
 				badgeTxt = '已连接 · 广域网流量优先经上游无线网络转发';
+			} else if (rep.connected && rep.error === 'no_default_route') {
+				badgeBg = '#d97706';
+				badgeTxt = '已关联上游 AP · 但上游未提供可用默认路由（维持蜂窝网络）';
 			} else if (rep.connected) {
 				badgeBg = '#3b82f6';
 				badgeTxt = '已关联上游 AP · 正在获取 DHCP 地址...';
@@ -86,7 +89,7 @@ return view.extend({
 		];
 
 		return E('div', {
-			'style': 'padding:20px;border-radius:14px;border:1px solid ' + (rep.internet_ready ? 'rgba(16,185,129,0.45)' : 'rgba(148,163,184,0.25)') + ';margin-bottom:18px;background:rgba(15,23,42,0.03);'
+			'style': 'padding:20px;border-radius:14px;border:1px solid ' + (rep.internet_ready ? 'rgba(16,185,129,0.45)' : 'rgba(148,163,184,0.25)') + ';margin-bottom:18px;background-color:var(--surface-raised, var(--surface-color, rgba(15,23,42,0.03)));box-shadow:var(--section-shadow, 0 4px 12px rgba(15,23,42,0.04));'
 		}, [
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:16px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
@@ -157,6 +160,7 @@ return view.extend({
 		return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'repeater-toggle', enable ? '1' : '0', '--bg' ]).then(function(res) {
 			var d = {};
 			try { d = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code || d.ok !== true) throw Error(d.error || '中继配置未生效');
 			if (self.statusWrap) dom.content(self.statusWrap, self.renderStatusHero(d));
 			if (self.savedWrap && d.repeater) dom.content(self.savedWrap, self.renderSavedList(d.repeater.saved, d.repeater.ssid, d.repeater.enabled));
 			toastInfo(enable ? '已启用 Wi-Fi 无线中继！正在后台关联上级网络…' : '正在后台关闭 Wi-Fi 中继并恢复双频热点…');
@@ -275,6 +279,7 @@ return view.extend({
 		return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'repeater-set', JSON.stringify(payload), '--bg' ]).then(function(res) {
 			var d = {};
 			try { d = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code || d.ok !== true) throw Error(d.error || '中继配置未生效');
 			if (self.statusWrap) dom.content(self.statusWrap, self.renderStatusHero(d));
 			if (self.savedWrap && d.repeater) dom.content(self.savedWrap, self.renderSavedList(d.repeater.saved, d.repeater.ssid, d.repeater.enabled));
 			toastInfo('已启动对「' + ssid + '」的无线中继！正在后台连接并获取 IP…');

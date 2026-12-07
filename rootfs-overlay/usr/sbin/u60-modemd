@@ -432,7 +432,7 @@ function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sin
 function read_live_5g_env() {
 	let s5g = read_first('/tmp/run/u60-5g.env', '');
 	if (!s5g) s5g = read_first('/tmp/u60-5g.state', '');
-	let dns1 = '', dns2 = '', apn = '', ready = false;
+	let dns1 = '', dns2 = '', apn = '', pdu_type = '', iface = '', ready = false;
 	for (let l in split(s5g, '\n')) {
 		l = trim(l);
 		if (substr(l, 0, 10) == 'IPV4_DNS1=') dns1 = substr(l, 10);
@@ -440,9 +440,12 @@ function read_live_5g_env() {
 		else if (substr(l, 0, 10) == 'IPV4_DNS2=') dns2 = substr(l, 10);
 		else if (substr(l, 0, 9) == 'IP4_DNS2=') dns2 = substr(l, 9);
 		else if (substr(l, 0, 4) == 'APN=') apn = trim(substr(l, 4));
+		else if (substr(l, 0, 9) == 'PDU_TYPE=') pdu_type = trim(substr(l, 9));
+		else if (substr(l, 0, 10) == 'WAN_IFACE=') iface = trim(substr(l, 10));
 		else if (l == 'READY=1') ready = true;
 	}
-	return { dns1, dns2, apn, ready };
+	if (!iface) iface = (pdu_type == 'Ethernet') ? 'rmnet_eth0' : 'rmnet_data0';
+	return { dns1, dns2, apn, pdu_type, iface, ready };
 }
 
 function decode_iccid_bcd(bytes) {
@@ -1105,48 +1108,6 @@ function poll_modem_medium() {
 let prev_sms_sig = null;
 let prev_sms_cnt = 0;
 let prev_sms_time = '';
-let g_last_diag_check_s = 0;
-let g_missing_diag_strikes = 0;
-
-function ensure_agm_diag_healthy(now_s) {
-	if (now_s - g_last_diag_check_s < 6) return;
-	g_last_diag_check_s = now_s;
-	if (!fs.access('/proc/1/root/usr/bin/diag-router')) return;
-	let has_agm = fs.access('/tmp/mbb_agm_server_ready');
-	let has_diag = false;
-	for (let d in (fs.lsdir('/proc') || [])) {
-		if (!match(d, /^\d+$/)) continue;
-		let st = fs.readfile(`/proc/${d}/stat`);
-		if (st) {
-			let rp = rindex(st, ')');
-			if (rp >= 0 && substr(st, rp + 2, 1) == 'Z') continue;
-		}
-		let cmd = fs.readfile(`/proc/${d}/cmdline`);
-		if (!cmd || length(cmd) == 0) continue;
-		if (index(cmd, '/diag-router') >= 0) {
-			has_diag = true;
-			break;
-		}
-		if (!has_agm && index(cmd, '/agm_server') >= 0) {
-			has_agm = true;
-		}
-	}
-	if (has_agm && !has_diag) {
-		g_missing_diag_strikes++;
-		// Wait 2 consecutive checks (~6-12s) so procd's respawn handles normal restarts without racing
-		if (g_missing_diag_strikes >= 2) {
-			g_missing_diag_strikes = 0;
-			system('logger -t u60-modemd "agm_server active without diag-router; respawning jailed diag-router" >/dev/null 2>&1');
-			if (fs.access('/proc/1/root/sbin/ujail') && fs.access('/proc/1/root/etc/capabilities/diag-router.json')) {
-				system('(/usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system -C /etc/capabilities/diag-router.json -- /usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
-			} else {
-				system('(/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
-			}
-		}
-	} else {
-		g_missing_diag_strikes = 0;
-	}
-}
 
 function push_cfg_channels(c) {
 	let chs = [];
@@ -2397,8 +2358,10 @@ function build_full_state(ui_active) {
 	let now_s = time();
 
 	// WAN interface stats & live bps
-	let rx_b = read_num('/sys/class/net/rmnet_data0/statistics/rx_bytes', 0);
-	let tx_b = read_num('/sys/class/net/rmnet_data0/statistics/tx_bytes', 0);
+	let env5g = read_live_5g_env();
+	let wan_if = (env5g.iface == 'rmnet_eth0') ? 'rmnet_eth0' : 'rmnet_data0';
+	let rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, 0);
+	let tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, 0);
 	let rx_bps = 0, tx_bps = 0;
 	if (prev_rx != null && t_ms > prev_net_ms && rx_b >= prev_rx && tx_b >= prev_tx) {
 		let dt_s = (t_ms - prev_net_ms) / 1000.0;
@@ -2416,7 +2379,7 @@ function build_full_state(ui_active) {
 	if (need_net_fork) {
 		wan_v4 = '';
 		wan_v6 = '';
-		let addr_out = sh('ip -o addr show dev rmnet_data0 scope global');
+		let addr_out = sh(`ip -o addr show dev ${wan_if} scope global`);
 		for (let aln in split(addr_out, '\n')) {
 			let am;
 			if (!wan_v4 && (am = match(aln, /\binet\s+([0-9.]+)\//))) wan_v4 = am[1];
@@ -2435,7 +2398,6 @@ function build_full_state(ui_active) {
 		if (length(wan_v6) > 0)
 			ambr_fast_retries = 8;
 	}
-	let env5g = read_live_5g_env();
 	let dns1 = env5g.dns1;
 	let dns2 = env5g.dns2;
 	if (env5g.ready && env5g.apn != '' && cached_slow.sim_state == 'ready')
@@ -2745,8 +2707,10 @@ function build_full_state(ui_active) {
 	let apn_obj  = safe_json(read_first('/data/openwrt-custom/state/apn-cfg.json', ''), {});
 	let apn_mode = (apn_obj.mode == 'manual' && apn_obj.apn) ? 'manual' : 'auto';
 	let cfg_apn  = (apn_mode == 'manual') ? ('' + apn_obj.apn) : '';
-	let cfg_pdp  = '' + (apn_obj.pdp_type || 'IPV4V6');
-	if (cfg_pdp != 'IP' && cfg_pdp != 'IPV6' && cfg_pdp != 'IPV4V6') cfg_pdp = 'IPV4V6';
+	let raw_pdp  = uc(trim('' + (apn_obj.pdp_type || 'IPV4V6')));
+	let cfg_pdp  = (raw_pdp == 'IPV4' || raw_pdp == 'IP') ? 'IP'
+		: ((raw_pdp == 'IPV6') ? 'IPV6'
+		: ((raw_pdp == 'ETHERNET' || raw_pdp == 'ETH') ? 'Ethernet' : 'IPV4V6'));
 
 	// Screen config
 	let sconf = read_first('/data/openwrt-custom/state/screen.conf', '');
@@ -3035,8 +2999,9 @@ function build_full_state(ui_active) {
 			}
 		},
 		wan: {
-			iface: 'rmnet_data0',
-			up: length(wan_v4) > 0 || length(wan_v6) > 0,
+			iface: wan_if,
+			pdu_type: env5g.pdu_type || cfg_pdp,
+			up: length(wan_v4) > 0 || length(wan_v6) > 0 || (env5g.pdu_type == 'Ethernet' && env5g.ready),
 			ipv4: wan_v4,
 			ipv6: wan_v6,
 			dns1,
@@ -3199,12 +3164,8 @@ let g_last_ui_slow_s = time();
 while (true) {
 	let loop_t0_ms = now_monotonic_ms();
 	manage_usb_typec_and_lan();
-	let now_s = time();
-	if (g_autosleep_mode != 's2idle') {
-		ensure_agm_diag_healthy(now_s);
-	}
 	let scr_awake = fs.access('/tmp/u60-screen.awake');
-	now_s = time();
+	let now_s = time();
 	let web_ts = int(read_first('/tmp/u60-web.active', '0')) || 0;
 	let web_age = now_s - web_ts;
 	let web_fast = (web_ts > 0 && web_age >= -60 && web_age < 15);

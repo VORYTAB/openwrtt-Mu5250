@@ -22,19 +22,6 @@ klog() {
 	printf '[u60-takeover] %s\n' "$*" > /dev/kmsg 2>/dev/null || :
 }
 
-if [ -f "$STATE_DIR/cleanup_old_rootfs" ]; then
-	_old_rf="$(cat "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :)"
-	_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
-	case "$_old_rf" in
-		"$CUSTOM_BASE/versions/"*)
-			if [ "$_old_rf" != "$_cur_rf" ] && [ -d "$_old_rf" ]; then
-				rm -rf "$_old_rf" 2>/dev/null || :
-			fi
-			;;
-	esac
-	rm -f "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :
-fi
-
 stop_bootsplash() {
 	if [ -f /tmp/.u60-bootsplash.pid ]; then
 		_bspid="$(cat /tmp/.u60-bootsplash.pid 2>/dev/null || :)"
@@ -52,7 +39,21 @@ fallback_to_stock() {
 	reason="$1"
 	klog "CRITICAL: Custom OpenWrt failed ($reason) -> falling back to Stock firmware!"
 	stop_bootsplash
-	rm -f "$STATE_DIR/promote_on_healthy"
+	rm -f "$STATE_DIR/promote_on_healthy" "$STATE_DIR/cleanup_old_rootfs"
+	if [ -f "$STATE_DIR/rollback_on_fail" ]; then
+		rm -f "$STATE_DIR/rollback_on_fail"
+		_prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)"
+		_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+		case "$_prev_rf" in
+			"$CUSTOM_BASE/versions/"*)
+				if [ "$_prev_rf" != "$_cur_rf" ] && [ -x "$_prev_rf/sbin/procd" ]; then
+					ln -sfn "$_prev_rf" "$CUSTOM_BASE/current"
+					echo "0" > "$STATE_DIR/boot_fail_count"
+					klog "Upgrade health check failed -> rolled back $CUSTOM_BASE/current to $_prev_rf for next boot"
+				fi
+				;;
+		esac
+	fi
 	echo "$reason" > "$STATE_DIR/last_fallback_reason"
 	echo "FALLBACK_TO_STOCK ($reason)" > "$STATE_DIR/last_boot_status"
 	sync
@@ -728,6 +729,23 @@ if [ -f "$STATE_DIR/promote_on_healthy" ]; then
 	rm -f "$STATE_DIR/promote_on_healthy"
 	echo "persistent" > "$STATE_DIR/boot_mode"
 	klog "First-boot trial verified healthy -> auto-promoted boot_mode to persistent"
+fi
+rm -f "$STATE_DIR/rollback_on_fail" 2>/dev/null || :
+if [ -f "$STATE_DIR/cleanup_old_rootfs" ]; then
+	_old_rf="$(cat "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :)"
+	_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+	case "$_old_rf" in
+		"$CUSTOM_BASE/versions/"*)
+			if [ "$_old_rf" != "$_cur_rf" ] && [ -d "$_old_rf" ]; then
+				rm -rf "$_old_rf" 2>/dev/null || :
+				if [ "$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)" = "$_old_rf" ]; then
+					rm -f "$STATE_DIR/previous_rootfs" 2>/dev/null || :
+				fi
+				klog "Post-healthcheck cleanup removed deferred old rootfs $_old_rf"
+			fi
+			;;
+	esac
+	rm -f "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :
 fi
 echo "0" > "$STATE_DIR/boot_fail_count"
 echo "HEALTHY $(date -Iseconds 2>/dev/null || date)" > "$STATE_DIR/last_boot_status"

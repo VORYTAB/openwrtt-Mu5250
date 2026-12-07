@@ -104,7 +104,7 @@ return view.extend({
 		var tMainCol    = tIsRed ? '#ef4444' : '#3b82f6';
 
 		root.appendChild(E('div', {
-			'style': 'padding:20px 22px;border-radius:14px;background:linear-gradient(135deg, rgba(79,70,229,0.16), rgba(14,165,233,0.12));border:1px solid rgba(99,102,241,0.28);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:16px;'
+			'style': 'padding:20px 22px;border-radius:14px;background-color:var(--surface-raised, var(--surface-color, rgba(148,163,184,0.06)));background-image:linear-gradient(135deg, rgba(79,70,229,0.14), rgba(14,165,233,0.10));border:1px solid rgba(99,102,241,0.28);box-shadow:var(--section-shadow, 0 4px 12px rgba(15,23,42,0.04));display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:16px;'
 		}, [
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [

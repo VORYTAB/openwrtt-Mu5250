@@ -11,8 +11,9 @@ var NR_BANDS  = [ 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 ];
 /* Use <div> / <span> instead of <button> or <h3> on custom cards & pills
  * so Argon Theme's global `button { height: ... }` and `.cbi-map h3` rules never clip or distort layout. */
 var LOCKS_CSS = [
-	'.u60-lk-body { display:flex; flex-direction:column; gap:16px; }',
-	'.u60-lk-hero { padding:18px 22px; border-radius:14px; background:linear-gradient(135deg, rgba(79,70,229,0.13), rgba(14,165,233,0.10)); border:1px solid rgba(99,102,241,0.26); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
+	'.u60-lk-body { --lk-hero-bg:var(--surface-raised, var(--surface-color, #ffffff)); display:flex; flex-direction:column; gap:16px; }',
+	'[data-darkmode="true"] .u60-lk-body { --lk-hero-bg:var(--surface-raised, var(--surface-color, #1e293b)); }',
+	'.u60-lk-hero { padding:18px 22px; border-radius:14px; background-color:var(--lk-hero-bg); background-image:linear-gradient(135deg, rgba(79,70,229,0.13), rgba(14,165,233,0.10)); border:1px solid rgba(99,102,241,0.26); box-shadow:var(--section-shadow, 0 4px 12px rgba(15,23,42,0.04)); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }',
 	'.u60-lk-sec { margin:0 !important; padding:20px 22px !important; border-radius:14px !important; display:flex; flex-direction:column; gap:14px; }',
 	'.u60-lk-sec-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-bottom:10px; border-bottom:1px solid rgba(148,163,184,0.18); }',
 	'.u60-lk-sec-title { font-size:16px; font-weight:700; line-height:1.35; display:flex; align-items:center; gap:8px; }',
@@ -40,6 +41,22 @@ var LOCKS_CSS = [
 	'.u60-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:14px; align-items:end; }',
 	'.u60-lock-alert { padding:10px 14px; border-radius:10px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.42); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; }'
 ].join('\n');
+
+function normPdpType(v) {
+	var s = String(v || 'IPV4V6').trim().toUpperCase();
+	if (s === 'IPV4' || s === 'IP') return 'IP';
+	if (s === 'IPV6') return 'IPV6';
+	if (s === 'ETHERNET' || s === 'ETH') return 'Ethernet';
+	return 'IPV4V6';
+}
+
+function pdpLabelZh(v) {
+	var p = normPdpType(v);
+	if (p === 'IP') return '仅 IPv4';
+	if (p === 'IPV6') return '仅 IPv6';
+	if (p === 'Ethernet') return 'Ethernet (二层以太网)';
+	return 'IPv4/IPv6 双栈';
+}
 
 function toastInfo(msg) {
 	try {
@@ -187,7 +204,7 @@ return view.extend({
 				var job = found.selection || {}, slot = currentSlot();
 				var busy = !!(pending || found.scanning || job.selecting || found.confirming);
 				var serving = found.serving;
-				var reportKey = [ job.ts, serving && serving.plmn ].join('/');
+				var reportKey = [ job.ts, serving && serving.plmn, found.selection_mode ].join('/');
 				self.operatorServing = serving || null;
 				self.operatorChecking = !!(job.selecting || found.confirming);
 				var heroName = document.getElementById('u60-lk-serving-name');
@@ -242,10 +259,13 @@ return view.extend({
 						: '扫描完成，未发现可用的运营商网络。';
 				}
 
-				var modem = (self.lastState || {}).modem || {};
-				var manual = modem.net_sel_mode === 'manual' || (job.ok && job.mode === 'manual' && !job.selecting);
+				var selectionMode = found.selection_mode;
+				var modeLabel = selectionMode === 'manual' ? '手动锁网' :
+					(selectionMode === 'auto' ? '自动选网' : '等待基带回报选网模式');
+				if (!busy && job.ok && job.mode === 'manual' && selectionMode === 'auto')
+					statusEl.textContent = '当前基带已恢复为自动选网模式。';
 				var regTxt = serving ? [ serving.name, serving.plmn ].filter(Boolean).join(' · ') : '';
-				stateEl.textContent = (manual ? '手动锁网' : '自动选网') + ' · ' +
+				stateEl.textContent = modeLabel + ' · ' +
 					(regTxt ? ('当前驻留：' + regTxt) : (busy ? '正在确认驻网…' : '暂未驻留'));
 				syncControls(busy);
 			}).catch(function() {
@@ -635,9 +655,8 @@ return view.extend({
 
 		var apnLiveEl = document.getElementById('u60-apn-live-meta');
 		if (apnLiveEl) {
-			var curPdp = (m.cfg_pdp || st.cfg_pdp || 'IPV4V6').toUpperCase();
-			var pdpZh = (curPdp === 'IP' || curPdp === 'IPV4') ? '仅 IPv4' : ((curPdp === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
-			apnLiveEl.textContent = (m.data_apn || m.dnn || '自动默认') + ' · ' + pdpZh;
+			var curPdp = normPdpType(m.cfg_pdp || st.cfg_pdp || 'IPV4V6');
+			apnLiveEl.textContent = (m.data_apn || m.dnn || '自动默认') + ' · ' + pdpLabelZh(curPdp);
 		}
 
 		var lockBanner = document.getElementById('u60-lk-cell-banner');
@@ -730,9 +749,14 @@ return view.extend({
 				'data-mode': item[0],
 				'click': function() {
 					toastInfo('正在切换网络制式：' + item[1] + '...');
-					return fs.exec('/usr/bin/u60-ctl', [ 'set-mode', item[0] ]).then(function() {
+					return fs.exec('/usr/bin/u60-ctl', [ 'set-mode', item[0] ]).then(function(res) {
+						var reply = JSON.parse((res && res.stdout) || '{}');
+						if (!res || res.code !== 0 || !reply.ok)
+							throw new Error(reply.error || '基带未接受制式设置');
 						toastInfo('网络制式已更新为 ' + item[1]);
 						window.setTimeout(function() { self.refreshAllFromState(false); }, 1200);
+					}).catch(function(err) {
+						ui.addNotification(null, E('p', '网络制式设置失败：' + (err && err.message ? err.message : err)), 'warning');
 					});
 				}
 			}, [
@@ -750,16 +774,14 @@ return view.extend({
 		body.appendChild(modeSec);
 		body.appendChild(this.buildOperatorSection());
 
-		// 1.5 APN Access Point & PDP IP Protocol Stack
+		// 1.5 APN Access Point & PDP / PDU Bearer Protocol Stack
 		var initApnMode = (apnCfg.mode || m.apn_mode || st.apn_mode || 'auto') === 'manual' ? 'manual' : 'auto';
 		var initApnVal  = String(apnCfg.apn != null ? apnCfg.apn : (m.cfg_apn || st.cfg_apn || ''));
-		var initPdpVal  = String(apnCfg.pdp_type || m.cfg_pdp || st.cfg_pdp || 'IPV4V6').toUpperCase();
-		if (initPdpVal === 'IPV4') initPdpVal = 'IP';
-		if (initPdpVal !== 'IP' && initPdpVal !== 'IPV6' && initPdpVal !== 'IPV4V6') initPdpVal = 'IPV4V6';
+		var initPdpVal  = normPdpType(apnCfg.pdp_type || m.cfg_pdp || st.cfg_pdp || 'IPV4V6');
 		var initAuthVal = String(apnCfg.auth || 'NONE').toUpperCase();
 		if (initAuthVal !== 'PAP' && initAuthVal !== 'CHAP' && initAuthVal !== 'BOTH') initAuthVal = 'NONE';
 		var initUserVal = String(apnCfg.username || '');
-		var livePdpZh   = (initPdpVal === 'IP') ? '仅 IPv4' : ((initPdpVal === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
+		var livePdpZh   = pdpLabelZh(initPdpVal);
 
 		var apnPresets = [
 			[ '',      '自动默认 (随卡匹配)' ],
@@ -828,7 +850,7 @@ return view.extend({
 						passEl.value = '';
 						passEl.placeholder = self.apnHasPassword ? '已保存密码（留空保持不变）' : '无密码可留空';
 					}
-					var pdpTxt = (j.pdp_type === 'IP') ? '仅 IPv4' : ((j.pdp_type === 'IPV6') ? '仅 IPv6' : 'IPv4/IPv6 双栈');
+					var pdpTxt = pdpLabelZh(j.pdp_type);
 					var apnTxt = (j.mode === 'manual' && j.apn) ? j.apn : '自动默认';
 					if (j.apply === 'unchanged') {
 						toastInfo('APN 与承载配置未变更，保持当前连接无需重拨');
@@ -891,15 +913,16 @@ return view.extend({
 					})
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ 'PDP 承载协议 (IP 栈)' ]),
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:6px;font-weight:600;' }, [ 'PDP 承载协议栈' ]),
 					E('select', {
 						'id': 'u60-apn-pdp',
 						'class': 'cbi-input-select',
 						'style': 'width:100%;'
 					}, [
-						E('option', { 'value': 'IPV4V6', 'selected': initPdpVal === 'IPV4V6' ? '' : null }, [ 'IPv4 / IPv6 双栈 (推荐)' ]),
-						E('option', { 'value': 'IP',     'selected': initPdpVal === 'IP'     ? '' : null }, [ '仅 IPv4 (单栈)' ]),
-						E('option', { 'value': 'IPV6',   'selected': initPdpVal === 'IPV6'   ? '' : null }, [ '仅 IPv6 (单栈)' ])
+						E('option', { 'value': 'IPV4V6',   'selected': initPdpVal === 'IPV4V6'   ? '' : null }, [ 'IPv4 / IPv6 双栈 (推荐)' ]),
+						E('option', { 'value': 'IP',       'selected': initPdpVal === 'IP'       ? '' : null }, [ '仅 IPv4 (单栈)' ]),
+						E('option', { 'value': 'IPV6',     'selected': initPdpVal === 'IPV6'     ? '' : null }, [ '仅 IPv6 (单栈)' ]),
+						E('option', { 'value': 'Ethernet', 'selected': initPdpVal === 'Ethernet' ? '' : null }, [ 'Ethernet (5G 二层以太网承载)' ])
 					])
 				]),
 				E('div', {}, [
@@ -998,7 +1021,7 @@ return view.extend({
 				}, [ '恢复默认自动双栈' ])
 			]),
 			E('p', { 'class': 'u60-lk-sub' }, [
-				'修改 APN 或 PDP 承载协议后，蜂窝数据会话将自动重拨生效；即使保持「自动默认 APN」，也可单独将承载协议切换为仅 IPv4 或仅 IPv6。'
+				'修改 APN 或 PDP 承载协议栈后，蜂窝数据会话将自动重拨生效；支持 IPv4/IPv6 双栈、单栈以及 3GPP 5G SA 二层 Ethernet PDU 会话承载 (rmnet_eth0)。'
 			])
 		]);
 		body.appendChild(apnSec);

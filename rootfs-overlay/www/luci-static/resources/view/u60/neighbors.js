@@ -169,18 +169,19 @@ function scopeBadge(c) {
 }
 
 var workbenchCss = [
-	'.u60-ns-wrap{display:flex;flex-direction:column;gap:14px;}',
+	'.u60-ns-wrap{--ns-surface:var(--surface-raised,var(--surface-color,#ffffff));--ns-card:var(--surface-color,#ffffff);--ns-sub-bg:var(--surface-muted,#f1f5f9);--ns-seg-bg:rgba(15,23,42,.07);display:flex;flex-direction:column;gap:14px;}',
+	'[data-darkmode="true"] .u60-ns-wrap{--ns-surface:var(--surface-raised,var(--surface-color,#1e293b));--ns-card:var(--surface-color,#1e293b);--ns-sub-bg:var(--surface-muted,#0f172a);--ns-seg-bg:rgba(15,23,42,.28);}',
 	'.u60-ns-wrap *{box-sizing:border-box;}',
-	'.u60-ns-top{padding:16px 20px;border-radius:14px;background:linear-gradient(135deg,rgba(79,70,229,.14),rgba(14,165,233,.10));border:1px solid rgba(99,102,241,.28);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;}',
+	'.u60-ns-top{position:relative;z-index:2;padding:16px 20px;border-radius:14px;background-color:var(--ns-surface);background-image:linear-gradient(135deg,rgba(79,70,229,.12),rgba(14,165,233,.08));border:1px solid rgba(99,102,241,.28);box-shadow:var(--section-shadow,0 4px 12px rgba(15,23,42,.05));display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;}',
 	'.u60-ns-top-title{font-size:20px;font-weight:800;margin:0 0 4px!important;padding:0!important;background:transparent!important;border:none!important;border-radius:0!important;box-shadow:none!important;display:flex;align-items:center;gap:10px;flex-wrap:wrap;}',
 	'.u60-ns-top-sub{font-size:12.5px;opacity:.82;font-variant-numeric:tabular-nums;}',
-	'.u60-ns-seg{display:inline-flex;padding:4px;border-radius:11px;background:rgba(15,23,42,.12);border:1px solid rgba(148,163,184,.28);gap:4px;flex-wrap:wrap;}',
+	'.u60-ns-seg{display:inline-flex;padding:4px;border-radius:11px;background:var(--ns-seg-bg);border:1px solid rgba(148,163,184,.28);gap:4px;flex-wrap:wrap;}',
 	'.u60-ns-segbtn{height:auto!important;min-height:0!important;line-height:1.35!important;border:none!important;border-radius:8px!important;padding:7px 14px!important;font-size:13px;font-weight:700;cursor:pointer;background:transparent;color:inherit;opacity:.76;display:inline-flex;align-items:center;gap:7px;transition:all .16s ease;}',
 	'.u60-ns-segbtn:hover{opacity:1;background:rgba(148,163,184,.14);}',
 	'.u60-ns-segbtn.active{opacity:1;background:#4f46e5;color:#fff!important;box-shadow:0 2px 10px rgba(79,70,229,.35);}',
 	'.u60-ns-segcnt{padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(148,163,184,.22);font-variant-numeric:tabular-nums;}',
 	'.u60-ns-segbtn.active .u60-ns-segcnt{background:rgba(255,255,255,.22);color:#fff;}',
-	'.u60-ns-card{border-radius:13px;border:1px solid rgba(148,163,184,.24);background:rgba(148,163,184,.05);overflow:hidden;}',
+	'.u60-ns-card{border-radius:13px;border:1px solid rgba(148,163,184,.24);background-color:var(--ns-card);box-shadow:var(--section-shadow,0 2px 8px rgba(15,23,42,.03));overflow:hidden;}',
 	'.u60-ns-console-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px 11px;flex-wrap:wrap;}',
 	'.u60-ns-dot{width:9px;height:9px;border-radius:50%;background:#94a3b8;display:inline-block;flex-shrink:0;}',
 	'.u60-ns-dot.live{background:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,.18);animation:u60NsPulse 1.8s ease-in-out infinite;}',
@@ -201,9 +202,9 @@ var workbenchCss = [
 	'.u60-ns-filterbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
 	'.u60-ns-query{min-width:220px;flex:1;height:33px;padding:4px 11px;font-size:12.5px;}',
 	'.u60-ns-shown{font-size:12px;opacity:.75;white-space:nowrap;font-variant-numeric:tabular-nums;}',
-	'.u60-ns-tblwrap{max-height:max(360px,calc(100vh - 380px));overflow:auto;border:1px solid rgba(148,163,184,.24);border-radius:12px;}',
+	'.u60-ns-tblwrap{max-height:max(360px,calc(100vh - 380px));overflow:auto;border:1px solid rgba(148,163,184,.24);border-radius:12px;background-color:var(--ns-card);box-shadow:var(--section-shadow,0 2px 8px rgba(15,23,42,.03));}',
 	'.u60-ns-tbl{margin:0!important;width:100%;}',
-	'.u60-ns-tbl .table-titles{position:sticky;top:0;z-index:2;backdrop-filter:blur(12px);background:rgba(15,23,42,.08);}',
+	'.u60-ns-tbl .table-titles{position:sticky;top:0;z-index:2;background-color:var(--ns-sub-bg);}',
 	'.u60-ns-tbl .tr.clickable{cursor:pointer;transition:background .12s ease;}',
 	'.u60-ns-tbl .tr.clickable:hover{background:rgba(99,102,241,.08);}',
 	'.u60-ns-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;}',
@@ -431,7 +432,7 @@ return view.extend({
 		var btnExp = document.getElementById('u60-sig-export');
 
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
-		if (title) title.textContent = running ? '实时空口信令抓取运行中' : reasonText(st.reason);
+		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : '实时空口信令抓取运行中') : reasonText(st.reason);
 		if (stats) {
 			stats.textContent = '已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
@@ -461,6 +462,9 @@ return view.extend({
 			if (st.decoder_available === false) {
 				dc += ' warn';
 				dt = '未检测到 Python/pycrate · 仍支持查看原始信令与 HEX';
+			} else if (st.decoder_last_error) {
+				dc += ' warn';
+				dt = '协议模块加载失败：' + st.decoder_last_error;
 			} else if (st.decoder_warm) {
 				dc += ' ready';
 				dt = 'pycrate 常驻解码就绪 · 缓存 ' + Number(st.decoder_cache_entries || 0) + ' 条 · 命中 ' + Number(st.decoder_cache_hits || 0) + ' 次';
@@ -482,7 +486,7 @@ return view.extend({
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.seq, r.name, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -532,6 +536,7 @@ return view.extend({
 				E('td', { 'class': 'td u60-ns-mono' }, [ present(r.layer) + ' / ' + present(r.channel) ]),
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
+					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
 					isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '加密安全头' ]) : ''
 				]),
 				E('td', { 'class': 'td u60-ns-mono' }, [
@@ -672,6 +677,35 @@ return view.extend({
 		});
 		searchCount = E('span', { 'style': 'font-size:11px;opacity:.75;min-width:44px;text-align:right;' });
 
+		var metaItems = [
+			metaBox('捕获时间', fmtTime(rec.ts_ms)),
+			metaBox('QXDM 时间戳', rec.qxdm_ts)
+		];
+		if (rec.recv_mono_ms != null)
+			metaItems.push(metaBox('主机接收时间（单调毫秒）', rec.recv_mono_ms));
+		if (rec.dnn)
+			metaItems.push(metaBox('DNN', rec.dnn));
+		if (Array.isArray(rec.five_qi) && rec.five_qi.length)
+			metaItems.push(metaBox('5QI', rec.five_qi.join(', ')));
+		var psiVal = detail.psi != null ? detail.psi : rec.psi;
+		if (psiVal != null)
+			metaItems.push(metaBox('PDU 会话 ID', psiVal));
+		var ptiVal = detail.pti != null ? detail.pti : rec.pti;
+		if (ptiVal != null)
+			metaItems.push(metaBox('PTI', ptiVal));
+		var causeCode = detail.cause_code != null ? detail.cause_code : rec.cause_code;
+		var causeText = detail.cause_text || rec.cause_text;
+		if (causeCode != null)
+			metaItems.push(metaBox('5GSM cause', '#' + causeCode + ' ' + (causeText || '未知原因')));
+		metaItems.push(
+			metaBox('制式 / 方向', present(rec.rat) + ' · ' + (rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : present(rec.direction)))),
+			metaBox('协议层 / 信道', present(rec.layer) + ' / ' + present(rec.channel)),
+			metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id)),
+			metaBox('PCI / ARFCN', (rec.pci || rec.arfcn) ? (present(rec.pci) + ' / ' + present(rec.arfcn)) : '--'),
+			metaBox('净载荷长度', Number(rec.length || 0) + ' B'),
+			metaBox('ASN.1 / 解码器', present(detail.asn1_type || detail.decoder || detail.decoder_class))
+		);
+
 		var body = E('div', {}, [
 			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;' }, [
 				E('span', { 'style': 'margin-right:auto;font-size:12px;opacity:.75;' }, [
@@ -681,16 +715,7 @@ return view.extend({
 				E('button', { 'class': 'cbi-button cbi-button-neutral', 'style': 'padding:3px 10px;font-size:12px;', 'disabled': nextItem ? null : true, 'click': function() { if (nextItem) self.showSigDetail(nextItem.seq); } }, [ '下一条' ]),
 				E('button', { 'class': 'cbi-button cbi-button-neutral', 'style': 'padding:3px 10px;font-size:12px;', 'click': ui.hideModal }, [ '关闭' ])
 			]),
-			E('div', { 'class': 'u60-ns-detail-meta' }, [
-				metaBox('捕获时间', fmtTime(rec.ts_ms)),
-				metaBox('QXDM 时间戳', rec.qxdm_ts),
-				metaBox('制式 / 方向', present(rec.rat) + ' · ' + (rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : present(rec.direction)))),
-				metaBox('协议层 / 信道', present(rec.layer) + ' / ' + present(rec.channel)),
-				metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id)),
-				metaBox('PCI / ARFCN', (rec.pci || rec.arfcn) ? (present(rec.pci) + ' / ' + present(rec.arfcn)) : '--'),
-				metaBox('净载荷长度', Number(rec.length || 0) + ' B'),
-				metaBox('ASN.1 / 解码器', present(detail.asn1_type || detail.decoder || detail.decoder_class))
-			]),
+			E('div', { 'class': 'u60-ns-detail-meta' }, metaItems),
 			(detail.nas_encrypted || !detail.decoded || detail.message)
 				? E('div', { 'class': 'u60-ns-warnbox' }, [ detail.message || detail.reason || '该信令包含未完全解码字段，原始字节已完整保留。' ])
 				: '',
