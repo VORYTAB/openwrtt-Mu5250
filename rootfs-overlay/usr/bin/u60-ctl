@@ -864,6 +864,83 @@ function sig_read_record(sequence) {
 	return rec;
 }
 
+function parse_chg_policy_val(raw) {
+	let s = lc(trim('' + (raw ?? '0')));
+	if (s == '1' || s == '80' || s == 'care' || s == 'care80') return 1;
+	if (s == '2' || s == 'bypass' || s == 'direct' || s == 'suspend') return 2;
+	return 0;
+}
+
+function get_saved_chg_policy() {
+	let raw = fs.readfile('/data/openwrt-custom/state/charge_policy');
+	if (raw != null) return parse_chg_policy_val(raw);
+	let rchg = int(trim(fs.readfile('/sys/class/qcom-battery/restrict_chg') || '0'), 10);
+	let rcur = int(trim(fs.readfile('/sys/class/qcom-battery/restrict_cur') || '1000000'), 10);
+	if (rchg > 0 && rcur <= 0) return 2;
+	let lim = int(trim(fs.readfile('/sys/class/power_supply/battery/charge_control_limit') || '0'), 10);
+	return (lim > 0) ? 2 : 0;
+}
+
+function apply_chg_policy_hw(pol) {
+	let cust_p = '/sys/class/power/zte_power/battery_zte/customer_mode';
+	let uip_p  = '/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode';
+	let lim_p  = '/sys/class/power_supply/battery/charge_control_limit';
+	let rchg_p = '/sys/class/qcom-battery/restrict_chg';
+	let rcur_p = '/sys/class/qcom-battery/restrict_cur';
+	if (fs.access(lim_p)) fs.writefile(lim_p, '0\n');
+
+	if (pol == 2) {
+		// True hardware 0mA power-path bypass on Qualcomm PM7550B/SMB1394:
+		// Keep USB buck active (ui_chg_policy_mode=0, customer_mode="2 35000") while locking
+		// fast-charge current to 0 uA (restrict_cur=0, restrict_chg=1) so battery neither charges nor drains.
+		if (fs.access(uip_p) && int(trim(fs.readfile(uip_p) || '0'), 10) != 0) {
+			fs.writefile(uip_p, '5\n');
+			fs.writefile(uip_p, '0\n');
+		}
+		if (fs.access(cust_p)) {
+			fs.writefile(cust_p, '2 960\n');
+			fs.writefile(cust_p, '1 1\n');
+			fs.writefile(cust_p, '2 35000\n');
+		}
+		if (!fs.access(rchg_p) || !fs.access(rcur_p)) return false;
+		fs.writefile(rcur_p, '0\n');
+		return fs.writefile(rchg_p, '1\n') != null;
+	}
+
+	if (pol == 1) {
+		let cap = int(trim(fs.readfile('/sys/class/power_supply/battery/capacity') || '100'), 10);
+		if (fs.access(rchg_p) && fs.access(rcur_p)) {
+			if (cap == 80) {
+				fs.writefile(rcur_p, '0\n');
+				fs.writefile(rchg_p, '1\n');
+			} else {
+				fs.writefile(rchg_p, '0\n');
+				fs.writefile(rcur_p, '1000000\n');
+			}
+		}
+		if (fs.access(uip_p) && int(trim(fs.readfile(uip_p) || '0'), 10) != 0)
+			fs.writefile(uip_p, '0\n');
+		if (!fs.access(cust_p)) return false;
+		if (int(trim(fs.readfile(cust_p) || '1'), 10) != 2) {
+			fs.writefile(cust_p, '2 960\n');
+			fs.writefile(cust_p, '1 1\n');
+			fs.writefile(cust_p, '2\n');
+		}
+		return true;
+	}
+
+	if (fs.access(rchg_p)) fs.writefile(rchg_p, '0\n');
+	if (fs.access(rcur_p)) fs.writefile(rcur_p, '1000000\n');
+	if (fs.access(uip_p)) {
+		fs.writefile(uip_p, '5\n');
+		fs.writefile(uip_p, '0\n');
+	}
+	if (!fs.access(cust_p)) return false;
+	fs.writefile(cust_p, '2 960\n');
+	fs.writefile(cust_p, '1 1\n');
+	return fs.writefile(cust_p, '2 35000\n') != null;
+}
+
 let cmd = ARGV[0] || 'status';
 
 if (cmd == 'signaling') {
@@ -2597,13 +2674,53 @@ if (cmd == 'signaling') {
 	// Delegate all Type-C PR_Swap/DR_Swap, SY6998 online_mbb & UDC transitions exclusively
 	// to u60-modemd's single-owner state machine so CLI calls never race with daemon ticks.
 	print(sprintf('%J\n', { ok: true, rev_chg_mode: m }));
+} else if (cmd == 'charge-policy') {
+	let sub = lc(trim('' + (ARGV[1] ?? 'status')));
+	if (sub == 'status' || sub == 'get') {
+		let pol  = get_saved_chg_policy();
+		let cm   = int(trim(fs.readfile('/sys/class/power/zte_power/battery_zte/customer_mode') || '1'), 10);
+		let up   = int(trim(fs.readfile('/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode') || '0'), 10);
+		let rchg = int(trim(fs.readfile('/sys/class/qcom-battery/restrict_chg') || '0'), 10);
+		let rcur = int(trim(fs.readfile('/sys/class/qcom-battery/restrict_cur') || '1000000'), 10);
+		print(sprintf('%J\n', {
+			ok: true,
+			chg_policy: pol,
+			charge_policy: pol,
+			chg_suspend: (pol == 2),
+			charge_suspend: (pol == 2),
+			zte_customer_mode: cm,
+			zte_ui_policy: up,
+			qcom_restrict_chg: rchg,
+			qcom_restrict_cur: rcur
+		}));
+	} else {
+		let pol = parse_chg_policy_val(sub);
+		fs.mkdir('/data/openwrt-custom/state');
+		let saved = fs.writefile('/data/openwrt-custom/state/charge_policy', `${pol}\n`) != null;
+		let hw_ok = apply_chg_policy_hw(pol);
+		trigger_slow_refresh();
+		print(sprintf('%J\n', {
+			ok: saved && hw_ok,
+			chg_policy: pol,
+			charge_policy: pol,
+			chg_suspend: (pol == 2),
+			charge_suspend: (pol == 2)
+		}));
+	}
 } else if (cmd == 'charge-suspend') {
 	let en = (ARGV[1] == '1' || ARGV[1] == 'true');
-	let max_lim = int(trim(fs.readfile('/sys/class/power_supply/battery/charge_control_limit_max') || '8'), 10);
-	if (max_lim < 1) max_lim = 1;
-	let ok = fs.writefile('/sys/class/power_supply/battery/charge_control_limit', `${en ? max_lim : 0}\n`) != null;
+	let pol = en ? 2 : 0;
+	fs.mkdir('/data/openwrt-custom/state');
+	let saved = fs.writefile('/data/openwrt-custom/state/charge_policy', `${pol}\n`) != null;
+	let hw_ok = apply_chg_policy_hw(pol);
 	trigger_slow_refresh();
-	print(sprintf('%J\n', { ok, chg_suspend: en, charge_suspend: en }));
+	print(sprintf('%J\n', {
+		ok: saved && hw_ok,
+		chg_policy: pol,
+		charge_policy: pol,
+		chg_suspend: en,
+		charge_suspend: en
+	}));
 } else if (cmd == 'voice-status') {
 	print(sprintf('%J\n', voice_ctl({ cmd: 'status' })));
 } else if (cmd == 'voice-dial') {

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Keep active Wi-Fi 7 AP interfaces (wlan2, and wlan0 when not in WISP STA mode)
+# and the active USB gadget interface enslaved to br-lan across netifd / LuCI UCI
+# network reloads so wireless clients never lose Layer-2 access during uci.confirm.
+
+[ "$INTERFACE" = "lan" ] || exit 0
+
+case "$ACTION" in
+	ifup|ifupdate|reload)
+		[ -d /sys/class/net/br-lan ] || exit 0
+
+		# 1. Re-attach active AP wlan2
+		if [ -d /sys/class/net/wlan2 ] && [ ! -d /sys/class/net/wlan2/brport ]; then
+			if [ -f /var/run/hostapd-u60/wlan2.conf ] || pidof hostapd >/dev/null 2>&1; then
+				ip link set dev wlan2 master br-lan 2>/dev/null || :
+				ip link set dev wlan2 up 2>/dev/null || :
+			fi
+		fi
+
+		# 2. Re-attach active AP wlan0 ONLY when not used as WISP Repeater STA
+		if [ -d /sys/class/net/wlan0 ] && [ ! -d /sys/class/net/wlan0/brport ]; then
+			if [ -f /var/run/hostapd-u60/wlan0.conf ] && \
+			   [ ! -f /var/run/hostapd-u60/wpa_supplicant-wlan0.conf ] && \
+			   [ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ]; then
+				ip link set dev wlan0 master br-lan 2>/dev/null || :
+				ip link set dev wlan0 up 2>/dev/null || :
+			fi
+		fi
+
+		# 3. Ensure active ConfigFS USB gadget netdev stays enslaved when not in 18W fast reverse charge
+		if [ ! -f /dev/.u60-usb-bind.lock ] && \
+		   [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" != "1" ]; then
+			_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+			case "$_act_uif" in
+				""|*"("*|*" "*) ;;
+				*)
+					if [ -d "/sys/class/net/$_act_uif" ] && [ ! -d "/sys/class/net/$_act_uif/brport" ]; then
+						ip link set dev "$_act_uif" master br-lan 2>/dev/null || :
+						ip link set dev "$_act_uif" up 2>/dev/null || :
+					fi
+					;;
+			esac
+		fi
+		;;
+esac

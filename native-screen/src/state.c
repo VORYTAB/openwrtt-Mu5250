@@ -1196,7 +1196,28 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 s->rev_chg_mode = live_rc;
             }
         }
+        {
+            int live_cp = (int)read_sysfs_long("/data/openwrt-custom/state/charge_policy", 0);
+            live_cp = (int)json_get_int(js, "chg_policy", live_cp);
+            if (live_cp < 0 || live_cp > 2) live_cp = 0;
+            if (ms_before(now_ms, s->chg_pol_pend_until)) {
+                if ((now_ms - s->chg_pol_cmd_ms) >= 1200 && live_cp == s->chg_pol_pend_val) {
+                    s->chg_pol_pend_until = 0;
+                    s->chg_policy = live_cp;
+                } else {
+                    s->chg_policy = s->chg_pol_pend_val;
+                }
+            } else {
+                s->chg_pol_pend_until = 0;
+                s->chg_policy = live_cp;
+            }
+            s->chg_suspend = (s->chg_policy == 2);
+        }
         json_get(js, "power_mode", s->power_mode, sizeof(s->power_mode));
+        if (ms_before(now_ms, s->chg_pol_pend_until) && s->chg_policy == 2 && s->plugged && !s->otg_out) {
+            s->charging = 0;
+            snprintf(s->power_mode, sizeof(s->power_mode), "direct");
+        }
         if (json_get(js, "wifi_idle_sleeping", v, sizeof(v)))
             s->wifi_idle_sleeping = !strcmp(v, "true");
         else
@@ -1560,7 +1581,20 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         else
             s->bat_cycles = (int)read_sysfs_long("/sys/class/power_supply/battery/cycle_count", 0);
     }
-    s->chg_suspend = (read_sysfs_long("/sys/class/power_supply/battery/charge_control_limit", 0) > 0);
+    long qcom_rchg = read_sysfs_long("/sys/class/qcom-battery/restrict_chg", 0);
+    long qcom_rcur = read_sysfs_long("/sys/class/qcom-battery/restrict_cur", 1000000);
+    int  hw_zero_bp = (qcom_rchg > 0 && qcom_rcur <= 0);
+    if (!ms_before(now_ms, s->chg_pol_pend_until)) {
+        long saved_cp = read_sysfs_long("/data/openwrt-custom/state/charge_policy", -1);
+        if (saved_cp >= 0 && saved_cp <= 2)
+            s->chg_policy = (int)saved_cp;
+        else if (hw_zero_bp || read_sysfs_long("/sys/class/power_supply/battery/charge_control_limit", 0) > 0)
+            s->chg_policy = 2;
+    }
+    s->chg_suspend = (s->chg_policy == 2) ||
+                     hw_zero_bp ||
+                     (read_sysfs_long("/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode", 0) == 5) ||
+                     (read_sysfs_long("/sys/class/power_supply/battery/charge_control_limit", 0) > 0);
 #ifdef __linux__
     {
         char bstat[32] = "", prole[64] = "";
@@ -1568,22 +1602,41 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         int has_pr = (read_file_buf("/sys/class/typec/port0/power_role", prole, sizeof(prole)) > 0);
         int usb_in = (read_sysfs_long("/sys/class/power_supply/usb/online", 0) > 0) ||
                      (read_sysfs_long("/sys/class/power_supply/usb/voltage_now", 0) >= 4000000L);
+        long zte_cm = read_sysfs_long("/sys/class/power/zte_power/battery_zte/customer_mode", 1);
+        long zte_up = read_sysfs_long("/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode", 0);
+        long st_mbb = read_sysfs_long("/sys/class/power/zte_power/battery_zte/status_mbb", 0);
+        long ev_chg = read_sysfs_long("/sys/class/power/zte_power/event_charge_status", 0);
+        long cur_ma = read_sysfs_long("/sys/class/power_supply/battery/current_now", 0) / 1000L;
         if (has_pr && strstr(prole, "[source]") != NULL)
             s->otg_out = 1;
         if (has_bs) {
             int live_chg = (strncmp(bstat, "Charging", 8) == 0);
             int live_full = (strncmp(bstat, "Full", 4) == 0) || (strncmp(bstat, "Not charging", 12) == 0);
+            int hold_bypass = 0;
+            if (usb_in && !s->otg_out) {
+                if (s->chg_policy == 2 || hw_zero_bp) {
+                    if (cur_ma <= 45 || ms_before(now_ms, s->chg_pol_pend_until)) hold_bypass = 1;
+                } else if (s->chg_policy == 1 || zte_cm == 2) {
+                    if (s->bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || cur_ma <= 45)) hold_bypass = 1;
+                } else if (s->bat_pct >= 100 && (live_full || st_mbb == 3 || cur_ma <= 45)) {
+                    hold_bypass = 1;
+                } else if ((zte_up == 5 || s->chg_suspend) && cur_ma <= 45) {
+                    hold_bypass = 1;
+                }
+            }
             if (s->otg_out)
                 s->charging = 0;
+            else if (usb_in && (hold_bypass || live_full))
+                s->charging = 0;
             else if (usb_in)
-                s->charging = live_chg || (!s->chg_suspend && s->bat_pct < 100 && !live_full);
+                s->charging = live_chg || (cur_ma > 45) || (!s->chg_suspend && s->bat_pct < 100);
             else
-                s->charging = live_chg;
+                s->charging = 0;
         }
         s->plugged = (!s->otg_out) && (s->charging || usb_in);
         if (has_bs || usb_in) {
             if (s->otg_out) snprintf(s->power_mode, sizeof(s->power_mode), "otg");
-            else if (s->plugged && (s->chg_suspend || !s->charging)) snprintf(s->power_mode, sizeof(s->power_mode), "direct");
+            else if (s->plugged && !s->charging) snprintf(s->power_mode, sizeof(s->power_mode), "direct");
             else if (s->charging) snprintf(s->power_mode, sizeof(s->power_mode), "charging");
             else snprintf(s->power_mode, sizeof(s->power_mode), "battery");
         }
@@ -2279,10 +2332,27 @@ void state_act_oc_test_delays(const u60_state_t *s)
 
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
-    int next = s->chg_suspend ? 0 : 1;
-    s->chg_suspend = next;
+    int next = (s->chg_policy == 2) ? 0 : 2;
+    state_act_chg_policy_set(s, next, 0);
+}
+
+void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms)
+{
+    if (!s) return;
+    if (pol < 0 || pol > 2) pol = 0;
+    s->chg_policy = pol;
+    s->chg_suspend = (pol == 2);
+    if (pol == 2 && s->plugged && !s->otg_out) {
+        s->charging = 0;
+        snprintf(s->power_mode, sizeof(s->power_mode), "direct");
+    }
+    if (now_ms > 0) {
+        s->chg_pol_pend_val = pol;
+        s->chg_pol_cmd_ms = now_ms;
+        s->chg_pol_pend_until = ms_deadline(now_ms, 3000);
+    }
     char cmd[128];
-    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl charge-suspend %d", next);
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl charge-policy %d", pol);
     run_bg(cmd);
 }
 

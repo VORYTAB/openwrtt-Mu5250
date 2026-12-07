@@ -90,7 +90,7 @@ return view.extend({
 		}, [
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:16px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-					E('h3', { 'style': 'margin:0;font-size:18px;' }, [ '无线中继状态' ]),
+					E('h3', { 'style': 'margin:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;font-size:18px;' }, [ '无线中继状态' ]),
 					E('span', {
 						'style': 'padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700;color:#fff;background:' + badgeBg
 					}, [ badgeTxt ])
@@ -293,7 +293,17 @@ return view.extend({
 		]);
 		this.savedWrap  = E('div', {}, [ this.renderSavedList(rep.saved || [], rep.ssid, rep.enabled) ]);
 
+		var repTick = 0;
 		poll.add(function() {
+			repTick++;
+			if (repTick % 15 === 0) {
+				return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'status' ]).then(function(res) {
+					try {
+						var d = JSON.parse((res && res.stdout) || '{}');
+						if (self.statusWrap && d && d.ok) dom.content(self.statusWrap, self.renderStatusHero(d));
+					} catch (e) {}
+				});
+			}
 			return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 				try {
 					var st = JSON.parse(raw || '{}');
@@ -314,10 +324,10 @@ return view.extend({
 			/* Scanner Card */
 			E('div', { 'class': 'cbi-section', 'style': 'padding:18px;border-radius:12px;' }, [
 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;' }, [
-					E('h3', { 'style': 'margin:0;' }, [ '扫描周边无线网络' ]),
+					E('h3', { 'style': 'margin:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '扫描周边无线网络' ]),
 					E('div', { 'style': 'display:flex;align-items:center;gap:14px;' }, [
 						E('label', { 'style': 'font-size:12px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
-							E('input', { 'id': 'u60-rep-lock-bssid', 'type': 'checkbox' }),
+							E('input', { 'id': 'u60-rep-lock-bssid', 'type': 'checkbox', 'style': 'width:15px;height:15px;min-height:0;margin:0;padding:0;position:static;top:auto;right:auto;' }),
 							'选择时锁定目标节点 BSSID'
 						]),
 						E('button', {
@@ -331,7 +341,7 @@ return view.extend({
 
 			/* Connection Config Card */
 			E('div', { 'id': 'u60-rep-form-card', 'class': 'cbi-section', 'style': 'padding:18px;border-radius:12px;' }, [
-				E('h3', { 'style': 'margin-top:0;margin-bottom:14px;' }, [ '连接参数与本机热点频段' ]),
+				E('h3', { 'style': 'margin-top:0;margin-bottom:14px;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '连接参数与本机热点频段' ]),
 				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:14px;' }, [
 					E('div', {}, [
 						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '上游无线名称 (SSID)' ]),
@@ -388,7 +398,7 @@ return view.extend({
 
 			/* Saved Profiles Card */
 			E('div', { 'class': 'cbi-section', 'style': 'padding:18px;border-radius:12px;' }, [
-				E('h3', { 'style': 'margin-top:0;margin-bottom:12px;' }, [ '已保存的上游网络' ]),
+				E('h3', { 'style': 'margin-top:0;margin-bottom:12px;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '已保存的上游网络' ]),
 				this.savedWrap
 			])
 		]);

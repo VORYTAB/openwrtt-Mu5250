@@ -72,4 +72,16 @@ case "$INTERFACE" in
 			fi
 		fi
 		;;
+	br-lan)
+		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			if [ -d /sys/class/net/wlan2 ] && [ ! -d /sys/class/net/wlan2/brport ] && [ -f /var/run/hostapd-u60/wlan2.conf ]; then
+				ip link set dev wlan2 master br-lan 2>/dev/null || :
+			fi
+			if [ -d /sys/class/net/wlan0 ] && [ ! -d /sys/class/net/wlan0/brport ] && \
+			   [ -f /var/run/hostapd-u60/wlan0.conf ] && [ ! -f /var/run/hostapd-u60/wpa_supplicant-wlan0.conf ] && \
+			   [ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ]; then
+				ip link set dev wlan0 master br-lan 2>/dev/null || :
+			fi
+		fi
+		;;
 esac

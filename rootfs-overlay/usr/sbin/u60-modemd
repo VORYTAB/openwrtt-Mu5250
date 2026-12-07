@@ -1558,6 +1558,79 @@ let g_last_eco_net_s = 0;
 
 const REV_CHG_FILE = '/tmp/u60-rev-chg.mode';
 const PB_ONLINE_SYSFS = '/sys/class/power/zte_power/powerbank_zte/online_mbb';
+const CHG_POLICY_FILE = '/data/openwrt-custom/state/charge_policy';
+const ZTE_CUST_MODE_SYSFS = '/sys/class/power/zte_power/battery_zte/customer_mode';
+const ZTE_UI_POL_SYSFS = '/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode';
+const QCOM_CHG_LIM_SYSFS = '/sys/class/power_supply/battery/charge_control_limit';
+const QCOM_RCHG_SYSFS = '/sys/class/qcom-battery/restrict_chg';
+const QCOM_RCUR_SYSFS = '/sys/class/qcom-battery/restrict_cur';
+
+let g_applied_chg_pol = -1;
+let g_last_chg_apply_s = 0;
+let g_last_lcm_ext_s = 0;
+let g_prev_chg_usb_on = null;
+
+function get_chg_policy() {
+	let raw = fs.readfile(CHG_POLICY_FILE);
+	if (raw != null) {
+		let v = int(trim(raw));
+		if (v >= 0 && v <= 2) return v;
+	}
+	if (read_num(QCOM_RCHG_SYSFS, 0) > 0 && read_num(QCOM_RCUR_SYSFS, 1000000) <= 0)
+		return 2;
+	return (read_num(QCOM_CHG_LIM_SYSFS, 0) > 0) ? 2 : 0;
+}
+
+function apply_chg_policy_sysfs(pol, bat_pct) {
+	if (fs.access(QCOM_CHG_LIM_SYSFS) && read_num(QCOM_CHG_LIM_SYSFS, 0) != 0)
+		fs.writefile(QCOM_CHG_LIM_SYSFS, '0\n');
+	if (pol == 2) {
+		if (fs.access(ZTE_UI_POL_SYSFS) && read_num(ZTE_UI_POL_SYSFS, 0) != 0) {
+			fs.writefile(ZTE_UI_POL_SYSFS, '5\n');
+			fs.writefile(ZTE_UI_POL_SYSFS, '0\n');
+		}
+		if (fs.access(ZTE_CUST_MODE_SYSFS)) {
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '2 960\n');
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '1 1\n');
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '2 35000\n');
+		}
+		if (fs.access(QCOM_RCUR_SYSFS)) fs.writefile(QCOM_RCUR_SYSFS, '0\n');
+		if (fs.access(QCOM_RCHG_SYSFS)) fs.writefile(QCOM_RCHG_SYSFS, '1\n');
+		return;
+	}
+	if (pol == 1) {
+		if (fs.access(QCOM_RCHG_SYSFS) && fs.access(QCOM_RCUR_SYSFS)) {
+			if (bat_pct == 80) {
+				if (read_num(QCOM_RCUR_SYSFS, 1000000) != 0) fs.writefile(QCOM_RCUR_SYSFS, '0\n');
+				if (read_num(QCOM_RCHG_SYSFS, 0) != 1) fs.writefile(QCOM_RCHG_SYSFS, '1\n');
+			} else if (bat_pct <= 78 || bat_pct > 80) {
+				if (read_num(QCOM_RCHG_SYSFS, 0) != 0) fs.writefile(QCOM_RCHG_SYSFS, '0\n');
+				if (read_num(QCOM_RCUR_SYSFS, 1000000) <= 0) fs.writefile(QCOM_RCUR_SYSFS, '1000000\n');
+			}
+		}
+		if (fs.access(ZTE_UI_POL_SYSFS) && read_num(ZTE_UI_POL_SYSFS, 0) != 0)
+			fs.writefile(ZTE_UI_POL_SYSFS, '0\n');
+		if (!fs.access(ZTE_CUST_MODE_SYSFS)) return;
+		if (read_num(ZTE_CUST_MODE_SYSFS, 1) != 2) {
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '2 960\n');
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '1 1\n');
+			fs.writefile(ZTE_CUST_MODE_SYSFS, '2\n');
+		}
+		return;
+	}
+	if (fs.access(QCOM_RCHG_SYSFS) && read_num(QCOM_RCHG_SYSFS, 0) != 0)
+		fs.writefile(QCOM_RCHG_SYSFS, '0\n');
+	if (fs.access(QCOM_RCUR_SYSFS) && read_num(QCOM_RCUR_SYSFS, 1000000) <= 0)
+		fs.writefile(QCOM_RCUR_SYSFS, '1000000\n');
+	if (fs.access(ZTE_UI_POL_SYSFS)) {
+		fs.writefile(ZTE_UI_POL_SYSFS, '5\n');
+		fs.writefile(ZTE_UI_POL_SYSFS, '0\n');
+	}
+	if (!fs.access(ZTE_CUST_MODE_SYSFS)) return;
+	fs.writefile(ZTE_CUST_MODE_SYSFS, '2 960\n');
+	fs.writefile(ZTE_CUST_MODE_SYSFS, '1 1\n');
+	fs.writefile(ZTE_CUST_MODE_SYSFS, '2 35000\n');
+}
 const USB_PM_CONTROLS = [
 	'/sys/devices/platform/soc/a600000.ssusb/power/control',
 	'/sys/devices/platform/soc/a600000.ssusb/a600000.dwc3/power/control',
@@ -1791,6 +1864,18 @@ function ensure_usb_lan_bridged() {
 			g_usb_rebind_last_s = time();
 			delete g_usb_dangling_ok[uif];
 			pulse_usb_udc_async(uif);
+		}
+	}
+
+	// Self-heal active Wi-Fi AP interfaces (wlan2 & non-STA wlan0) if netifd / br-lan reload evicted them
+	if (fs.access('/sys/class/net/br-lan') && !fs.access('/tmp/u60-wifi-applying')) {
+		if (fs.access('/sys/class/net/wlan2') && !fs.access('/sys/class/net/wlan2/brport') &&
+		    fs.access('/var/run/hostapd-u60/wlan2.conf')) {
+			system('ip link set dev wlan2 master br-lan >/dev/null 2>&1; ip link set dev wlan2 up >/dev/null 2>&1');
+		}
+		if (fs.access('/sys/class/net/wlan0') && !fs.access('/sys/class/net/wlan0/brport') &&
+		    fs.access('/var/run/hostapd-u60/wlan0.conf') && !fs.access('/var/run/hostapd-u60/wpa_supplicant-wlan0.conf')) {
+			system('ip link set dev wlan0 master br-lan >/dev/null 2>&1; ip link set dev wlan0 up >/dev/null 2>&1');
 		}
 	}
 }
@@ -2405,19 +2490,83 @@ function build_full_state(ui_active) {
 	                 (index(usb_uev_now, 'USB_OTG_MBB=1') >= 0) ||
 	                 pb_evt_now ||
 	                 pb_active;
-	let chg_susp   = read_num('/sys/class/power_supply/battery/charge_control_limit', 0) > 0;
+	let chg_pol    = get_chg_policy();
+	let zte_cust   = read_num(ZTE_CUST_MODE_SYSFS, 1);
+	let zte_uipol  = read_num(ZTE_UI_POL_SYSFS, 0);
+	let qcom_lim   = read_num(QCOM_CHG_LIM_SYSFS, 0);
+	let qcom_rchg  = read_num(QCOM_RCHG_SYSFS, 0);
+	let qcom_rcur  = read_num(QCOM_RCUR_SYSFS, 1000000);
+
+	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
+		let usb_in_now = usb_on && !otg_out;
+		let usb_plug_edge = (g_prev_chg_usb_on === false && usb_in_now);
+		g_prev_chg_usb_on = usb_in_now;
+		let need_pol_sync = (g_applied_chg_pol != chg_pol) || (qcom_lim > 0);
+		if (chg_pol == 0) {
+			if (qcom_rchg != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
+			    (usb_in_now && bat_pct < 99 && bat_st == 'Discharging' && i_ma < -100) ||
+			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (now_s - g_last_lcm_ext_s) >= 21600)))
+				need_pol_sync = true;
+		} else if (chg_pol == 1) {
+			if (zte_uipol != 0 || (usb_in_now && zte_cust != 2) ||
+			    (usb_in_now && bat_pct == 80 && (qcom_rchg != 1 || qcom_rcur != 0)) ||
+			    ((!usb_in_now || bat_pct <= 78 || bat_pct > 80) && qcom_rchg != 0))
+				need_pol_sync = true;
+		} else if (chg_pol == 2) {
+			if (qcom_rchg != 1 || qcom_rcur != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
+			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (now_s - g_last_lcm_ext_s) >= 21600)))
+				need_pol_sync = true;
+		}
+		if (need_pol_sync && (g_applied_chg_pol != chg_pol || usb_plug_edge || (now_s - g_last_chg_apply_s) >= 5)) {
+			apply_chg_policy_sysfs(chg_pol, usb_in_now ? bat_pct : 0);
+			g_applied_chg_pol = chg_pol;
+			g_last_chg_apply_s = now_s;
+			if (chg_pol == 0 || chg_pol == 2) g_last_lcm_ext_s = now_s;
+			zte_cust  = read_num(ZTE_CUST_MODE_SYSFS, (chg_pol == 1) ? 2 : 1);
+			zte_uipol = read_num(ZTE_UI_POL_SYSFS, 0);
+			qcom_rchg = read_num(QCOM_RCHG_SYSFS, 0);
+			qcom_rcur = read_num(QCOM_RCUR_SYSFS, 1000000);
+			qcom_lim  = 0;
+			i_ma      = int(read_num('/sys/class/power_supply/battery/current_now', 0) / 1000);
+			bat_st    = read_first('/sys/class/power_supply/battery/status', bat_st);
+		}
+	}
+
+	let st_mbb     = read_num('/sys/class/power/zte_power/battery_zte/status_mbb', 0);
+	let ev_chg     = read_num('/sys/class/power/zte_power/event_charge_status', 0);
+	let hw_zero_bp = (qcom_rchg > 0 && qcom_rcur <= 0);
+	let chg_susp   = (chg_pol == 2) || hw_zero_bp || (zte_uipol == 5) || (qcom_lim > 0);
+
+	let zte_hold_bypass = false;
+	if (usb_on && !otg_out) {
+		if (chg_pol == 2 || hw_zero_bp) {
+			if (i_ma <= 45)
+				zte_hold_bypass = true;
+		} else if (chg_pol == 1 || zte_cust == 2) {
+			if (bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
+				zte_hold_bypass = true;
+		} else if (bat_pct >= 100 && (bat_st == 'Full' || bat_st == 'Not charging' || st_mbb == 3 || i_ma <= 45)) {
+			zte_hold_bypass = true;
+		} else if ((zte_uipol == 5 || qcom_lim > 0) && i_ma <= 45) {
+			zte_hold_bypass = true;
+		}
+	}
 
 	let p_mode = 'battery';
+	let chg = false;
 	if (otg_out) {
 		p_mode = 'otg';
-	} else if (usb_on && (chg_susp || bat_st == 'Full' || bat_st == 'Not charging')) {
+	} else if (usb_on && (zte_hold_bypass || bat_st == 'Full' || bat_st == 'Not charging')) {
 		p_mode = 'direct';
-	} else if (bat_st == 'Charging' || (usb_on && bat_pct < 100 && !chg_susp)) {
+		if (chg_pol == 2) bat_st = 'Direct Bypass';
+		else if (chg_pol == 1 || zte_cust == 2) bat_st = 'Protected (80%)';
+		else if (bat_pct >= 100) bat_st = 'Full';
+	} else if (usb_on && (bat_st == 'Charging' || i_ma > 45 || (bat_pct < 100 && !chg_susp && bat_st != 'Discharging'))) {
 		p_mode = 'charging';
+		chg = true;
 	}
 
 	let p_w     = (usb_on && usb_p_w > bat_p_w) ? usb_p_w : bat_p_w;
-	let chg     = (bat_st == 'Charging');
 	if (g_cached_bat_cycles < 0 || g_last_bat_meta_s == 0 || (now_s - g_last_bat_meta_s) >= 600) {
 		g_last_bat_meta_s = now_s;
 		let soh_v = int(read_num('/sys/class/qcom-battery/soh', -1));
@@ -2469,7 +2618,7 @@ function build_full_state(ui_active) {
 
 	// Wi-Fi live snapshot via u60-wifi-mgr (polled every 6s when active, or 0 forks when idle-sleeping)
 	if (!cached_wifi || ARGV[0] == '--once' || force_wifi_refresh) {
-		cached_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status'), {});
+		cached_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status --daemon'), {});
 		force_wifi_refresh = false;
 	}
 	let wj = cached_wifi;
@@ -2800,6 +2949,7 @@ function build_full_state(ui_active) {
 		power_mode: p_mode,
 		otg_out,
 		rev_chg_mode,
+		chg_policy: chg_pol,
 		voltage_mv: v_mv,
 		power_w: p_w,
 		temp_cpu_c: t_cpu,
@@ -2909,6 +3059,12 @@ function build_full_state(ui_active) {
 			otg_out,
 			rev_chg_mode,
 			reverse_charge_mode: rev_chg_mode,
+			chg_policy: chg_pol,
+			charge_policy: chg_pol,
+			zte_customer_mode: zte_cust,
+			zte_ui_policy: zte_uipol,
+			qcom_restrict_chg: qcom_rchg,
+			qcom_restrict_cur: qcom_rcur,
 			chg_suspend: chg_susp,
 			charge_suspend: chg_susp,
 			charging: chg,

@@ -133,6 +133,7 @@ enum {
     ACT_SMS_READ_ALL,
     ACT_SMS_TOGGLE_READ,
     ACT_CHG_SUSPEND,
+    ACT_CHG_POLICY_SET,
     ACT_MOB_RECONNECT,
     ACT_SIM_SET,
     ACT_LOCK_TOGGLE,
@@ -3814,7 +3815,9 @@ static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme
     gfx_icon_badge(g, 174, 169, 28, RGB(38, 156, 101), ICON_LEAF);
     gfx_text_vcenter(g, FONT_UI, 14, 210, 174, "电池与供电", th->txt_main, 255, ALIGN_LEFT);
     gfx_text_vcenter(g, FONT_UI, 12, 210, 193,
-                     (s->rev_chg_mode > 0) ? "反向供电已开" : (s->chg_suspend ? "旁路直供已开" : "电源与供电管理"),
+                     (s->rev_chg_mode > 0) ? "反向供电已开" :
+                     ((s->chg_policy == 2) ? "旁路直供已开" :
+                     ((s->chg_policy == 1) ? "80% 充电保护" : "100% 标准满充")),
                      th->txt_muted, 255, ALIGN_LEFT);
     gfx_hit_add(g, 164, 158, 146, 50, ACT_OPEN_SUB, SUB_BATTERY);
 
@@ -4786,8 +4789,35 @@ static int draw_sub_battery(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     int y = 68;
     int pkind = power_mode_kind(s);
     int rcm = (s->rev_chg_mode >= 0 && s->rev_chg_mode <= 2) ? s->rev_chg_mode : 0;
+    int cpol = (s->chg_policy >= 0 && s->chg_policy <= 2) ? s->chg_policy : (s->chg_suspend ? 2 : 0);
 
-    /* 1. 3-Mode Reverse Power Supply Card (关闭 / 供电+供网 / 18W 快充) */
+    /* 1. 3-Mode Charging Policy Card (100% 满充 / 80% 保护 / 旁路直供) */
+    gfx_glass_card(g, 10, y, 300, 92, 16, cpol > 0);
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 18, "充电保护策略", th->txt_main, 255, ALIGN_LEFT);
+    const char *cp_tag = (cpol == 2) ? "旁路直供" : ((cpol == 1) ? "80% 保护" : "100% 满充");
+    gfx_col_t cp_tcol  = (cpol == 2) ? RGB(251, 191, 36) : ((cpol == 1) ? RGB(52, 211, 153) : RGB(96, 165, 250));
+    gfx_text_vcenter(g, FONT_UI, 11, 298, y + 18, cp_tag, cp_tcol, 245, ALIGN_RIGHT);
+
+    static const char *const cp_lbls[3] = { "100% 满充", "80% 保护", "旁路直供" };
+    for (int i = 0; i < 3; i++) {
+        int bx = 20 + i * 95;
+        int sel = (cpol == i);
+        gfx_col_t fcol = (i == 2) ? RGB(245, 158, 11) : ((i == 1) ? RGB(16, 185, 129) : RGB(59, 130, 246));
+        gfx_round_rect(g, bx, y + 34, 90, 28, 10,
+                       sel ? fcol : RGB(255, 255, 255),
+                       sel ? 225 : 22,
+                       RGB(255, 255, 255), sel ? 55 : 28);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 45, y + 48, cp_lbls[i],
+                         sel ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 32, 90, 32, ACT_CHG_POLICY_SET, i);
+    }
+    const char *cp_desc = (cpol == 2) ? "启用硬件级旁路直供，立即停止电池充电并由 USB 供电" :
+                          ((cpol == 1) ? "充至或回落至 80% 后转旁路直供，兼顾续航与寿命" :
+                                         "充至 100% 满电并维持直供（关闭 16h 自动降电）");
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 76, cp_desc, th->txt_muted, 235, ALIGN_LEFT);
+    y += 98;
+
+    /* 2. 3-Mode Reverse Power Supply Card (关闭 / 供电+供网 / 18W 快充) */
     gfx_glass_card(g, 10, y, 300, 92, 16, rcm > 0);
     gfx_text_vcenter(g, FONT_UI, 14, 22, y + 18, "反向供电模式", th->txt_main, 255, ALIGN_LEFT);
     const char *rc_tag = (rcm == 2) ? "18W 快充" : ((rcm == 1) ? "供电与供网" : "已关闭");
@@ -4813,16 +4843,11 @@ static int draw_sub_battery(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 76, rc_desc, th->txt_muted, 235, ALIGN_LEFT);
     y += 98;
 
-    /* 2. Bento Row: 旁路直供 & 电量百分比 (w=146 each, h=44, consistent with Screen & Settings) */
-    gfx_glass_card(g, 10, y, 146, 44, 14, s->chg_suspend);
-    gfx_text_vcenter(g, FONT_UI, 14, 20, y + 22, "旁路直供", th->txt_main, 255, ALIGN_LEFT);
-    gfx_ios_switch(g, 108, y + 11, 38, 22, s->chg_suspend);
-    gfx_hit_add(g, 10, y, 146, 44, ACT_CHG_SUSPEND, 0);
-
-    gfx_glass_card(g, 164, y, 146, 44, 14, s->show_bat_pct);
-    gfx_text_vcenter(g, FONT_UI, 14, 174, y + 22, "电量百分比", th->txt_main, 255, ALIGN_LEFT);
-    gfx_ios_switch(g, 262, y + 11, 38, 22, s->show_bat_pct);
-    gfx_hit_add(g, 164, y, 146, 44, ACT_BATPCT_TOGGLE, 0);
+    /* 3. Top-bar Battery Percentage Toggle Row */
+    gfx_glass_card(g, 10, y, 300, 44, 14, s->show_bat_pct);
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 22, "状态栏显示电量百分比", th->txt_main, 255, ALIGN_LEFT);
+    gfx_ios_switch(g, 260, y + 11, 38, 22, s->show_bat_pct);
+    gfx_hit_add(g, 10, y, 300, 44, ACT_BATPCT_TOGGLE, 0);
     y += 50;
 
     gfx_glass_card(g, 10, y, 300, 156, 16, 0);
@@ -4834,8 +4859,11 @@ static int draw_sub_battery(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
         "电池温度"
     };
     char vals[5][56];
+    const char *direct_zh = (cpol == 2) ? "旁路直供" :
+                            ((cpol == 1) ? "旁路直供 (80%)" :
+                            ((s->bat_pct >= 100) ? "满电直供" : "旁路直供"));
     const char *st_zh = (pkind == 3) ? ((rcm == 2) ? "18W 快充供电" : "反向供电 (OTG)") :
-                        ((pkind == 2) ? "旁路直供" :
+                        ((pkind == 2) ? direct_zh :
                         ((pkind == 1) ? "正在充电" : "电池供电"));
     snprintf(vals[0], sizeof(vals[0]), "%d%% · %s", s->bat_pct, st_zh);
 
@@ -6936,7 +6964,12 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     }
     case ACT_CHG_SUSPEND:
         state_act_chg_suspend_toggle(s);
-        show_toast(nv, s->chg_suspend ? "已启用旁路直供" : "已恢复正常电池充电", now_ms);
+        show_toast(nv, s->chg_suspend ? "已开启硬件旁路直供（停止电池充电）" : "已切换至 100% 标准满充", now_ms);
+        break;
+    case ACT_CHG_POLICY_SET:
+        state_act_chg_policy_set(s, param, now_ms);
+        show_toast(nv, (param == 2) ? "已开启硬件旁路直供（停止电池充电）" :
+                       ((param == 1) ? "已启用 80% 充电保护" : "已切换至 100% 标准满充"), now_ms);
         break;
     case ACT_MOB_RECONNECT:
         if (s->airplane_mode) {

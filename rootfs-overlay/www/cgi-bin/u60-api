@@ -380,6 +380,8 @@ if (action == 'status') {
 	respond(200, sh_json('/usr/bin/u60-ctl ip-check'));
 } else if (action == 'reverse_charge') {
 	respond(200, sh_json(`/usr/bin/u60-ctl reverse-charge ${int(body.mode ?? 0, 10)}`));
+} else if (action == 'charge_policy') {
+	respond(200, sh_json(`/usr/bin/u60-ctl charge-policy ${int(body.policy ?? body.mode ?? 0, 10)}`));
 } else if (action == 'charge_suspend') {
 	respond(200, sh_json(`/usr/bin/u60-ctl charge-suspend ${body.enabled ? 1 : 0}`));
 } else if (action == 'voice_status') {

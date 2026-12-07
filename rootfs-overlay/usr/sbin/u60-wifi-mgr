@@ -296,8 +296,48 @@ function compute_5g_seg0(ch, htmode) {
 	return 155;
 }
 
-const IDLE_SLEEP_FILE = '/tmp/u60-wifi-idle-sleep';
-const IDLE_SINCE_FILE = '/tmp/u60-wifi-idle-since';
+const IDLE_SLEEP_FILE    = '/tmp/u60-wifi-idle-sleep';
+const IDLE_SINCE_FILE    = '/tmp/u60-wifi-idle-since';
+const APPLYING_FILE      = '/tmp/u60-wifi-applying';
+const STATUS_CACHE_FILE  = '/tmp/u60-wifi-status.json';
+const STA_CACHE_FILE     = '/tmp/u60-wifi-sta-cache.json';
+const STATUS_TTL_SEC     = 4;
+const STA_RATE_TTL_SEC   = 30;
+
+function is_wifi_applying() {
+	if (!fs.access(APPLYING_FILE)) return false;
+	let ts = int(trim(fs.readfile(APPLYING_FILE) || '0'));
+	if (ts > 0 && (time() - ts) > 35) {
+		fs.unlink(APPLYING_FILE);
+		return false;
+	}
+	return true;
+}
+
+function write_json_private(path, obj) {
+	let pid_tag = fs.readlink('/proc/self') || ('' + time());
+	let tmp = `${path}.tmp.${pid_tag}`;
+	if (fs.writefile(tmp, sprintf('%J\n', obj)) != null) {
+		fs.chmod(tmp, 0o600);
+		fs.rename(tmp, path);
+	}
+}
+
+function invalidate_wifi_status_cache(drop_sta) {
+	fs.unlink(STATUS_CACHE_FILE);
+	if (drop_sta) fs.unlink(STA_CACHE_FILE);
+}
+
+function is_any_ui_active(is_daemon_poll) {
+	if (!is_daemon_poll) return true;
+	if (fs.access('/tmp/u60-screen.awake')) return true;
+	let web_ts = int(trim(fs.readfile('/tmp/u60-web.active') || '0'));
+	if (web_ts > 0) {
+		let age = time() - web_ts;
+		if (age >= -60 && age < 35) return true;
+	}
+	return false;
+}
 
 function mono_uptime_sec() {
 	let up = trim(fs.readfile('/proc/uptime') || '0');
@@ -1101,7 +1141,7 @@ function probe_wifi_channels() {
 	};
 }
 
-function get_repeater_live(cfg) {
+function get_repeater_live(cfg, ui_active, force_sta, scache, mono_now) {
 	let rep = cfg.repeater;
 	let st_json = safe_json(fs.readfile(REP_STATE), {});
 	let wpa_state = 'DISABLED';
@@ -1116,23 +1156,48 @@ function get_repeater_live(cfg) {
 			if ((m = match(l, /^wpa_state=(.+)$/))) wpa_state = m[1];
 			else if ((m = match(l, /^bssid=(.+)$/))) bssid = lc(m[1]);
 			else if ((m = match(l, /^freq=(\d+)$/))) freq = int(m[1]);
-		}
-		let lnk = sh('iw dev wlan0 link');
-		if (index(lnk, 'Connected to ') >= 0) {
-			connected = true;
-			wpa_state = 'COMPLETED';
-			for (let l in split(lnk, '\n')) {
-				let m;
-				if ((m = match(l, /Connected to ([0-9a-fA-F:]{17})/))) bssid = lc(m[1]);
-				else if ((m = match(l, /^\s*SSID:\s*(.+)$/))) {
-					let ds = decode_iw_ssid(m[1]);
-					if (length(ds) > 0 && index(ds, '\x00') < 0) ssid = ds;
-				}
-				else if ((m = match(l, /^\s*freq:\s*(\d+)/))) freq = int(m[1]);
-				else if ((m = match(l, /^\s*signal:\s*(-?\d+)/))) sig = int(m[1]);
-				else if ((m = match(l, /^\s*rx bitrate:\s*([0-9.]+)/))) rx_mbps = +m[1];
-				else if ((m = match(l, /^\s*tx bitrate:\s*([0-9.]+)/))) tx_mbps = +m[1];
+			else if ((m = match(l, /^ssid=(.+)$/))) {
+				let ds = decode_iw_ssid(m[1]);
+				if (length(ds) > 0 && index(ds, '\x00') < 0) ssid = ds;
 			}
+		}
+		if (wpa_state == 'COMPLETED') {
+			connected = true;
+			let rc = scache?.repeater;
+			let same_ap = (rc && bssid != '' && rc.bssid == bssid && int(rc.freq || 0) == freq);
+			let rep_age = rc ? (mono_now - int(rc.ts_mono ?? -999999)) : 999999;
+			let need_lnk = force_sta || !same_ap || (ui_active && (rep_age < 0 || rep_age >= STA_RATE_TTL_SEC));
+			if (!need_lnk) {
+				sig = int(rc.sig ?? -65);
+				rx_mbps = +(rc.rx_mbps ?? 0);
+				tx_mbps = +(rc.tx_mbps ?? 0);
+			} else {
+				let lnk = sh('iw dev wlan0 link');
+				if (index(lnk, 'Connected to ') >= 0) {
+					for (let l in split(lnk, '\n')) {
+						let m;
+						if ((m = match(l, /Connected to ([0-9a-fA-F:]{17})/))) bssid = lc(m[1]);
+						else if ((m = match(l, /^\s*SSID:\s*(.+)$/))) {
+							let ds = decode_iw_ssid(m[1]);
+							if (length(ds) > 0 && index(ds, '\x00') < 0) ssid = ds;
+						}
+						else if ((m = match(l, /^\s*freq:\s*(\d+)/))) freq = int(m[1]);
+						else if ((m = match(l, /^\s*signal:\s*(-?\d+)/))) sig = int(m[1]);
+						else if ((m = match(l, /^\s*rx bitrate:\s*([0-9.]+)/))) rx_mbps = +m[1];
+						else if ((m = match(l, /^\s*tx bitrate:\s*([0-9.]+)/))) tx_mbps = +m[1];
+					}
+					if (scache) {
+						scache.repeater = { ts_mono: mono_now, bssid, freq, sig, rx_mbps, tx_mbps };
+						scache._dirty = true;
+					}
+				} else {
+					connected = false;
+				}
+			}
+		}
+		if (!connected && scache?.repeater) {
+			delete scache.repeater;
+			scache._dirty = true;
 		}
 	}
 
@@ -1245,7 +1310,38 @@ function generate_runtime_configs() {
 	return { cfg, active_bands, slot0, slot2, repeater_active: rep_on };
 }
 
-function get_live_status() {
+function try_read_cached_status(ui_active, force_fresh, force_sta) {
+	if (force_fresh || force_sta) return null;
+	let cst = safe_json(fs.readfile(STATUS_CACHE_FILE), null);
+	if (!cst || !cst.ok || cst._mono_ts == null) return null;
+	let mono_now = mono_uptime_sec();
+	let s_age = mono_now - int(cst._mono_ts);
+	let cur_app = is_wifi_applying();
+	if (s_age < 0 || s_age >= STATUS_TTL_SEC || (!!cst.applying != cur_app))
+		return null;
+	if (ui_active && !cst._ui_active && int(cst._wifi_sta_total || 0) > 0) {
+		let sta_age = mono_now - int(cst._sta_mono_ts ?? -999999);
+		if (sta_age < 0 || sta_age >= STA_RATE_TTL_SEC)
+			return null;
+	}
+	return cst;
+}
+
+function get_live_status(opts) {
+	let is_daemon = !!(opts && opts.daemon);
+	let force_fresh = !!(opts && opts.fresh);
+	let force_sta = !!(opts && opts.force_sta);
+	let ui_active = is_any_ui_active(is_daemon);
+
+	let hit = try_read_cached_status(ui_active, force_fresh, force_sta);
+	if (hit) return hit;
+
+	let mono_now = mono_uptime_sec();
+	let scache = safe_json(fs.readfile(STA_CACHE_FILE), null);
+	if (!scache || type(scache) != 'object') scache = {};
+	if (type(scache.ifaces) != 'object') scache.ifaces = {};
+	scache._dirty = false;
+
 	let cfg = load_cfg();
 	let iw_dev = sh('iw dev');
 	let reg_out = sh('iw reg get');
@@ -1285,10 +1381,19 @@ function get_live_status() {
 
 	let clients = [];
 	let wifi_macs = {};
+	let wifi_sta_total = 0;
+	let oldest_sta_mono = mono_now;
 	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
 	for (let ifn in ['wlan0', 'wlan2']) {
 		let li = live_ifaces[ifn];
-		if (!li || li.type != 'AP') continue;
+		if (!li || li.type != 'AP') {
+			if (scache.ifaces[ifn] && int(scache.ifaces[ifn].num_sta || 0) != 0) {
+				scache.ifaces[ifn] = { ts_mono: mono_now, num_sta: 0, freq_mhz: 0, clients: [] };
+				scache._dirty = true;
+			}
+			continue;
+		}
+		// `hostapd_cli status` reads hapd->num_sta in memory with 0 nl80211 GET_STATION calls (0 kernel logs)
 		let hst = fs.access(`/var/run/hostapd/${ifn}`) ? sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} status`) : '';
 		let sm = match(hst, /state=(\S+)/);
 		if (sm) li.hapd_state = sm[1];
@@ -1313,42 +1418,117 @@ function get_live_status() {
 		}
 		if (!li.up) continue;
 		let band = (li.freq_mhz >= 5925) ? '6G' : ((li.freq_mhz >= 5000) ? '5G' : '2.4G');
-		let nm = match(hst, /num_sta\[0\]=(\d+)/);
-		if (li.hapd_state == 'DFS' || (nm && int(nm[1]) == 0)) continue;
-		// Query exact connected station MACs via `station get <mac>` instead of `station dump`
-		// so qcacld-3.0 never emits `__wlan_hdd_cfg80211_dump_station: peer idx N NOT FOUND` kernel errors.
-		let sta_list = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} list_sta`);
-		let dump_parts = [];
-		for (let smac in split(sta_list, /\s+/)) {
-			smac = trim(smac);
-			if (match(smac, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
-				let sinfo = sh(`iw dev ${ifn} station get ${smac}`);
-				if (sinfo) push(dump_parts, sinfo);
+		let nm = match(hst, /(^|\n)num_sta\[0\]=(\d+)/);
+		let num_sta = nm ? int(nm[2]) : -1;
+		if (li.hapd_state == 'DFS' || num_sta == 0) {
+			if (scache.ifaces[ifn] && int(scache.ifaces[ifn].num_sta || 0) != 0) {
+				scache.ifaces[ifn] = { ts_mono: mono_now, num_sta: 0, freq_mhz: int(li.freq_mhz || 0), clients: [] };
+				scache._dirty = true;
 			}
+			continue;
 		}
-		let dump = join('\n', dump_parts);
-		let cur_c = null;
-		let flush_sta = function() {
-			if (!cur_c) return;
-			cur_c.rate_mbps = int(((cur_c.tx_mbps > cur_c.rx_mbps) ? cur_c.tx_mbps : cur_c.rx_mbps) + 0.5);
-			wifi_macs[cur_c.mac] = true;
-			push(clients, cur_c);
-			cur_c = null;
-		};
-		for (let line in split(dump, '\n')) {
-			let m;
-			if ((m = match(line, /^Station\s+([0-9a-fA-F:]+)/))) {
-				flush_sta();
-				let mac = lc(m[1]);
+
+		let cif = scache.ifaces[ifn];
+		let same_sta_cnt = (cif && num_sta > 0 &&
+		                    int(cif.num_sta) == num_sta &&
+		                    int(cif.freq_mhz) == int(li.freq_mhz || 0) &&
+		                    type(cif.clients) == 'array' &&
+		                    length(cif.clients) == num_sta);
+		let rate_age = cif ? (mono_now - int(cif.ts_mono ?? -999999)) : 999999;
+		let need_query = force_sta || !same_sta_cnt || (ui_active && (rate_age < 0 || rate_age >= STA_RATE_TTL_SEC));
+
+		if (!need_query) {
+			// Zero-log fast path: reuse cached station RSSI/rates when count is unchanged, refreshing DHCP IP/hostname
+			let cts = int(cif.ts_mono || mono_now);
+			if (cts < oldest_sta_mono) oldest_sta_mono = cts;
+			for (let cc in cif.clients) {
+				if (!cc || !cc.mac) continue;
+				let mac = lc(cc.mac);
 				let ls = leases[mac] || {};
-				cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
-			} else if (cur_c) {
-				if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur_c.signal_dbm = int(m[1]);
-				else if ((m = match(line, /^\s*tx bitrate:\s+([0-9.]+)/))) cur_c.tx_mbps = +m[1];
-				else if ((m = match(line, /^\s*rx bitrate:\s+([0-9.]+)/))) cur_c.rx_mbps = +m[1];
+				let item = {
+					mac,
+					iface: ifn,
+					band,
+					wired: false,
+					ip: ls.ip || cc.ip || '',
+					hostname: ls.hostname || cc.hostname || '',
+					signal_dbm: int(cc.signal_dbm ?? -60),
+					tx_mbps: +(cc.tx_mbps ?? 0),
+					rx_mbps: +(cc.rx_mbps ?? 0),
+					rate_mbps: int(cc.rate_mbps ?? 0)
+				};
+				wifi_macs[mac] = true;
+				wifi_sta_total++;
+				push(clients, item);
 			}
+		} else {
+			// Single-pass `hostapd_cli all_sta` fetches MAC + signal + rx/tx bitrate in 1 pass (0 `iw` forks, 50% fewer GET_STATION calls)
+			let all_sta = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} all_sta`);
+			let if_clients = [];
+			let cur_c = null;
+			let flush_sta = function() {
+				if (!cur_c) return;
+				cur_c.rate_mbps = int(((cur_c.tx_mbps > cur_c.rx_mbps) ? cur_c.tx_mbps : cur_c.rx_mbps) + 0.5);
+				wifi_macs[cur_c.mac] = true;
+				wifi_sta_total++;
+				push(if_clients, cur_c);
+				push(clients, cur_c);
+				cur_c = null;
+			};
+			for (let line in split(all_sta, '\n')) {
+				let sline = trim(line);
+				let m;
+				if (match(sline, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
+					flush_sta();
+					let mac = lc(sline);
+					let ls = leases[mac] || {};
+					cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
+				} else if (cur_c) {
+					if ((m = match(sline, /^signal=(-?\d+)/))) {
+						let sv = int(m[1]);
+						if (sv < 0) cur_c.signal_dbm = sv;
+					}
+					else if ((m = match(sline, /^tx_rate_info=(\d+)/))) cur_c.tx_mbps = int(m[1]) / 10.0;
+					else if ((m = match(sline, /^rx_rate_info=(\d+)/))) cur_c.rx_mbps = int(m[1]) / 10.0;
+				}
+			}
+			flush_sta();
+
+			// Fallback if a custom hostapd omits `all_sta` output while `num_sta > 0`
+			if (num_sta > 0 && length(if_clients) == 0) {
+				let sta_list = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} list_sta`);
+				let dump_parts = [];
+				for (let smac in split(sta_list, /\s+/)) {
+					smac = trim(smac);
+					if (match(smac, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
+						let sinfo = sh(`iw dev ${ifn} station get ${smac}`);
+						if (sinfo) push(dump_parts, sinfo);
+					}
+				}
+				for (let line in split(join('\n', dump_parts), '\n')) {
+					let m;
+					if ((m = match(line, /^Station\s+([0-9a-fA-F:]+)/))) {
+						flush_sta();
+						let mac = lc(m[1]);
+						let ls = leases[mac] || {};
+						cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
+					} else if (cur_c) {
+						if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur_c.signal_dbm = int(m[1]);
+						else if ((m = match(line, /^\s*tx bitrate:\s+([0-9.]+)/))) cur_c.tx_mbps = +m[1];
+						else if ((m = match(line, /^\s*rx bitrate:\s+([0-9.]+)/))) cur_c.rx_mbps = +m[1];
+					}
+				}
+				flush_sta();
+			}
+
+			scache.ifaces[ifn] = {
+				ts_mono: mono_now,
+				num_sta: length(if_clients),
+				freq_mhz: int(li.freq_mhz || 0),
+				clients: if_clients
+			};
+			scache._dirty = true;
 		}
-		flush_sta();
 	}
 
 	// Detect active Wired USB/LAN clients (Mac / Windows / iPhone / Android on ecm0, rndis0, usb0, ncm0)
@@ -1524,8 +1704,16 @@ function get_live_status() {
 	}
 
 	let phy = get_phy();
-	let phy_info = sh(`iw phy ${phy} info | grep -E "Band 4:|320MHz"`);
-	let hw_6g_unlocked = (index(phy_info, 'Band 4:') >= 0);
+	let hw_6g_unlocked = false;
+	if (scache.phy_name == phy && scache.hw_6g != null) {
+		hw_6g_unlocked = !!scache.hw_6g;
+	} else {
+		let phy_info = sh(`iw phy ${phy} info | grep -E "Band 4:|320MHz"`);
+		hw_6g_unlocked = (index(phy_info, 'Band 4:') >= 0);
+		scache.phy_name = phy;
+		scache.hw_6g = hw_6g_unlocked;
+		scache._dirty = true;
+	}
 
 	// Annotate radios with live interface info
 	for (let b in ['2g', '5g', '6g']) {
@@ -1544,9 +1732,16 @@ function get_live_status() {
 	let rm = match(reg_out, /phy#\d+.*\ncountry\s+([A-Z0-9]{2}):/);
 	if (rm) reg_cc = rm[1];
 	let nfc_cfg = load_nfc_cfg();
+	let rep_live = get_repeater_live(cfg, ui_active, force_sta, scache, mono_now);
 
-	return {
+	if (scache._dirty) {
+		delete scache._dirty;
+		write_json_private(STA_CACHE_FILE, scache);
+	}
+
+	let res_obj = {
 		ok: true,
+		applying: is_wifi_applying(),
 		phy,
 		hw_6g_320mhz_supported: hw_6g_unlocked,
 		nfc_enabled: nfc_cfg.enabled,
@@ -1557,13 +1752,18 @@ function get_live_status() {
 		idle_off_min: cfg.idle_off_min,
 		idle_sleeping: cfg.idle_sleeping,
 		usb_protocol: active_usb_proto,
-		repeater: get_repeater_live(cfg),
+		repeater: rep_live,
 		radios: cfg.radios,
-		clients
+		clients,
+		_mono_ts: mono_now,
+		_sta_mono_ts: (wifi_sta_total > 0) ? oldest_sta_mono : mono_now,
+		_wifi_sta_total: wifi_sta_total,
+		_ui_active: ui_active
 	};
+	write_json_private(STATUS_CACHE_FILE, res_obj);
+	return res_obj;
 }
 
-const APPLYING_FILE = '/tmp/u60-wifi-applying';
 const OC_SLEEP_FILE = '/tmp/u60-oc-paused-sleep';
 
 function resume_openclash_if_paused() {
@@ -1579,18 +1779,9 @@ function pause_openclash_if_idle() {
 	system('/usr/libexec/u60-oc-power.sh pause </dev/null >/dev/null 2>&1 &');
 }
 
-function is_wifi_applying() {
-	if (!fs.access(APPLYING_FILE)) return false;
-	let ts = int(trim(fs.readfile(APPLYING_FILE) || '0'));
-	if (ts > 0 && (time() - ts) > 35) {
-		fs.unlink(APPLYING_FILE);
-		return false;
-	}
-	return true;
-}
-
 function apply_wifi() {
 	fs.writefile(APPLYING_FILE, '' + time());
+	invalidate_wifi_status_cache(true);
 	fs.unlink(IDLE_SLEEP_FILE);
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	let phy = get_phy();
@@ -1612,7 +1803,7 @@ function apply_wifi() {
 	let ok = (expected == 0 && !res.repeater_active);
 	for (let i = 0; i < 9 && !ok; i++) {
 		sleep(1000);
-		let st = get_live_status();
+		let st = get_live_status({ daemon: true, fresh: true });
 		let up_cnt = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
 		let rep_ok = (!res.repeater_active) || st.repeater.connected || i >= 6;
 		if (up_cnt >= expected && rep_ok) ok = true;
@@ -1656,8 +1847,9 @@ function apply_wifi() {
 	sh_rc('[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh');
 
 	fs.unlink(APPLYING_FILE);
+	invalidate_wifi_status_cache(true);
 	fs.writefile('/tmp/.u60-force-slow', '1');
-	return get_live_status();
+	return get_live_status({ fresh: true });
 }
 
 function apply_wifi_checked() {
@@ -1682,20 +1874,32 @@ function schedule_apply_bg(check_rollback) {
 	fs.unlink(IDLE_SLEEP_FILE);
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	fs.writefile(APPLYING_FILE, '' + time());
+	invalidate_wifi_status_cache(false);
 	fs.writefile('/tmp/.u60-force-slow', '1');
-	let sub = check_rollback ? 'apply-checked' : 'apply';
-	system(`(exec 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) </dev/null >/dev/null 2>&1 &`);
-	let st = get_live_status();
+	let st = get_live_status({ fresh: true });
 	st.applying = true;
+	write_json_private(STATUS_CACHE_FILE, st);
+	let sub = check_rollback ? 'apply-checked' : 'apply';
+	// Detach all inherited CGI/rpcd pipe descriptors and wait 1s before restarting hostapd
+	// so HTTP/ubus responses over Wi-Fi complete and ACK cleanly before radio teardown.
+	system(`(trap '' HUP PIPE; exec </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; sleep 1; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) &`);
 	return st;
 }
 
 let is_bg = false;
 let has_lock = false;
+let is_daemon = false;
+let is_fresh = false;
+let is_force_sta = false;
+let has_status_lock = false;
 let args = [];
 for (let a in ARGV) {
 	if (a == '--bg') is_bg = true;
 	else if (a == '--locked') has_lock = true;
+	else if (a == '--daemon') is_daemon = true;
+	else if (a == '--fresh') is_fresh = true;
+	else if (a == '--force-sta') is_force_sta = true;
+	else if (a == '--status-locked') has_status_lock = true;
 	else push(args, a);
 }
 let cmd = args[0] || 'status';
@@ -1707,7 +1911,22 @@ function run_locked_self(subcmd) {
 }
 
 if (cmd == 'status') {
-	let st = get_live_status();
+	if (!is_daemon) fs.writefile('/tmp/u60-web.active', '' + time());
+	let ui_act = is_any_ui_active(is_daemon);
+	let hit = try_read_cached_status(ui_act, is_fresh, is_force_sta);
+	if (hit) {
+		print(sprintf('%J\n', hit));
+		exit(0);
+	}
+	if (!has_status_lock) {
+		let fl = `${is_daemon ? ' --daemon' : ''}${is_fresh ? ' --fresh' : ''}${is_force_sta ? ' --force-sta' : ''}`;
+		let out = sh(`flock -w 5 /tmp/u60-wifi-status.lock /usr/sbin/u60-wifi-mgr status --status-locked${fl}`);
+		if (out) {
+			print(out + '\n');
+			exit(0);
+		}
+	}
+	let st = get_live_status({ daemon: is_daemon, fresh: is_fresh, force_sta: is_force_sta });
 	st.applying = is_wifi_applying();
 	print(sprintf('%J\n', st));
 } else if (cmd == 'scan') {
@@ -1753,6 +1972,7 @@ if (cmd == 'status') {
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
 	if (ctx.get('u60_wifi', sec, 'enabled') != '1') {
+		invalidate_wifi_status_cache(false);
 		fs.writefile('/tmp/.u60-force-slow', '1\n');
 		print(sprintf('%J\n', { ok: true, preset_only: true, band, channel: ch }));
 		exit(0);
@@ -1812,6 +2032,7 @@ if (cmd == 'status') {
 } else if (cmd == 'repeater-forget') {
 	let ssid = args[1] || '';
 	let saved = forget_net_profile(ssid);
+	invalidate_wifi_status_cache(false);
 	print(sprintf('%J\n', { ok: true, saved }));
 } else if (cmd == 'repeater-set') {
 	let raw = args[1] || fs.stdin.read('all');
@@ -1922,6 +2143,7 @@ if (cmd == 'status') {
 	save_nfc_cfg(en);
 	let cfg = load_cfg();
 	let hw = sync_nfc_tag(cfg);
+	invalidate_wifi_status_cache(false);
 	fs.writefile('/tmp/.u60-force-slow', '1');
 	print(sprintf('%J\n', { ok: !!hw.ok, enabled: en, hw }));
 } else if (cmd == 'set-idle') {
@@ -1933,6 +2155,7 @@ if (cmd == 'status') {
 	ctx.set('u60_wifi', 'global', 'idle_off_min', '' + mins);
 	ctx.commit('u60_wifi');
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
+	invalidate_wifi_status_cache(false);
 	if (mins == 0 && fs.access(IDLE_SLEEP_FILE)) {
 		print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
 	} else {
@@ -1944,7 +2167,7 @@ if (cmd == 'status') {
 		print(sprintf('%J\n', run_locked_self('idle-sleep')));
 		exit(0);
 	}
-	let st = get_live_status();
+	let st = get_live_status({ daemon: true, fresh: true });
 	let w_cnt = 0;
 	for (let c in (st.clients || [])) {
 		if (!c.wired) w_cnt++;
@@ -1953,6 +2176,7 @@ if (cmd == 'status') {
 	if (st.idle_off_min > 0 && w_cnt == 0 && any_en && !st.idle_sleeping) {
 		fs.writefile(IDLE_SLEEP_FILE, '' + time());
 		fs.unlink(IDLE_SINCE_FILE);
+		invalidate_wifi_status_cache(true);
 		let res = generate_runtime_configs();
 		sh_rc('/etc/init.d/u60-wifi stop');
 		if (res.repeater_active) {
@@ -1961,6 +2185,7 @@ if (cmd == 'status') {
 		} else if (length(st.clients || []) == 0) {
 			pause_openclash_if_idle();
 		}
+		invalidate_wifi_status_cache(true);
 		fs.writefile('/tmp/.u60-force-slow', '1');
 		print('{"ok":true,"idle_sleeping":true}\n');
 	} else {
@@ -1974,6 +2199,7 @@ if (cmd == 'status') {
 	}
 	fs.unlink(IDLE_SLEEP_FILE);
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
+	invalidate_wifi_status_cache(true);
 	resume_openclash_if_paused();
 	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
 } else if (cmd == 'apply') {

@@ -42,8 +42,11 @@ pkill -TERM -f '[u]60-qmi-diag' >/dev/null 2>&1 || :
 # Match Stock zte_bsp_do_action_before_shutdown_sync so battery fuel-gauge & off-mode charging work cleanly
 sysw /sys/class/power/zte_power/battery_zte/scene_record 1
 sysw /sys/class/power/zte_power/battery_zte/lcm_record 1
+sysw /sys/class/power/zte_power/battery_zte/ui_chg_policy_mode 0
 sysw /sys/class/power/zte_power/charger_zte/ctrl_suspend 0
 sysw /sys/class/power_supply/battery/charge_control_limit 0
+sysw /sys/class/qcom-battery/restrict_chg 0
+sysw /sys/class/qcom-battery/restrict_cur 1000000
 
 # Detect whether external USB/charger VBUS is attached at shutdown time:
 # On Qualcomm SDX75 + PMK8550, hardware VBUS PON immediately wakes the SoC into off-mode charging;

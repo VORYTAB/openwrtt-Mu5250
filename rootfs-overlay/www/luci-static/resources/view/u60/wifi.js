@@ -118,7 +118,7 @@ return view.extend({
 	buildClientsTable: function(clients) {
 		clients = clients || [];
 		var wrap = E('div', {}, [
-			E('h3', { 'style': 'margin-top:0;' }, [ '当前已连接有线与无线终端 (' + clients.length + ' 台)' ])
+			E('h3', { 'style': 'margin-top:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '当前已连接有线与无线终端 (' + clients.length + ' 台)' ])
 		]);
 		var cliTbl = E('table', { 'class': 'table' }, [
 			E('tr', { 'class': 'tr table-titles' }, [
@@ -252,7 +252,7 @@ return view.extend({
 		}, [
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-					E('h3', { 'style': 'margin:0;' }, [ title ]),
+					E('h3', { 'style': 'margin:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ title ]),
 					E('span', {
 						'id': 'u60-wf-badge-' + bandKey,
 						'style': 'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;background:' + bInfo.bg + ';color:' + bInfo.fg + ';'
@@ -266,6 +266,7 @@ return view.extend({
 					E('input', {
 						'type': 'checkbox',
 						'id': 'u60-wf-en-' + bandKey,
+						'style': 'width:16px;height:16px;min-height:0;margin:0;padding:0;position:static;top:auto;right:auto;',
 						'checked': r.enabled ? '' : null,
 						'change': function(ev) {
 							var cb = ev.target;
@@ -664,7 +665,17 @@ return view.extend({
 		]);
 		root.appendChild(cliSec);
 
+		var pollTick = 0;
 		poll.add(function() {
+			pollTick++;
+			if (pollTick % 15 === 0) {
+				return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'status' ]).then(function(res) {
+					try {
+						var d = JSON.parse((res && res.stdout) || '{}');
+						if (d && d.ok) self.refreshLiveUi(d);
+					} catch (e) {}
+				});
+			}
 			return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 				try {
 					var st = JSON.parse(raw || '{}');

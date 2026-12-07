@@ -67,8 +67,8 @@
   let simSlotOptimisticUntil = 0;
   let revChgOptimistic = null;
   let revChgOptimisticUntil = 0;
-  let chgSuspOptimistic = null;
-  let chgSuspOptimisticUntil = 0;
+  let chgPolOptimistic = null;
+  let chgPolOptimisticUntil = 0;
   let screenOptimistic = null;
   let screenOptimisticUntil = 0;
 
@@ -3997,12 +3997,38 @@
     ).join('');
   }
 
+  function fmtSysPowerLive(p) {
+    p = p || {};
+    const pct = (p.battery_pct != null) ? (p.battery_pct + '%') : '--%';
+    const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
+    const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
+    const vStr = p.voltage_mv ? ((p.voltage_mv / 1000).toFixed(2) + 'V') : '--';
+    const curMa = Number(p.current_ma || 0);
+    const pwStr = Number(p.power_w || 0).toFixed(1) + 'W';
+    if (p.mode === 'otg') {
+      return `${pct} · ${rcm === 2 ? '18W 快充输出' : '反向供电'} · ${pwStr}`;
+    }
+    if (p.mode === 'direct') {
+      const dTag = cpol === 2
+        ? '旁路直供 (0mA 停充)'
+        : ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
+            ? '旁路直供 (80% 保护)'
+            : (Number(p.battery_pct || 0) >= 100 ? '已充满直供' : '旁路直供'));
+      return `${pct} · ${dTag} · ${vStr} · ${pwStr}`;
+    }
+    if (p.charging || p.mode === 'charging') {
+      const iStr = curMa > 0 ? `+${curMa}mA` : `${curMa}mA`;
+      return `${pct} · 正在充电 (${iStr}) · ${vStr} · ${pwStr}`;
+    }
+    return `${pct} · 电池供电 · ${vStr} · ${pwStr}`;
+  }
+
   function renderSys() {
     const sys = (state && state.system) || {};
     const p = (state && state.power) || {};
     const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
     const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
-    const chgSusp = !!(p.chg_suspend ?? p.charge_suspend);
+    const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
     const curTheme = Number(scr.theme || 0);
     let prevTheme = curTheme;
 
@@ -4026,7 +4052,24 @@
     document.getElementById('main-view').innerHTML = `
       <section class="card">
         <div class="row-between" style="margin-bottom:8px;">
-          <h3 class="sec-title" style="margin:0;">电源与反向供电</h3>
+          <h3 class="sec-title" style="margin:0;">充电保护策略</h3>
+          <span class="badge ${cpol === 2 ? 'b-amber' : (cpol === 1 ? 'b-green' : 'b-blue')}" id="cp-mode-badge">${cpol === 2 ? '旁路直供' : (cpol === 1 ? '80% 保护' : '100% 满充')}</span>
+        </div>
+        <div class="seg-bar" style="margin-bottom:8px;">
+          ${[[0, '100% 满充'], [1, '80% 保护'], [2, '旁路直供']].map(([v, l]) =>
+            `<button class="seg-btn ${cpol === v ? 'active' : ''} cp-mode-btn" data-cpol="${v}">${l}</button>`
+          ).join('')}
+        </div>
+        <div class="muted" style="margin-bottom:14px;" id="cp-mode-desc">
+          ${cpol === 2
+            ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
+            : (cpol === 1
+                ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
+                : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）')}
+        </div>
+
+        <div class="row-between" style="margin-bottom:8px;padding-top:12px;border-top:1px solid rgba(148,163,184,0.12);">
+          <h3 class="sec-title" style="margin:0;">反向供电模式</h3>
           <span class="badge ${rcm > 0 ? 'b-amber' : 'b-gray'}" id="rc-mode-badge">${rcm === 2 ? '18W 快充' : (rcm === 1 ? '供电+供网' : '反向供电关闭')}</span>
         </div>
         <div class="seg-bar" style="margin-bottom:8px;">
@@ -4034,20 +4077,20 @@
             `<button class="seg-btn ${rcm === v ? 'active' : ''} rc-mode-btn" data-rcm="${v}">${l}</button>`
           ).join('')}
         </div>
-        <div class="muted" style="margin-bottom:10px;" id="rc-mode-desc">
+        <div class="muted" style="margin-bottom:12px;" id="rc-mode-desc">
           ${rcm === 2
             ? '启用 18W 快充芯片供电（仅对外充电，暂停 USB 有线网络）'
             : (rcm === 1
                 ? '为外部设备供电，同时提供 USB 有线网络共享'
                 : '仅受电并提供 USB 有线网络，不对外供电')}
         </div>
-        <div class="row-between" style="margin-bottom:10px;">
-          <span>电池健康度 / 循环次数</span>
-          <b style="font-size:13px;">${p.soh_pct ?? 100}% · ${p.cycle_count ?? 0} 次</b>
+        <div class="row-between" style="margin-bottom:8px;">
+          <span>当前供电状态</span>
+          <b style="font-size:12.5px;" id="sys-pwr-live">${esc(fmtSysPowerLive(p))}</b>
         </div>
         <div class="row-between">
-          <span>旁路直供</span>
-          <label class="ios-switch"><input type="checkbox" id="pwr-bypass" ${chgSusp ? 'checked' : ''}><span class="ios-slider"></span></label>
+          <span>电池健康度 / 循环次数</span>
+          <b style="font-size:13px;" id="sys-pwr-soh">${p.soh_pct ?? 100}% · ${p.cycle_count ?? 0} 次</b>
         </div>
       </section>
 
@@ -4163,32 +4206,65 @@
         }
       };
     });
-    document.getElementById('pwr-bypass').onchange = async (ev) => {
-      const enabled = ev.target.checked;
-      ev.target.disabled = true;
-      try {
-        const r = await api('charge_suspend', { enabled });
-        if (r && r.ok !== false) {
-          if (state) {
-            if (!state.power) state.power = {};
-            state.power.chg_suspend = enabled;
-            state.power.charge_suspend = enabled;
-          }
-          chgSuspOptimistic = enabled;
-          chgSuspOptimisticUntil = Date.now() + 2500;
-          toast(enabled ? '已启用充电保护（旁路直供）' : '已恢复电池正常充电');
-          setTimeout(() => pollStatus(false), 2200);
-        } else {
-          ev.target.checked = !enabled;
-          toast((r && r.error) || '切换充电保护失败', true);
-        }
-      } catch (e) {
-        ev.target.checked = !enabled;
-        if (!e || e.message !== 'AUTH') toast('切换充电保护失败', true);
-      } finally {
-        ev.target.disabled = false;
+    const applyCpModeDom = (polVal) => {
+      document.querySelectorAll('.cp-mode-btn').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.cpol) === polVal);
+      });
+      const badgeEl = document.getElementById('cp-mode-badge');
+      if (badgeEl) {
+        badgeEl.className = 'badge ' + (polVal === 2 ? 'b-amber' : (polVal === 1 ? 'b-green' : 'b-blue'));
+        badgeEl.textContent = polVal === 2 ? '旁路直供' : (polVal === 1 ? '80% 保护' : '100% 满充');
+      }
+      const descEl = document.getElementById('cp-mode-desc');
+      if (descEl) {
+        descEl.textContent = polVal === 2
+          ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
+          : (polVal === 1
+              ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
+              : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）');
       }
     };
+    document.querySelectorAll('.cp-mode-btn').forEach(btn => {
+      btn.onclick = async () => {
+        const policy = Number(btn.dataset.cpol);
+        const curP = (state && state.power) || {};
+        const prevPol = Number((curP.chg_policy ?? curP.charge_policy) ?? ((curP.chg_suspend ?? curP.charge_suspend) ? 2 : 0));
+        applyCpModeDom(policy);
+        document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = true; });
+        try {
+          const r = await api('charge_policy', { policy });
+          if (r && r.ok !== false) {
+            if (state) {
+              if (!state.power) state.power = {};
+              state.power.chg_policy = policy;
+              state.power.charge_policy = policy;
+              state.power.chg_suspend = (policy === 2);
+              state.power.charge_suspend = (policy === 2);
+              if (policy === 2 && state.power.usb_online && !state.power.otg_out) {
+                state.power.charging = false;
+                state.power.mode = 'direct';
+                state.power.current_ma = 0;
+              }
+            }
+            chgPolOptimistic = policy;
+            chgPolOptimisticUntil = Date.now() + 2800;
+            updateHeader(state);
+            const liveEl = document.getElementById('sys-pwr-live');
+            if (liveEl && state && state.power) liveEl.textContent = fmtSysPowerLive(state.power);
+            toast(policy === 2 ? '已开启硬件旁路直供（停止电池充电）' : (policy === 1 ? '已启用 80% 充电保护' : '已切换至 100% 标准满充'));
+            setTimeout(() => pollStatus(false), 1800);
+          } else {
+            applyCpModeDom(prevPol);
+            toast((r && r.error) || '切换充电策略失败', true);
+          }
+        } catch (e) {
+          applyCpModeDom(prevPol);
+          if (!e || e.message !== 'AUTH') toast('切换充电策略失败', true);
+        } finally {
+          document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = false; });
+        }
+      };
+    });
 
     const brEl = document.getElementById('sc-br');
     brEl.oninput = () => { document.getElementById('sc-br-lbl').textContent = brEl.value + '%'; };
@@ -4363,9 +4439,15 @@
         st.power.rev_chg_mode = revChgOptimistic;
         st.power.reverse_charge_mode = revChgOptimistic;
       }
-      if (now < chgSuspOptimisticUntil && chgSuspOptimistic != null && st.power) {
-        st.power.chg_suspend = chgSuspOptimistic;
-        st.power.charge_suspend = chgSuspOptimistic;
+      if (now < chgPolOptimisticUntil && chgPolOptimistic != null && st.power) {
+        st.power.chg_policy = chgPolOptimistic;
+        st.power.charge_policy = chgPolOptimistic;
+        st.power.chg_suspend = (chgPolOptimistic === 2);
+        st.power.charge_suspend = (chgPolOptimistic === 2);
+        if (chgPolOptimistic === 2 && st.power.usb_online && !st.power.otg_out) {
+          st.power.charging = false;
+          st.power.mode = 'direct';
+        }
       }
       if (now < screenOptimisticUntil && screenOptimistic != null && st.system) {
         st.system.screen = Object.assign({}, st.system.screen || {}, screenOptimistic);
@@ -4405,6 +4487,11 @@
         renderActiveTab();
       } else if (curTab === 'home') {
         patchHomeLive(st);
+      } else if (curTab === 'sys') {
+        const pLive = document.getElementById('sys-pwr-live');
+        if (pLive) pLive.textContent = fmtSysPowerLive(st.power);
+        const pSoh = document.getElementById('sys-pwr-soh');
+        if (pSoh && st.power) pSoh.textContent = `${st.power.soh_pct ?? 100}% · ${st.power.cycle_count ?? 0} 次`;
       } else if (curTab === 'cell' && cellSub === 'nbr') {
         patchNbrLockBanner();
       } else if (curTab === 'hub' && hubSub === 'voice') {

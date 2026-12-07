@@ -205,6 +205,10 @@ typedef struct {
     int  bat_cap_mah;
     int  bat_health_pct;
     int  bat_cycles;
+    int  chg_policy;        /* 0=100% full, 1=80% care, 2=40-60% bypass */
+    uint32_t chg_pol_pend_until;
+    int      chg_pol_pend_val;
+    uint32_t chg_pol_cmd_ms;
     int  chg_suspend;
     int  temp_cpu, temp_mdm, temp_bat;
 
@@ -466,6 +470,7 @@ void state_act_oc_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
 void state_act_oc_select(u60_state_t *s, const char *node);
 void state_act_oc_test_delays(const u60_state_t *s);
 void state_act_chg_suspend_toggle(u60_state_t *s);
+void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);
 void state_act_data_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_airplane_toggle(u60_state_t *s, int enable, uint32_t now_ms);
