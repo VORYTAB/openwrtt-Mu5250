@@ -293,8 +293,16 @@ return view.extend({
 			unit_mb_s: document.getElementById('u60-scr-unit').value === '1',
 			pin: pinVal
 		};
-		return fs.exec('/usr/bin/u60-ctl', [ 'screen-set', JSON.stringify(req) ]).then(function() {
+		return fs.exec('/usr/bin/u60-ctl', [ 'screen-set', JSON.stringify(req) ]).then(function(res) {
+			var out = {};
+			try { out = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code !== 0 || !out.ok) {
+				toastInfo('保存屏幕设置失败：' + ((out && out.error) || (res && res.stderr && res.stderr.trim()) || '执行异常'), 'warning');
+				return;
+			}
 			toastInfo(silentMsg || '机身屏幕与锁屏设置已保存生效');
+		}).catch(function(err) {
+			toastInfo('保存屏幕设置失败：' + ((err && err.message) || err), 'warning');
 		});
 	},
 
@@ -1008,10 +1016,18 @@ return view.extend({
 
 	applyThemeIdx: function(idx, label) {
 		var self = this;
-		return fs.exec('/usr/bin/u60-ctl', [ 'screen-set', JSON.stringify({ theme: idx }) ]).then(function() {
+		return fs.exec('/usr/bin/u60-ctl', [ 'screen-set', JSON.stringify({ theme: idx }) ]).then(function(res) {
+			var out = {};
+			try { out = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code !== 0 || !out.ok) {
+				toastInfo('切换屏幕主题失败：' + ((out && out.error) || '执行异常'), 'warning');
+				return;
+			}
 			self._activeTheme = idx;
 			self.refreshGalleryDom();
 			toastInfo('已切换机身小屏幕主题为「' + label + '」');
+		}).catch(function(err) {
+			toastInfo('切换屏幕主题失败：' + ((err && err.message) || err), 'warning');
 		});
 	},
 

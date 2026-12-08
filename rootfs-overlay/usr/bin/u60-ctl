@@ -2013,8 +2013,9 @@ if (cmd == 'signaling') {
 	let cv = (p.cover_enabled != null) ? (p.cover_enabled ? 1 : 0) : ((m = match(cur, /cover=(\d+)/)) ? int(m[1], 10) : 1);
 	let un = (p.unit_mb_s != null) ? (p.unit_mb_s ? 1 : 0) : ((m = match(cur, /unit=(\d+)/)) ? int(m[1], 10) : 0);
 	let bp = (p.show_bat_pct != null) ? (p.show_bat_pct ? 1 : 0) : ((m = match(cur, /batpct=(\d+)/)) ? int(m[1], 10) : 1);
-	let cur_pin = (m = match(cur, /pin=(\d{4})/)) ? m[1] : '0000';
-	let pin = (p.pin != null && match(String(p.pin), /^\d{4}$/)) ? String(p.pin) : cur_pin;
+	let cur_pin = (m = match(cur, /pin=([0-9]{4})/)) ? m[1] : '0000';
+	let raw_pin = (p.pin != null) ? trim('' + p.pin) : '';
+	let pin = (p.pin != null && match(raw_pin, /^[0-9]{4}$/)) ? raw_pin : cur_pin;
 	if (br < 5) br = 5; if (br > 100) br = 100;
 	if (th < 0) th = 0; if (th > 15) th = 0;
 	fs.mkdir('/data/openwrt-custom/state');

@@ -71,7 +71,7 @@ import * as fs from 'fs';
 let st = json(fs.readfile('/tmp/u60-state.json') || '{}') || {};
 let lk = json(fs.readfile('${LOCK_JSON}') || '{}') || {};
 let b = ((st.modem && st.modem.carriers && st.modem.carriers[0] && st.modem.carriers[0].band) || (st.modem && st.modem.band) || '');
-let m = match(String(b), /([0-9]+)/);
+let m = match('' + b, /([0-9]+)/);
 print('CUR_BAND=' + (m ? m[1] : '0') + '\n');
 print('NR_LOCKED=' + (lk.nr_locked ? 1 : 0) + '\n');
 print('NR_PCI=' + int(lk.nr_pci || 0) + '\n');

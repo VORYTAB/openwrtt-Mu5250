@@ -197,7 +197,7 @@ function runLpa(args_cmd, limit, trust, extra_env, track_action) {
 	while ((ln = handle.read('line'))) {
 		let row = parse(ln);
 		if (row.type == 'progress' && track_action && row.payload?.message) {
-			let step_lbl = PROGRESS_ZH[row.payload.message] || row.payload.message;
+			let step_lbl = PROGRESS_ZH[row.payload.message] || '正在处理 eUICC 任务…';
 			saveJob('running', track_action, '', step_lbl);
 		} else if (row.type == 'lpa' && type(row.payload) == 'object') {
 			result = row.payload;
@@ -361,7 +361,7 @@ function setNickname(input) {
 	if (!ready()) return { ok: false, error: 'backend_missing' };
 	let iccid = trim('' + (input.iccid || ''));
 	let nick = trim('' + (input.nickname ?? ''));
-	if (!match(iccid, /^[0-9]{18,22}$/) || length(nick) > 64 || match(nick, /[\x00-\x1f]/))
+	if (!match(iccid, /^[0-9]{18,22}$/) || length(nick) > 64 || match(nick, /[[:cntrl:]]/))
 		return { ok: false, error: 'invalid_input' };
 	let phase = getJob().phase;
 	if (phase == 'running' || phase == 'queued')
@@ -385,7 +385,7 @@ function queue(action, input) {
 		act_code = normalizeActivation(input.activation_code);
 		if (!match(act_code, /^LPA:1\$[A-Za-z0-9.:-]{1,253}\$[A-Za-z0-9._-]{0,128}(\$[A-Za-z0-9.:_-]{0,128}){0,3}$/))
 			return { ok: false, error: 'invalid_input' };
-		if (length(confirm_code) > 64 || match(confirm_code, /[\x00-\x1f]/))
+		if (length(confirm_code) > 64 || match(confirm_code, /[[:cntrl:]]/))
 			return { ok: false, error: 'invalid_input' };
 		if (length(imei) > 0 && !match(imei, /^[0-9]{14,16}$/))
 			return { ok: false, error: 'invalid_imei' };
@@ -492,7 +492,7 @@ function worker() {
 		return;
 	}
 
-	saveJob(result.ok ? 'done' : 'error', action, result.error || '', '');
+	saveJob(result.ok ? 'done' : 'error', action, result.error || '', result.ok ? '' : getJob().step);
 }
 
 if (ARGV[0] == 'list') {
