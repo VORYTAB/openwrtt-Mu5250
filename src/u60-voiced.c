@@ -47,6 +47,7 @@
 #endif
 
 #define VOICE_CFG_PATH    "/data/openwrt-custom/state/voice.json"
+#define VOICE_PREFER_DATA_V2 "/data/openwrt-custom/state/.voice-prefer-data-v2"
 #define VOICE_HIST_PATH   "/data/openwrt-custom/state/voice-history.json"
 #define VM_DIR_PATH       "/data/openwrt-custom/state/voicemail"
 #define VM_INDEX_PATH     "/data/openwrt-custom/state/voicemail/index.json"
@@ -817,7 +818,7 @@ static void save_config_locked(void) {
 
 static void load_config(void) {
     g_cfg.enabled = true;
-    g_cfg.prefer_data = false;
+    g_cfg.prefer_data = true;
     g_cfg.sip_enabled = true;
     g_cfg.sip_port = 5060;
     g_cfg.rtp_port = 16384;
@@ -832,6 +833,7 @@ static void load_config(void) {
     g_cfg.vm_max_sec = 60;
     g_cfg.vm_carrier_num[0] = '\0';
 
+    bool need_save = false;
     FILE *fp = fopen(VOICE_CFG_PATH, "r");
     if (fp) {
         char buf[3072] = {0};
@@ -854,6 +856,13 @@ static void load_config(void) {
         jget_int(buf, "vm_max_sec", &g_cfg.vm_max_sec);
         jget_str(buf, "vm_carrier_num", g_cfg.vm_carrier_num, sizeof(g_cfg.vm_carrier_num));
     }
+    if (access(VOICE_PREFER_DATA_V2, F_OK) != 0) {
+        g_cfg.prefer_data = true;
+        mkdir("/data/openwrt-custom/state", 0755);
+        FILE *mf = fopen(VOICE_PREFER_DATA_V2, "w");
+        if (mf) fclose(mf);
+        need_save = true;
+    }
     if (g_cfg.sip_port < 1024 || g_cfg.sip_port > 65530) g_cfg.sip_port = 5060;
     if (g_cfg.rtp_port < 1024 || g_cfg.rtp_port > 65530) g_cfg.rtp_port = 16384;
     if (g_cfg.volume < 5) g_cfg.volume = 5;
@@ -866,8 +875,10 @@ static void load_config(void) {
     if (g_cfg.sip_user[0] == '\0') snprintf(g_cfg.sip_user, sizeof(g_cfg.sip_user), "1001");
     if (g_cfg.sip_pass[0] == '\0') {
         gen_random_alnum(g_cfg.sip_pass, 11);
-        save_config_locked();
+        need_save = true;
     }
+    if (need_save)
+        save_config_locked();
 }
 
 static void load_history(void) {
@@ -4649,8 +4660,11 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
 
         if (vol_changed && new_en)
             dsp_sync_volume();
-        if (new_en && prev_en && prev_data != new_data)
+        if (new_en && prev_en && prev_data != new_data) {
             qmi_nas_set_usage_pref(!new_data);
+            int rc = system("/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag set-voice-nv 1 >/dev/null 2>&1 &");
+            (void)rc;
+        }
         if (new_en != prev_en)
             apply_voice_master_state(new_en);
 

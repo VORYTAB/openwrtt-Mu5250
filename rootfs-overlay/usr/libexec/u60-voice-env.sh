@@ -195,10 +195,10 @@ start_hal() {
 		sleep 1
 	fi
 
-	# 5. Ensure modem NV 5280 (voice call type), Thin_UI=0, sms_only=0, ue_usage_setting=0 & IMS VoNR/VoLTE Sub0 config
+	# 5. Ensure modem NV 5280 (voice call type), Thin_UI=0, sms_only=0, ue_usage_setting (default 1=DATA_CENTRIC) & IMS VoNR/VoLTE Sub0 config
 	nv_out="$($QMI_DIAG set-voice-nv 1 2>/dev/null || :)"
 	case "$nv_out" in
-		*'"changed":true'*)
+		*'"reboot_mpss":true'*)
 			modem_graceful_reload
 			;;
 		*)
@@ -228,7 +228,7 @@ stop_hal() {
 	# Restore pure data-centric / IoT-SIM friendly sms_only=1, ue_usage_setting=1 & Sub0 IMS SMS-only config if changed
 	nv_out="$($QMI_DIAG set-voice-nv 0 2>/dev/null || :)"
 	case "$nv_out" in
-		*'"changed":true'*)
+		*'"reboot_mpss":true'*)
 			modem_graceful_reload
 			;;
 	esac

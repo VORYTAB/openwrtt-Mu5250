@@ -68,25 +68,33 @@ optimize_modem_once() {
 		fi
 	fi
 
-	# 2. Shorten SDX75 4G->5G background IRAT search timer from 300s (300000ms) -> 30s (30000ms)
+	# 2. Restore factory SDX75 background IRAT search timer (300000ms = e0930400) if previously shortened to 30s (30750000),
+	#    preventing 30s periodic inter-RAT measurement gaps / signal drops during multi-gNB 5G 2CC/3CC carrier aggregation.
 	DIAG_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
 	if [ -x "$DIAG_LOADER" ] && [ -x /usr/libexec/u60-qmi-diag ]; then
 		rm -f /tmp/run/_irat_cur.bin
 		"$DIAG_LOADER" --library-path /proc/1/root/usr/lib:/proc/1/root/lib \
 			/usr/libexec/u60-qmi-diag efs-get /nv/item_files/modem/nas/irat_search_timer /tmp/run/_irat_cur.bin >/dev/null 2>&1 || :
 		if [ -s /tmp/run/_irat_cur.bin ]; then
-			if [ ! -s /data/openwrt-custom/state/efs-backup/irat_search_timer.orig ]; then
-				cp -f /tmp/run/_irat_cur.bin /data/openwrt-custom/state/efs-backup/irat_search_timer.orig 2>/dev/null || :
-			fi
 			cur_hex="$(hexdump -ve '1/1 "%02x"' /tmp/run/_irat_cur.bin 2>/dev/null || :)"
-			# 30000 ms in uint32 LE = 30 75 00 00
-			if [ -n "$cur_hex" ] && [ "$cur_hex" != "30750000" ]; then
-				printf '\x30\x75\x00\x00' > /tmp/run/_irat_30s.bin
+			orig_bin="/data/openwrt-custom/state/efs-backup/irat_search_timer.orig"
+			orig_hex=""
+			if [ -s "$orig_bin" ]; then
+				orig_hex="$(hexdump -ve '1/1 "%02x"' "$orig_bin" 2>/dev/null || :)"
+			fi
+			if [ -n "$orig_hex" ] && [ "$orig_hex" != "30750000" ] && [ "$cur_hex" != "$orig_hex" ]; then
 				if "$DIAG_LOADER" --library-path /proc/1/root/usr/lib:/proc/1/root/lib \
-					/usr/libexec/u60-qmi-diag efs-put /nv/item_files/modem/nas/irat_search_timer /tmp/run/_irat_30s.bin >/dev/null 2>&1; then
-					log "Optimized EFS irat_search_timer ($cur_hex -> 30750000 / 30s)"
+					/usr/libexec/u60-qmi-diag efs-put /nv/item_files/modem/nas/irat_search_timer "$orig_bin" >/dev/null 2>&1; then
+					log "Restored factory EFS irat_search_timer ($cur_hex -> $orig_hex)"
 				fi
-				rm -f /tmp/run/_irat_30s.bin
+			elif [ "$cur_hex" = "30750000" ]; then
+				# 300000 ms in uint32 LE = e0 93 04 00
+				printf '\xe0\x93\x04\x00' > /tmp/run/_irat_300s.bin
+				if "$DIAG_LOADER" --library-path /proc/1/root/usr/lib:/proc/1/root/lib \
+					/usr/libexec/u60-qmi-diag efs-put /nv/item_files/modem/nas/irat_search_timer /tmp/run/_irat_300s.bin >/dev/null 2>&1; then
+					log "Restored factory EFS irat_search_timer (30750000 -> e0930400 / 300s)"
+				fi
+				rm -f /tmp/run/_irat_300s.bin
 			fi
 		fi
 		rm -f /tmp/run/_irat_cur.bin

@@ -736,7 +736,12 @@ static int cmd_ca_info(bool dump_raw) {
                 printf("{\"rat\":\"5gnr\",\"band\":\"n%u\",\"arfcn\":%u,\"pci\":%u,"
                        "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u,\"rsrp\":",
                        band, arfcn, pci, bw_mhz, state, ul_cfg);
-                print_json_opt_tenth(sig_present ? rsrp10 : 0, -1400, -250, false);
+                if (sig_present)
+                    print_json_opt_tenth(rsrp10, -1400, -250, false);
+                else if (rsrp10 == -1400)
+                    printf("-140.0");
+                else
+                    printf("null");
                 printf(",\"rsrq\":");
                 print_json_opt_tenth(sig_present ? rsrq10 : 0, -430, -10, false);
                 printf(",\"sinr\":");
@@ -799,7 +804,12 @@ static int cmd_ca_info(bool dump_raw) {
                 printf("{\"rat\":\"lte\",\"band\":\"B%u\",\"arfcn\":%u,\"pci\":%u,"
                        "\"bandwidth_mhz\":%d,\"state\":%u,\"ul\":%u,\"rsrp\":",
                        band, earfcn, pci, bw_mhz, state, ul_cfg);
-                print_json_opt_tenth(sig_present ? rsrp10 : 0, -1400, -250, false);
+                if (sig_present)
+                    print_json_opt_tenth(rsrp10, -1400, -250, false);
+                else if (rsrp10 == -1400)
+                    printf("-140.0");
+                else
+                    printf("null");
                 printf(",\"rsrq\":");
                 print_json_opt_tenth(sig_present ? rsrq10 : 0, -430, -10, false);
                 printf(",\"sinr\":");
@@ -1906,13 +1916,29 @@ static int cmd_voice_nv(bool do_set, bool voice_enable) {
     if (do_set) {
         mkdir("/data/openwrt-custom/state", 0755);
         mkdir("/data/openwrt-custom/state/ims_bak", 0755);
+        bool prefer_data = true;
+        if (access("/data/openwrt-custom/state/.voice-prefer-data-v2", F_OK) == 0) {
+            FILE *vfp = fopen("/data/openwrt-custom/state/voice.json", "r");
+            if (vfp) {
+                char vbuf[3072] = {0};
+                size_t vn = fread(vbuf, 1, sizeof(vbuf) - 1, vfp);
+                vbuf[vn] = '\0';
+                fclose(vfp);
+                const char *pk = strstr(vbuf, "\"prefer_data\"");
+                if (pk) {
+                    pk += strlen("\"prefer_data\"");
+                    while (*pk == ' ' || *pk == '\t' || *pk == '\r' || *pk == '\n' || *pk == ':') pk++;
+                    if (strncmp(pk, "false", 5) == 0) prefer_data = false;
+                }
+            }
+        }
         uint8_t want_sms   = voice_enable ? 0x00 : 0x01;
-        uint8_t want_usage = voice_enable ? 0x00 : 0x01; /* 0 = VOICE_CENTRIC, 1 = DATA_CENTRIC */
+        uint8_t want_usage = voice_enable ? (prefer_data ? 0x01 : 0x00) : 0x01; /* 0 = VOICE_CENTRIC, 1 = DATA_CENTRIC */
         uint8_t want_thin  = voice_enable ? 0x00 : 0x01; /* 0 = Full Voice UE, 1 = Thin-UI Data Modem */
-        if (s0 != (int)want_sms)   { changed = true; if (!efs_write_1b_item(pSend, client_id, k_sms_paths[0], want_sms)) ok = false; }
-        if (s1 != (int)want_sms)   { changed = true; if (!efs_write_1b_item(pSend, client_id, k_sms_paths[1], want_sms)) ok = false; }
-        if (u0 != (int)want_usage) { changed = true; if (!efs_write_1b_item(pSend, client_id, k_usage_paths[0], want_usage)) ok = false; }
-        if (u1 != (int)want_usage) { changed = true; if (!efs_write_1b_item(pSend, client_id, k_usage_paths[1], want_usage)) ok = false; }
+        if (s0 != (int)want_sms)   { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_sms_paths[0], want_sms)) ok = false; }
+        if (s1 != (int)want_sms)   { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_sms_paths[1], want_sms)) ok = false; }
+        if (u0 != (int)want_usage) { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_usage_paths[0], want_usage)) ok = false; }
+        if (u1 != (int)want_usage) { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_usage_paths[1], want_usage)) ok = false; }
         if (t0 >= 0 && t0 != (int)want_thin) { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_thin_ui_paths[0], want_thin)) ok = false; }
         if (t1 >= 0 && t1 != (int)want_thin) { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_thin_ui_paths[1], want_thin)) ok = false; }
         if (tsr >= 0 && tsr != (int)want_thin) { changed = true; reboot_mpss = true; if (!efs_write_1b_item(pSend, client_id, k_thinui_setup_path, want_thin)) ok = false; }
@@ -2070,7 +2096,7 @@ static int cmd_voice_nv(bool do_set, bool voice_enable) {
            "\"changed\":%s,\"reboot_mpss\":%s,"
            "\"sms_only\":%d,\"sms_only_sub1\":%d,\"ue_usage\":%d,\"ue_usage_sub1\":%d}\n",
            ok ? "true" : "false",
-           (s0 == 0 && u0 == 0 && t0 == 0 && tsr <= 0 && cm_voice_ok && ims_vonr) ? "true" : "false",
+           (s0 == 0 && (u0 == 0 || u0 == 1) && t0 == 0 && tsr <= 0 && cm_voice_ok && ims_vonr) ? "true" : "false",
            ims_vonr ? "true" : "false",
            cm_voice_ok ? "true" : "false",
            (unsigned long long)nv5280,

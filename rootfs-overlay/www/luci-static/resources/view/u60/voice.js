@@ -1913,7 +1913,7 @@ return view.extend({
 		}
 		var prefDataBox = document.getElementById('u60-vc-prefer-data');
 		if (prefDataBox && !prefDataBox.disabled) {
-			prefDataBox.checked = !!v.prefer_data;
+			prefDataBox.checked = (v.prefer_data !== false);
 		}
 
 		var appEl = document.getElementById('u60-voice-app');
@@ -2743,7 +2743,7 @@ return view.extend({
 							E('input', {
 								'id': 'u60-vc-prefer-data',
 								'type': 'checkbox',
-								'checked': v.prefer_data ? '' : null,
+								'checked': (v.prefer_data !== false) ? '' : null,
 								'change': function(ev) {
 									var box = ev.target;
 									var cfg = { prefer_data: box.checked };

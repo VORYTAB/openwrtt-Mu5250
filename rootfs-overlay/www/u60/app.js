@@ -1005,7 +1005,7 @@
     if (val === null || val === undefined || val === '' || val === '-') return '-';
     const n = Number(val);
     if (!Number.isFinite(n)) return '-';
-    if (metric === 'rsrp' && (n === 0 || n <= -140)) return '-';
+    if (metric === 'rsrp' && (n === 0 || n < -140)) return '-';
     if (metric === 'rsrq' && (n === 0 || n <= -43)) return '-';
     if (metric === 'sinr' && n <= -23) return '-';
     if (metric === 'rssi' && (n === 0 || n <= -120)) return '-';

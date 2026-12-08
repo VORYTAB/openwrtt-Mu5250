@@ -16,12 +16,17 @@ G1="/sys/kernel/config/usb_gadget/g1"
 SYMLINK_F1="$G1/configs/c.1/f1"
 
 # Keep DWC3 & eUSB2 PHY runtime PM in native 'auto' mode so Qualcomm dwc3-msm's
-# LPM <-> usb_role_switch(device) state machine never races on fast unplug/replug.
+# LPM <-> usb_role_switch(device) state machine never races on fast unplug/replug,
+# and ensure DWC3 wrapper advertises USB 3.2 Gen 2 SuperSpeedPlus (4.2 Gbps NCM/RNDIS).
 for pm in /sys/devices/platform/soc/a600000.ssusb/power/control \
           /sys/devices/platform/soc/a600000.ssusb/a600000.dwc3/power/control \
           /sys/devices/platform/soc/ff4000.hsphy/power/control; do
 	[ -f "$pm" ] && echo auto > "$pm" 2>/dev/null || :
 done
+if [ -w /sys/devices/platform/soc/a600000.ssusb/speed ] && \
+   [ "$(cat /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :)" != "super-speed-plus" ]; then
+	echo super-speed-plus > /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :
+fi
 
 quiesce_usb_netdevs() {
 	_dyn_ifs=""
@@ -195,6 +200,8 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 					flock -n 9 || exit 0
 					echo "$$" > "$USB_LOCK"
 					trap 'rm -f "$USB_LOCK"' EXIT INT TERM
+					echo super-speed-plus > "$G1/max_speed" 2>/dev/null || :
+					echo 0x0210 > "$G1/bcdUSB" 2>/dev/null || :
 					echo "$udcname" > "$G1/UDC" 2>/dev/null || :
 					rm -f "$USB_LOCK"
 				fi
@@ -209,6 +216,8 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 				flock -n 9 || exit 0
 				echo "$$" > "$USB_LOCK"
 				trap 'rm -f "$USB_LOCK"' EXIT INT TERM
+				echo super-speed-plus > "$G1/max_speed" 2>/dev/null || :
+				echo 0x0210 > "$G1/bcdUSB" 2>/dev/null || :
 				echo "$udcname" > "$G1/UDC" 2>/dev/null || :
 				rm -f "$USB_LOCK"
 			fi
@@ -273,13 +282,16 @@ if [ "$udc_setting" = "a600000.dwc3" ] && [ "$usb_role" = "host" ]; then
 	exit 0
 fi
 
-# Skip redundant UDC detach/re-attach if the exact requested function & PID are already bound
+# Skip redundant UDC detach/re-attach if the exact requested function, PID & SuperSpeedPlus caps are already bound
 if [ "${FORCE_REBIND:-0}" != "1" ] && [ -n "$udc_setting" ] && [ -L "$SYMLINK_F1" ]; then
 	cur_f1="$(readlink "$SYMLINK_F1" 2>/dev/null || :)"
 	cur_pid="$(tr 'A-F' 'a-f' < "$G1/idProduct" 2>/dev/null || :)"
 	cur_bcd="$(tr 'A-F' 'a-f' < "$G1/bcdDevice" 2>/dev/null || :)"
+	cur_spd="$(cat "$G1/max_speed" 2>/dev/null || :)"
+	cur_usb="$(tr 'A-F' 'a-f' < "$G1/bcdUSB" 2>/dev/null || :)"
 	want_pid_lc="$(printf '%s' "$pid" | tr 'A-F' 'a-f')"
-	if [ "$cur_pid" = "$want_pid_lc" ] && [ "$cur_bcd" = "0x0519" ]; then
+	if [ "$cur_pid" = "$want_pid_lc" ] && [ "$cur_bcd" = "0x0519" ] && \
+	   [ "$cur_spd" = "super-speed-plus" ] && [ "$cur_usb" = "0x0210" ]; then
 		case "$fuctions" in
 			rndis) case "$cur_f1" in *rndis.rndis*) enslave_usb_netdevs; exit 0 ;; esac ;;
 			ecm)   case "$cur_f1" in *ecm.ecm*)     enslave_usb_netdevs; exit 0 ;; esac ;;
@@ -301,7 +313,13 @@ cd "$G1" || exit 1
 # Quiesce & detach USB gadget netdevs from br-lan BEFORE unbinding UDC
 quiesce_usb_netdevs
 echo "" > UDC 2>/dev/null || :
-ucode -e 'sleep(150)' 2>/dev/null || sleep 1
+if [ -n "$udc_setting" ]; then
+	# Wait >=650ms after unbinding an active UDC so host xHCI SuperSpeed ports complete SS.Inactive
+	# teardown and train at USB 3.x (4.2 Gbps) instead of falling back to USB 2.0 companion port (480 Mbps).
+	ucode -e 'sleep(650)' 2>/dev/null || sleep 1
+else
+	ucode -e 'sleep(150)' 2>/dev/null || sleep 1
+fi
 
 rm -f os_desc/c* configs/c*/f* 2>/dev/null || :
 rmdir configs/c.2/strings/* configs/c.3/strings/* 2>/dev/null || :
@@ -315,6 +333,8 @@ if [ -n "$serial_num" ]; then
 	echo "$serial_num" > strings/0x409/serialnumber 2>/dev/null || :
 fi
 
+echo super-speed-plus > max_speed 2>/dev/null || :
+echo 0x0210 > bcdUSB 2>/dev/null || :
 echo "$vid" > idVendor 2>/dev/null || :
 echo "$pid" > idProduct 2>/dev/null || :
 echo 0x0519 > bcdDevice 2>/dev/null || :

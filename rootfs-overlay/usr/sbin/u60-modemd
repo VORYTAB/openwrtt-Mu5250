@@ -308,6 +308,7 @@ function decode_sms_pdu_summary(hex_str) {
 let prev_rx = null, prev_tx = null, prev_net_ms = 0;
 let prev_cpu_total = 0, prev_cpu_idle = 0;
 let prev_iccid = null;
+let g_sim_ef_ticks = 0;
 let prev_sim_session = null;
 let prev_current_sim = null;
 let sim_session = 'unknown';
@@ -339,6 +340,9 @@ let cached_slow = {
 let g_traf_mem = null;
 let g_last_traf_save = 0;
 let g_scc_sig_cache = {};
+let g_unreg_strikes = 0;
+let g_ca_fail_strikes = 0;
+let g_last_op_plmn_key = '';
 
 function round1(v) {
 	return int(v * 10.0 + (v >= 0 ? 0.5 : -0.5)) / 10.0;
@@ -363,13 +367,32 @@ function load_fresh_qsh_cells(now_ms) {
 
 function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sinr, base_rssi, qsh_cells, now_ms) {
 	if (!scc) return;
-	let key = `${scc.rat || ''}:${scc.arfcn || 0}:${scc.pci || 0}`;
-	let real_rp = (scc.rsrp != null);
-	let real_rq = (scc.rsrq != null);
-	let real_sn = (scc.sinr != null);
-	let real_ri = (scc.rssi != null);
+	let st = int(scc.state ?? 0);
+	let real_rp = (scc.rsrp != null && +scc.rsrp > -140);
+	let real_rq = (scc.rsrq != null && +scc.rsrq > -43);
+	let real_sn = (scc.sinr != null && +scc.sinr > -23);
+	let real_ri = (scc.rssi != null && +scc.rssi > -120);
 
-	// Tier 2: Fuse live QSH Diag neighbor/SCell measurements when fresh (<= 15s)
+	// Match Stock B31 zte_topsw_nwinfo (0x1e6a4..0x1e79c):
+	// When an SCell is RRC-configured but MAC-CE deactivated / dormant (state != 2),
+	// MPSS turns off active SCell CSI/RF tracking and reports sentinel -140.0 dBm.
+	// Never fabricate PCC-relative RSRP or replay stale active cache on dormant SCells.
+	if (st != 2) {
+		if (!real_rp) scc.rsrp = -140;
+		if (!real_rq) scc.rsrq = null;
+		if (!real_sn) scc.sinr = null;
+		if (!real_ri) scc.rssi = null;
+		return;
+	}
+
+	if (!real_rp) scc.rsrp = null;
+	if (!real_rq) scc.rsrq = null;
+	if (!real_sn) scc.sinr = null;
+	if (!real_ri) scc.rssi = null;
+
+	let key = `${scc.rat || ''}:${scc.arfcn || 0}:${scc.pci || 0}`;
+
+	// Tier 2 (state == 2 active SCell): Fuse live QSH Diag measurements when fresh (<= 15s)
 	if (qsh_cells && (!real_rp || !real_rq || !real_sn) && scc.arfcn > 0) {
 		let matched = null;
 		for (let nc in qsh_cells) {
@@ -383,13 +406,13 @@ function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sin
 			}
 		}
 		if (matched) {
-			if (!real_rp && matched.rsrp != null) { scc.rsrp = +matched.rsrp; real_rp = true; }
-			if (!real_rq && matched.rsrq != null) { scc.rsrq = +matched.rsrq; real_rq = true; }
-			if (!real_sn && matched.sinr != null) { scc.sinr = +matched.sinr; real_sn = true; }
+			if (!real_rp && matched.rsrp != null && +matched.rsrp > -140) { scc.rsrp = +matched.rsrp; real_rp = true; }
+			if (!real_rq && matched.rsrq != null && +matched.rsrq > -43)  { scc.rsrq = +matched.rsrq; real_rq = true; }
+			if (!real_sn && matched.sinr != null && +matched.sinr > -23)  { scc.sinr = +matched.sinr; real_sn = true; }
 		}
 	}
 
-	// Update or consult Tier 3 cache (recent active-SCell L1 measurements within 60s)
+	// Tier 3 (state == 2 active SCell): Short 10s L1 settling cache across back-to-back active polls
 	if (real_rp || real_rq || real_sn || real_ri) {
 		let prev = g_scc_sig_cache[key] || {};
 		g_scc_sig_cache[key] = {
@@ -401,7 +424,7 @@ function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sin
 		};
 	} else {
 		let prev = g_scc_sig_cache[key];
-		if (prev && prev.ts > 0 && (now_ms - prev.ts) <= 60000) {
+		if (prev && prev.ts > 0 && (now_ms - prev.ts) <= 10000) {
 			if (scc.rsrp == null && prev.rsrp != null) { scc.rsrp = prev.rsrp; real_rp = true; }
 			if (scc.rsrq == null && prev.rsrq != null) { scc.rsrq = prev.rsrq; real_rq = true; }
 			if (scc.sinr == null && prev.sinr != null) { scc.sinr = prev.sinr; real_sn = true; }
@@ -409,7 +432,7 @@ function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sin
 		}
 	}
 
-	// Tier 4: Stock ZTE zte_topsw_nwinfo (0x1e72c..0x1e798) PCC-relative derivation when SCell is idle (state >= 1)
+	// Tier 4 (state == 2 active SCell with rsrp10 == 0 && rssi10 == 0 on initial activation tick, 0x1e6a4)
 	if (scc.rsrp == null && base_rsrp != null)
 		scc.rsrp = round1(clamp_num(base_rsrp - (scc_idx + 1.0), -139.0, -44.0));
 	if (scc.rsrq == null && base_rsrq != null)
@@ -484,23 +507,28 @@ function read_uim_imsi() {
 	return '';
 }
 
-function read_uim_iccid() {
-	let b = read_sim_ef('iccid');
-	if (length(b) >= 9) {
-		let dec = decode_iccid_bcd(b);
-		if (length(dec) >= 15)
-			return { state: 'ready', iccid: dec };
-	}
+function read_uim_iccid(prev_id, skip_ef) {
 	let is_int = (active_sim_slot_name() == 'internal');
 	let c_st   = is_int ? int_card_state : ext_card_state;
 	let a_rdy  = is_int ? int_sim_ready  : ext_sim_ready;
 	if (c_st == 0 || c_st == 2)
-		return { state: 'absent', iccid: '' };
-	if (c_st == 1 && a_rdy) {
-		let imsi_fb = read_uim_imsi();
-		return { state: 'ready', iccid: imsi_fb ? ('IMSI-' + imsi_fb) : (is_int ? 'SIM-INT-READY' : 'SIM-READY') };
+		return { state: 'absent', iccid: '', real: false };
+	if (skip_ef && c_st == 1 && a_rdy && prev_id)
+		return { state: 'ready', iccid: prev_id, real: true };
+	let b = read_sim_ef('iccid');
+	if (length(b) >= 9) {
+		let dec = decode_iccid_bcd(b);
+		if (length(dec) >= 15)
+			return { state: 'ready', iccid: dec, real: true };
 	}
-	return { state: 'initializing', iccid: '' };
+	if (c_st == 1 && a_rdy) {
+		// Preserve known ICCID on transient QMI UIM EF read timeout during multi-carrier RRC reconfiguration
+		if (prev_id && prev_id != '')
+			return { state: 'ready', iccid: prev_id, real: false };
+		let imsi_fb = read_uim_imsi();
+		return { state: 'ready', iccid: imsi_fb ? ('IMSI-' + imsi_fb) : (is_int ? 'SIM-INT-READY' : 'SIM-READY'), real: false };
+	}
+	return { state: 'initializing', iccid: '', real: false };
 }
 
 function read_uim_spn() {
@@ -603,7 +631,9 @@ function poll_sim_hotswap() {
 		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
 	}
 
-	let u = (sim_session == 'none') ? { state: 'absent', iccid: '' } : read_uim_iccid();
+	let prev_is_fb = (prev_iccid == 'SIM-READY' || prev_iccid == 'SIM-INT-READY' || substr(prev_iccid || '', 0, 5) == 'IMSI-');
+	let skip_ef = (!changed && prev_iccid && !prev_is_fb && !fs.access('/tmp/.u60-force-slow') && ((++g_sim_ef_ticks % 8) != 0));
+	let u = (sim_session == 'none') ? { state: 'absent', iccid: '', real: false } : read_uim_iccid(changed ? '' : prev_iccid, skip_ef);
 	if (u.state != 'ready') {
 		let was_ready = (prev_iccid != null && prev_iccid != '');
 		clear_sim_session_cache(u.state);
@@ -622,6 +652,8 @@ function poll_sim_hotswap() {
 		cached_modem.signal_bars = 0;
 		cached_modem.carriers = [];
 		g_scc_sig_cache = {};
+		g_unreg_strikes = 0;
+		g_last_op_plmn_key = '';
 		if (u.state == 'absent') {
 			cached_modem.rsrp = null;
 			cached_modem.rsrq = null;
@@ -641,12 +673,24 @@ function poll_sim_hotswap() {
 
 	// SIM is ready with valid ICCID
 	let cur_iccid = u.iccid;
-	let swapped = changed || (prev_iccid != null && cur_iccid != prev_iccid);
+	let same_card_upgrade = false;
+	if (!changed && prev_is_fb && u.real && cur_iccid != prev_iccid) {
+		if (prev_iccid == 'SIM-READY' || prev_iccid == 'SIM-INT-READY') {
+			same_card_upgrade = true;
+		} else if (substr(prev_iccid, 0, 5) == 'IMSI-') {
+			let cur_imsi = read_uim_imsi();
+			if (cur_imsi == '' || cur_imsi == substr(prev_iccid, 5))
+				same_card_upgrade = true;
+		}
+	}
+	let swapped = changed || (prev_iccid != null && cur_iccid != prev_iccid && !same_card_upgrade);
 	cached_slow.sim_state = 'ready';
 	cached_slow.iccid = cur_iccid;
 
 	if (swapped) {
 		// Hot-swap or Dual-SIM switch detected
+		g_unreg_strikes = 0;
+		g_last_op_plmn_key = '';
 		if (last_valid_diag_ts != '')
 			invalidated_diag_ts = last_valid_diag_ts;
 		cached_slow.qci = 0;
@@ -814,6 +858,8 @@ function poll_modem_medium() {
 		cached_modem.signal_bars = 0;
 		cached_modem.carriers = [];
 		g_scc_sig_cache = {};
+		g_unreg_strikes = 0;
+		g_last_op_plmn_key = '';
 		return;
 	}
 	if (cached_slow.sim_state != 'ready')
@@ -824,13 +870,38 @@ function poll_modem_medium() {
 	let rfb = sh('qmicli -d qrtr://3 --nas-get-rf-band-info');
 
 	let m;
-	let reg = (index(srv, "Registration state: 'registered'") >= 0);
+	let srv_valid = (index(srv, 'Registration state:') >= 0);
+	let raw_reg = (index(srv, "Registration state: 'registered'") >= 0);
+	let reg_denied = (index(srv, "Registration state: 'registration-denied'") >= 0);
+	let reg = raw_reg;
 	let roam = (index(srv, "Roaming status: 'on'") >= 0);
 	let mcc = (m = match(srv, /MCC:\s*'(\d+)'/)) ? m[1] : '';
 	let mnc = (m = match(srv, /MNC:\s*'(\d+)'/)) ? m[1] : '';
 	let desc = (m = match(srv, /Description:\s*'([^']*)'/)) ? m[1] : '';
 	let has_5g = (index(srv, "'5gnr'") >= 0) || (index(sig, '5G:') >= 0);
 	let has_lte = (index(srv, "'lte'") >= 0) || (index(sig, 'LTE:') >= 0);
+	let holding_grace = false;
+
+	if (raw_reg) {
+		g_unreg_strikes = 0;
+	} else if (cached_modem.registered && !reg_denied) {
+		// Debounce transient QMI_CTL CID timeouts or 100-300ms inter-gNB RRC handover / reestablishment states
+		g_unreg_strikes++;
+		let max_grace = (!srv_valid || read_live_5g_env().ready) ? 4 : 3;
+		if (g_unreg_strikes <= max_grace) {
+			reg = true;
+			holding_grace = true;
+			if (!srv_valid) roam = !!cached_modem.roaming;
+			if (mcc == '') mcc = cached_modem.mcc || '';
+			if (mnc == '') mnc = cached_modem.mnc || '';
+			if (!has_5g && !has_lte) {
+				has_5g = (index(cached_modem.rat || '', '5G') >= 0);
+				has_lte = (cached_modem.rat == '4G' || cached_modem.rat == '5G NSA');
+			}
+		}
+	} else {
+		g_unreg_strikes = 0;
+	}
 
 	// Parse carriers from --nas-get-rf-band-info
 	let carriers = [];
@@ -881,7 +952,8 @@ function poll_modem_medium() {
 		if ((m = match(sl_raw, /RSSI:\s*'(-?[0-9.]+)/))) lte_rssi = +m[1];
 	}
 	let target_sig = (s5_raw != '') ? s5_raw : ((sl_raw != '') ? sl_raw : sig);
-	if ((m = match(target_sig, /RSRP:\s*'(-?[0-9.]+)/))) rsrp = +m[1];
+	let got_target_sig = false;
+	if ((m = match(target_sig, /RSRP:\s*'(-?[0-9.]+)/))) { rsrp = +m[1]; got_target_sig = true; }
 	if ((m = match(target_sig, /RSRQ:\s*'(-?[0-9.]+)/))) rsrq = +m[1];
 	if ((m = match(target_sig, /SNR:\s*'(-?[0-9.]+)/)))  sinr = +m[1];
 	if ((m = match(target_sig, /RSSI:\s*'(-?[0-9.]+)/))) rssi = +m[1];
@@ -932,6 +1004,27 @@ function poll_modem_medium() {
 		if (lte_rssi != null) rssi = lte_rssi;
 	}
 
+	// Preserve previous valid RF metrics / cell identity / carrier list if a single qmicli call timed out under handover load
+	let got_any_sig = got_target_sig || (nr_rsrp != null) || (lte_rsrp != null);
+	if (reg && cached_modem.registered) {
+		if ((!got_any_sig || rsrp <= -140) && cached_modem.rsrp != null && cached_modem.rsrp > -140) {
+			rsrp = cached_modem.rsrp;
+			if (cached_modem.rsrq != null) rsrq = cached_modem.rsrq;
+			if (cached_modem.sinr != null) sinr = cached_modem.sinr;
+			if (cached_modem.rssi != null) rssi = cached_modem.rssi;
+		}
+		if (pci < 0 && cached_modem.pci > 0) pci = cached_modem.pci;
+		if (arfcn <= 0 && cached_modem.arfcn > 0) arfcn = cached_modem.arfcn;
+		if (cell_id == '' && cached_modem.cell_id) cell_id = cached_modem.cell_id;
+		if (tac == '' && cached_modem.tac) tac = cached_modem.tac;
+		if (length(carriers) == 0 && (rfb == '' || holding_grace) && length(cached_modem.carriers || []) > 0) {
+			for (let prev_c in cached_modem.carriers) {
+				if (prev_c && prev_c.state == null)
+					push(carriers, { ...prev_c });
+			}
+		}
+	}
+
 	let tagged_nr = false, tagged_lte = false;
 	for (let c in carriers) {
 		if (c.rat == '5gnr' && !tagged_nr) {
@@ -960,6 +1053,7 @@ function poll_modem_medium() {
 		let ca_raw = sh(`${QMI_DIAG} ca-info`);
 		let caj = safe_json(ca_raw, {});
 		if (caj && caj.ok) {
+			g_ca_fail_strikes = 0;
 			let ca_now_ms = now_monotonic_ms();
 			let qsh_cells = load_fresh_qsh_cells(ca_now_ms);
 			// Prune stale SCC cache entries older than 120s
@@ -1026,9 +1120,16 @@ function poll_modem_medium() {
 					if (!dup) push(carriers, scc);
 				}
 			}
+		} else if (reg && cached_modem.registered && (++g_ca_fail_strikes) <= 2) {
+			// Preserve previous SCC entries across transient libzteqmi timeout (<= 2 ticks) so 5G+/5GA does not flicker
+			for (let prev_c in (cached_modem.carriers || [])) {
+				if (prev_c && prev_c.state != null)
+					push(carriers, { ...prev_c });
+			}
 		}
 	} else {
 		g_scc_sig_cache = {};
+		g_ca_fail_strikes = 0;
 	}
 
 	let nr_cnt = length(filter(carriers, c => c.rat == '5gnr'));
@@ -1067,10 +1168,13 @@ function poll_modem_medium() {
 		cached_modem.mcc = mcc;
 		cached_modem.mnc = mnc;
 		cached_modem.registered_plmn = registered_plmn;
-		// Raw AF_QIPCRTR 0x0039/0x0044 takes <3ms: poll every medium tick so dynamic 5GMM UE-Logo updates appear immediately
-		let names = poll_operator_names();
-		serving_name = trim(names?.zh_long || '') ||
-			(match(trim(desc), /^[A-Za-z0-9 _.+-]+$/) ? trim(desc) : '');
+		let op_key = `${registered_plmn || new_plmn}|${tac}`;
+		if (op_key != g_last_op_plmn_key || (cached_slow.zh_long == '' && cached_slow.nitz_long == '')) {
+			g_last_op_plmn_key = op_key;
+			poll_operator_names();
+		}
+		serving_name = trim(cached_slow.zh_long || '') ||
+			(match(trim(desc), /^[A-Za-z0-9 _.+-]+$/) ? trim(desc) : (cached_modem.serving_name || ''));
 	}
 
 	let op_info = map_operator_info(mcc, mnc, desc, roam,
@@ -1706,7 +1810,7 @@ let g_usb_probe_sent_s = 0;
 let g_usb_idle_probe_fails = 0;
 
 function pulse_usb_udc_async(uif) {
-	system(`flock -n /dev/.u60-usb-bind.flock /bin/sh -c 'read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 2; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; act="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null)"; [ -n "$act" ] || act="${uif}"; ip link set dev "$act" master br-lan txqueuelen 2000 up 2>/dev/null' </dev/null >/dev/null 2>&1 &`);
+	system(`flock -n /dev/.u60-usb-bind.flock /bin/sh -c 'read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; echo super-speed-plus > /sys/kernel/config/usb_gadget/g1/max_speed 2>/dev/null; echo 0x0210 > /sys/kernel/config/usb_gadget/g1/bcdUSB 2>/dev/null; sleep 2; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; act="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null)"; [ -n "$act" ] || act="${uif}"; ip link set dev "$act" master br-lan txqueuelen 2000 up 2>/dev/null' </dev/null >/dev/null 2>&1 &`);
 }
 
 function is_usb_bind_locked() {
@@ -2054,6 +2158,8 @@ function manage_usb_typec_and_lan() {
 		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0') || netdev_present('ncm0');
 		let f1_tgt = (gbase != '') ? (fs.readlink(`${gbase}/g1/configs/c.1/f1`) || '') : '';
 		let cur_bcd = (gbase != '') ? lc(read_first(`${gbase}/g1/bcdDevice`, '')) : '';
+		let cur_mspd = (gbase != '') ? read_first(`${gbase}/g1/max_speed`, '') : '';
+		let spd_ok = (cur_mspd == '' || cur_mspd == 'super-speed-plus');
 		let force_ecm = fs.access('/data/openwrt-custom/state/usb_force_ecm');
 		let force_rndis = fs.access('/data/openwrt-custom/state/usb_force_rndis');
 
@@ -2063,14 +2169,14 @@ function manage_usb_typec_and_lan() {
 			fn_ok = (f1_tgt != '');
 		} else if (force_rndis) {
 			want_args = '0x19d2 0x1403 rndis';
-			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'rndis.rndis') >= 0);
+			fn_ok = (cur_bcd == '0x0519' && spd_ok && index(f1_tgt, 'rndis.rndis') >= 0);
 		} else if (force_ecm) {
 			want_args = '0x19d2 0x1405 ecm';
-			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ecm.ecm') >= 0);
+			fn_ok = (cur_bcd == '0x0519' && spd_ok && index(f1_tgt, 'ecm.ecm') >= 0);
 		} else if (!partner_attached) {
-			// Cable unplugged: reset to 1.2+ Gbps CDC-NCM (0x1408) so next plug-in starts at full speed
+			// Cable unplugged: reset to 4.2 Gbps SuperSpeedPlus CDC-NCM (0x1408) so next plug-in starts at full speed
 			want_args = '0x19d2 0x1408 ncm';
-			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ncm.0') >= 0);
+			fn_ok = (cur_bcd == '0x0519' && spd_ok && index(f1_tgt, 'ncm.0') >= 0);
 		} else if (rev_mode == 1 || is_otg) {
 			// Active OTG / Mode 1 session: allow primary CDC-NCM or legacy Android CDC-ECM fallback
 			fn_ok = (cur_bcd == '0x0519') &&
@@ -2104,6 +2210,11 @@ function manage_usb_typec_and_lan() {
 
 	if (!has_partner) {
 		sync_usb_runtime_pm(false);
+		if (fs.access('/sys/class/typec/port0/preferred_role', 2)) {
+			let want_pref = (rev_mode == 1) ? 'source' : 'sink';
+			if (index(read_first('/sys/class/typec/port0/preferred_role', ''), `[${want_pref}]`) < 0)
+				fs.writefile('/sys/class/typec/port0/preferred_role', want_pref + '\n');
+		}
 		g_usb_prswap_tries = 0;
 		g_usb_prswap_last_s = 0;
 		g_usb_drswap_tries = 0;
@@ -2180,10 +2291,12 @@ function manage_usb_typec_and_lan() {
 	} else {
 		// Mode 0 (关闭对外供电 / 默认档):
 		//   1) If attached as [source], make at most ONE polite PR_Swap request to sink (so laptops supply VBUS);
-		//      NEVER flip back to source!
+		//      if already in [device] peripheral mode, defer PR_Swap >=6s so USB 3.x SuperSpeed link training &
+		//      enumeration complete undisturbed at 4.2 Gbps first. NEVER flip back to source!
 		//   2) Whether the partner accepted sink (Mac/PC) OR rejected sink because it is a Try.SNK phone (iPhone),
-		//      still perform DR_Swap -> 'device' so phones get 1.2+ Gbps USB Ethernet on the VERY FIRST plug!
-		if (pd_ready && !pb_attached && index(p_role, '[source]') >= 0) {
+		//      wait 3s after PR_Swap for VBUS/SSPHY settle, then perform DR_Swap -> 'device'.
+		let pr_swap_ok = d_is_host ? pd_ready : ((now_s - g_usb_attach_since_s) >= 6);
+		if (pr_swap_ok && !pb_attached && index(p_role, '[source]') >= 0) {
 			if (g_usb_prswap_tries < 1 && (now_s - g_usb_prswap_last_s) >= 3) {
 				g_usb_prswap_tries++;
 				g_usb_prswap_last_s = now_s;
@@ -2193,7 +2306,7 @@ function manage_usb_typec_and_lan() {
 				return;
 			}
 		}
-		if (pd_ready && d_is_host && (now_s - g_usb_prswap_last_s) >= 2 &&
+		if (pd_ready && d_is_host && (now_s - g_usb_prswap_last_s) >= 3 &&
 		    ucsi_partner && !is_usb_storage_peripheral()) {
 			g_usb_dev_since_s = 0;
 			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
@@ -2233,7 +2346,7 @@ function manage_usb_typec_and_lan() {
 				if (fs.access('/sys/class/usb_role/a600000.ssusb-role-switch/role')) {
 					fs.writefile('/sys/class/usb_role/a600000.ssusb-role-switch/role', 'device\n');
 				}
-				system('flock -n /dev/.u60-usb-bind.flock /bin/sh -c \'sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ]; then read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" down nomaster 2>/dev/null; done; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; fi; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" master br-lan up 2>/dev/null; done\' </dev/null >/dev/null 2>&1 &');
+				system('flock -n /dev/.u60-usb-bind.flock /bin/sh -c \'sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ]; then read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" down nomaster 2>/dev/null; done; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; echo super-speed-plus > /sys/kernel/config/usb_gadget/g1/max_speed 2>/dev/null; echo 0x0210 > /sys/kernel/config/usb_gadget/g1/bcdUSB 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; fi; for i in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" master br-lan up 2>/dev/null; done\' </dev/null >/dev/null 2>&1 &');
 			}
 		}
 		let settle_s = is_otg ? 0 : 2;
@@ -3159,6 +3272,7 @@ build_full_state(true);
 
 let tick = 1;
 let g_last_sim_poll_s = time();
+let g_last_medium_poll_ms = now_monotonic_ms();
 let g_last_ui_sms_s = time();
 let g_last_ui_slow_s = time();
 while (true) {
@@ -3177,11 +3291,13 @@ while (true) {
 	                                          cached_wifi.repeater?.enabled);
 
 	let swapped = false;
-	if (force_slow || (ui_active && (now_s - g_last_sim_poll_s) >= 2) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
+	if (force_slow || (ui_active && (now_s - g_last_sim_poll_s) >= 3) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
 		g_last_sim_poll_s = now_s;
 		swapped = poll_sim_hotswap();
 	}
-	if (swapped || force_slow || web_fast || (scr_awake && (tick % 2 == 0)) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 12 == 0))) {
+	let medium_due = ((loop_t0_ms - g_last_medium_poll_ms) >= (web_fast ? 2500 : 3500)) || (loop_t0_ms < g_last_medium_poll_ms);
+	if (swapped || force_slow || ((web_fast || scr_awake) && medium_due) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 12 == 0))) {
+		g_last_medium_poll_ms = loop_t0_ms;
 		poll_modem_medium();
 	}
 	if (ui_active && (now_s - g_last_ui_sms_s) >= 6) {
