@@ -17,14 +17,22 @@ on:
         description: '安装脚本内置的固件托管地址（末尾不带斜杠）'
         required: false
         default: 'http://192.168.0.2:8000'
+      base_sha:
+        description: '更新日志的对比基线（留空=自动取上一个 Release tag 里的 sha7）'
+        required: false
+        default: ''
 
 concurrency:
   group: build-u60-openwrt
   cancel-in-progress: false
 
+permissions:
+  contents: write   # 发布 Release 需要；仓库 Settings -> Actions -> Workflow permissions 也要设为 Read and write
+
 env:
   # 与 scripts/build-from-source.sh 的 OPENWRT_TAG 保持一致，预克隆和脚本共用
   OPENWRT_TAG: openwrt-25.12
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   build:
@@ -41,20 +49,24 @@ jobs:
           large-packages: true
           swap-storage: false
 
+      # 生成更新日志要算 commit 区间，必须带完整历史（仓库 .git 约 10MB 级，代价很小）
       - name: 拉取代码
         id: checkout
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repo }}
           ref: ${{ inputs.ref }}
-          fetch-depth: 1
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 记录要编译的提交
         id: meta
         run: |
-          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          SHORT="$(git rev-parse HEAD | cut -c1-7)"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(TZ=Asia/Shanghai date +%Y-%m-%d-%H%M)" >> "$GITHUB_OUTPUT"
           git log -1 --format='%h %ad %s' --date=iso
-          echo "### 编译对象：${{ inputs.repo }}@$(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 编译对象：${{ inputs.repo }}@$SHORT" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 安装编译依赖
         run: |
@@ -97,15 +109,175 @@ jobs:
           JOBS: 4
         run: ./scripts/build-from-source.sh --base-url "${{ inputs.base_url }}"
 
+      # ---------------------------------------------------------------
+      # 生成更新日志：写进 dist/，这样和固件包一起被 upload-artifact 打包
+      # ---------------------------------------------------------------
+      - name: 生成更新日志
+        id: changelog
+        env:
+          REPO: ${{ inputs.repo }}
+          REF: ${{ inputs.ref }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          STAMP: ${{ steps.meta.outputs.stamp }}
+          SHORT: ${{ steps.meta.outputs.short }}
+        run: |
+          cat > "$RUNNER_TEMP/gen-changelog.sh" <<'EOS'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          FULL="$(git rev-parse HEAD)"
+          SUBJ="$(git log -1 --format=%s)"
+          DATE_H="$(TZ=Asia/Shanghai git log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M')"
+
+          # ---- 找对比基线 ----
+          # 优先级：workflow 输入 base_sha > 上一个 Release tag 名末尾的 sha7 > 最近 30 个提交
+          PREV=""
+          if [ -n "${BASE_SHA:-}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            PREV="$(git rev-parse "$BASE_SHA" | cut -c1-7)"
+          fi
+          if [ -z "$PREV" ] && command -v gh >/dev/null 2>&1; then
+            TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+            CAND="$(printf '%s' "$TAG" | grep -oE '[0-9a-f]{7}$' || true)"
+            if [ -n "$CAND" ] && git cat-file -e "${CAND}^{commit}" 2>/dev/null; then
+              PREV="$CAND"
+            fi
+          fi
+
+          N="$(git rev-list --count HEAD)"
+          if [ -n "$PREV" ] && [ "$PREV" != "$SHORT" ]; then
+            RANGE="$PREV..HEAD"
+            BASE_LINE="对比基线：\`$PREV\`"
+          elif [ "$N" -gt 1 ]; then
+            STEPS=$(( N > 31 ? 30 : N - 1 ))
+            RANGE="HEAD~$STEPS..HEAD"
+            BASE_LINE="对比基线：未找到上一次构建记录，仅列最近 $STEPS 个提交"
+          else
+            RANGE="HEAD"
+            BASE_LINE="对比基线：首次构建（仓库只有 1 个提交）"
+          fi
+
+          # ---- 统计 ----
+          CNT="$(git log "$RANGE" --no-merges --format=%h | wc -l | tr -d ' ')"
+          if git diff --quiet "$RANGE" 2>/dev/null; then
+            SHORTSTAT="（区间内无文件差异或无法计算）"
+            STATBLOCK=""
+          else
+            SHORTSTAT="$(git diff --shortstat "$RANGE" 2>/dev/null | sed 's/^ *//' || echo '（无法计算）')"
+            STATBLOCK="$(git diff --stat "$RANGE" 2>/dev/null | tail -n 40 || true)"
+          fi
+
+          OUT="dist/更新日志-$STAMP-$SHORT.md"
+          TMPD="$(mktemp -d)"
+          mkdir -p "$TMPD"
+          git log "$RANGE" --no-merges --format='%h|%s' > "$TMPD/commits.txt" || true
+
+          {
+            echo "# U60 Pro（MU5250）OpenWrt 25.12.6 更新日志（$STAMP）"
+            echo
+            echo "- 编译对象：\`$REPO@$REF\`"
+            echo "- 本版提交：\`$FULL\`"
+            echo "- 提交说明：$SUBJ"
+            echo "- 提交时间：$DATE_H"
+            echo "- $BASE_LINE"
+            echo "- 区间提交数：$CNT"
+            echo "- 代码变更：$SHORTSTAT"
+            echo
+            echo "> 本文件由 GitHub Actions 自动生成，内容为提交清单与文件统计。"
+            echo "> 需要中文功能解读式日志时，请在此基础上补充「改动说明」一节。"
+            echo
+            echo "## 提交清单"
+          } > "$OUT"
+
+          # 按 conventional commit 前缀分组，顺序固定
+          declare -A TITLE=( [feat]="新功能" [fix]="修复" [perf]="性能" [refactor]="重构" [docs]="文档" [test]="测试" [build]="构建与 CI" [other]="其它" )
+          ORDER=( feat fix perf refactor docs test build other )
+          for k in "${ORDER[@]}"; do : > "$TMPD/$k"; done
+
+          while IFS='|' read -r H S; do
+            [ -n "$H" ] || continue
+            case "$S" in
+              feat*|feature*) K=feat ;;
+              fix*|hotfix*)   K=fix ;;
+              perf*)          K=perf ;;
+              refactor*)      K=refactor ;;
+              docs*)          K=docs ;;
+              test*)          K=test ;;
+              build*|ci*)     K=build ;;
+              *)              K=other ;;
+            esac
+            printf -- '- %s（`%s`）\n' "$S" "$H" >> "$TMPD/$K"
+          done < "$TMPD/commits.txt"
+
+          for k in "${ORDER[@]}"; do
+            if [ -s "$TMPD/$k" ]; then
+              { echo; echo "### ${TITLE[$k]}"; cat "$TMPD/$k"; } >> "$OUT"
+            fi
+          done
+
+          if [ -n "$STATBLOCK" ]; then
+            {
+              echo
+              echo "## 文件变更统计"
+              echo
+              echo '```'
+              echo "$STATBLOCK"
+              echo '```'
+            } >> "$OUT"
+          fi
+
+          rm -rf "$TMPD"
+          echo "生成：$OUT"
+          cat "$OUT"
+          EOS
+          chmod +x "$RUNNER_TEMP/gen-changelog.sh"
+          bash "$RUNNER_TEMP/gen-changelog.sh"
+          LOG_FILE="dist/更新日志-${STAMP}-${SHORT}.md"
+          echo "LOG_FILE=$LOG_FILE" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 更新日志"
+            echo
+            cat "$LOG_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 构建记录也一起归档，格式与本地归档目录保持一致
+      - name: 生成构建记录
+        run: |
+          cat > "dist/构建记录.md" <<EOF
+          # 构建记录 — ${{ steps.meta.outputs.stamp }}-${{ steps.meta.outputs.short }}
+
+          - 触发方式：GitHub Actions（workflow_dispatch）
+          - 编译对象：\`${{ inputs.repo }}@${{ inputs.ref }}\`
+          - 提交：\`$(git rev-parse HEAD)\`
+          - 提交说明：$(git log -1 --format=%s)
+          - Runner：${{ runner.os }} / ${{ runner.name }} / ${{ runner.arch }}
+          - OpenWrt 基线：\`$OPENWRT_TAG\`
+          - 产物：$(ls dist/ | tr '\n' ' ')
+          EOF
+
       - name: 打印产物指纹
         run: |
           ls -lh dist/
           cat dist/*.sha256
 
-      - name: 上传产物
+      - name: 上传产物（含更新日志与构建记录）
         uses: actions/upload-artifact@v4
         with:
-          name: u60pro-openwrt-${{ steps.meta.outputs.short }}
+          name: u60pro-openwrt-${{ steps.meta.outputs.stamp }}-${{ steps.meta.outputs.short }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
+
+      # 长期归档：tag 名就是版本号（与本地归档目录同名），下次构建自动作为更新日志基线。
+      # 需要仓库 Settings -> Actions -> General -> Workflow permissions 选 "Read and write permissions"。
+      - name: 发布 Release
+        env:
+          TAG: ${{ steps.meta.outputs.stamp }}-${{ steps.meta.outputs.short }}
+          LOG: dist/更新日志-${{ steps.meta.outputs.stamp }}-${{ steps.meta.outputs.short }}.md
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file "$LOG"
+          else
+            gh release create "$TAG" dist/* --title "U60 Pro $TAG" --notes-file "$LOG"
+          fi
+          echo "### Release: [$TAG](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
