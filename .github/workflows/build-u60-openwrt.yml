@@ -33,6 +33,9 @@ env:
   # 与 scripts/build-from-source.sh 的 OPENWRT_TAG 保持一致，预克隆和脚本共用
   OPENWRT_TAG: openwrt-25.12
   GH_TOKEN: ${{ github.token }}
+  # 关键：checkout 的是上游仓库，gh 会按 git remote 推断出 Jack-bin183/openwrt-Mu5250，
+  # 于是去上游发 Release 并 403。这里强制指向 workflow 所在的 fork 仓库。
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   build:
