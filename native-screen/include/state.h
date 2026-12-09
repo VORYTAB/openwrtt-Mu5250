@@ -116,6 +116,7 @@ typedef struct {
     /* Modem & RF */
     int  registered;
     int  roaming;
+    int  hst_mode;
     char sim_state[16];
     char sim_session[16];
     char current_sim[16];

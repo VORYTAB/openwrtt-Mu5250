@@ -214,7 +214,12 @@ QMI_LIBS=(
 "$CC" "${COMMON_CFLAGS[@]}" -static "$REPO_ROOT/src/u60-unshare.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/unshare"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-ipa-ctl.c"  -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-ipa-ctl"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-nsmount.c"  -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-nsmount"
-"$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-qmi-diag.c" -Wl,--gc-sections -ldl -lpthread -lm -o "$OUT_BIN_DIR/u60-qmi-diag"
+DIAG_CFLAGS=()
+# Include the experimental DIAG reader. Captures explicitly opt in at runtime.
+if [ "${U60_BUILD_DIAG_AUX:-1}" = "1" ]; then
+    DIAG_CFLAGS+=(-DSIG_ENABLE_DIAG_AUX)
+fi
+"$CC" "${COMMON_CFLAGS[@]}" "${DIAG_CFLAGS[@]}" "$REPO_ROOT/src/u60-qmi-diag.c" -Wl,--gc-sections -ldl -lpthread -lm -o "$OUT_BIN_DIR/u60-qmi-diag"
 "$CC" "${COMMON_CFLAGS[@]}" -I"$TGT_DIR/usr/include" "$REPO_ROOT/src/u60-voiced.c" \
     -Wl,--gc-sections -L"$TGT_DIR/usr/lib" -Wl,-rpath-link,"$TGT_DIR/usr/lib" \
     -lssl -lcrypto -ldl -lpthread -lm -o "$OUT_BIN_DIR/u60-voiced"

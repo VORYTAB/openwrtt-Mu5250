@@ -2122,6 +2122,70 @@ void gfx_status_repeater(gfx_ctx_t *g, int x, int cy, int ok, gfx_col_t col, int
     }
 }
 
+void gfx_status_hst(gfx_ctx_t *g, int x, int cy, gfx_col_t col, int is_light)
+{
+    /* Streamlined 15x10 high-speed bullet train silhouette (4x4 supersampled AA)
+     * with pixel-aligned windows, Fuxing sky-blue waist stripe & crisp 1px rail track */
+    gfx_col_t acc = is_light ? RGB(2, 132, 199) : RGB(56, 189, 248);
+    for (int iy = -5; iy <= 5; iy++) {
+        for (int ix = 0; ix < 16; ix++) {
+            int body_cov = 0, acc_cov = 0, rail_cov = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                float v = (float)iy + ((float)sy + 0.5f) * 0.25f;
+                for (int sx = 0; sx < 4; sx++) {
+                    float u = (float)ix + ((float)sx + 0.5f) * 0.25f;
+                    int in_body = 0;
+                    if (u >= 1.0f && u <= 15.2f && v >= -4.0f && v <= 3.0f) {
+                        float vt;
+                        if (u <= 7.0f) {
+                            vt = -4.0f;
+                        } else {
+                            float t = (u - 7.0f) / 8.2f;
+                            vt = -4.0f + 5.7f * (t * sqrtf(t));
+                        }
+                        float vb;
+                        if (u <= 13.6f) {
+                            vb = 3.0f;
+                        } else {
+                            float t = (u - 13.6f) / 1.6f;
+                            vb = 3.0f - 1.3f * (t * t);
+                        }
+                        if (u < 2.2f && v < -2.8f) {
+                            float du = u - 2.2f, dv = v + 2.8f;
+                            in_body = (du * du + dv * dv <= 1.44f);
+                        } else if (u < 2.2f && v > 1.8f) {
+                            float du = u - 2.2f, dv = v - 1.8f;
+                            in_body = (du * du + dv * dv <= 1.44f);
+                        } else {
+                            in_body = (v >= vt && v <= vb);
+                        }
+                    }
+                    if (in_body) {
+                        int in_win1 = (u >= 2.0f && u <= 7.0f && v >= -3.0f && v <= -1.0f);
+                        float tw = (u > 7.0f) ? ((u - 7.0f) / 8.2f) : 0.0f;
+                        float vtw = -4.0f + 5.7f * (tw * sqrtf(tw));
+                        int in_win2 = (u >= 8.0f && u <= 12.2f && v >= (vtw + 1.0f) && v <= -0.8f);
+                        if (!in_win1 && !in_win2) {
+                            if (u >= 1.0f && u <= 14.4f && v >= 1.0f && v <= 2.0f)
+                                acc_cov++;
+                            else
+                                body_cov++;
+                        }
+                    }
+                    if (u >= 1.0f && u <= 15.0f && v >= 4.0f && v <= 5.0f)
+                        rail_cov++;
+                }
+            }
+            if (body_cov)
+                blend_px(g, x + ix, cy + iy, col, (body_cov * 255) / 16);
+            if (acc_cov)
+                blend_px(g, x + ix, cy + iy, acc, (acc_cov * 255) / 16);
+            if (rail_cov)
+                blend_px(g, x + ix, cy + iy, acc, (rail_cov * 225) / 16);
+        }
+    }
+}
+
 void gfx_status_airplane(gfx_ctx_t *g, float cx, float cy, gfx_col_t col)
 {
     gfx_line_aa(g, cx, cy - 5.6f, cx, cy + 5.2f, 2.0f, col, 250);

@@ -1375,6 +1375,12 @@ static int draw_main_statusbar(gfx_ctx_t *g, const u60_state_t *s, const gfx_the
     int rat_w    = gfx_text_vcenter(g, rat_font, rat_sz, rx, cy, rat_s, th->txt_main, 255, ALIGN_RIGHT);
     rx -= rat_w + 5;
 
+    if (s->registered && s->hst_mode && rx > 80) {
+        int hst_x = rx - 15;
+        gfx_status_hst(g, hst_x, cy, th->txt_main, th->is_light);
+        rx = hst_x - 4;
+    }
+
     if (s->rep_state > 0) {
         int rep_x = rx - 15;
         gfx_status_repeater(g, rep_x, cy, s->rep_state == 1, th->txt_main, th->is_light);
@@ -2840,15 +2846,24 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
 
     const char *rat_s = norm_rat_label(s);
 
+    int rat_end_x = 26;
     if (s->airplane_mode) {
         gfx_text_base(g, FONT_UI, 28, 26, 82, "飞行模式", RGB(245, 158, 11), 245, ALIGN_LEFT);
     } else if (!strcmp(rat_s, "无网")) {
         gfx_text_base(g, FONT_UI, 28, 26, 82, "无信号", th->txt_muted, 240, ALIGN_LEFT);
     } else if (!strcmp(rat_s, "5G NSA")) {
         int rw = gfx_text_base(g, FONT_NUM, 42, 26, 84, "5G", th->txt_main, 255, ALIGN_LEFT);
-        gfx_text_base(g, FONT_NUM, 20, 26 + rw + 6, 84, "NSA", th->txt_sub, 245, ALIGN_LEFT);
+        int nw = gfx_text_base(g, FONT_NUM, 20, 26 + rw + 6, 84, "NSA", th->txt_sub, 245, ALIGN_LEFT);
+        rat_end_x = 26 + rw + 6 + nw;
     } else {
-        gfx_text_base(g, FONT_NUM, 42, 26, 84, rat_s, th->txt_main, 255, ALIGN_LEFT);
+        int rw = gfx_text_base(g, FONT_NUM, 42, 26, 84, rat_s, th->txt_main, 255, ALIGN_LEFT);
+        rat_end_x = 26 + rw;
+    }
+    if (!s->airplane_mode && s->registered && s->hst_mode && (rat_end_x + 8 + 52) < 218) {
+        int bx = rat_end_x + 8;
+        gfx_col_t hst_fg = th->is_light ? RGB(2, 132, 199) : RGB(56, 189, 248);
+        gfx_round_rect(g, bx, 60, 52, 18, 9, RGB(14, 165, 233), th->is_light ? 40 : 55, hst_fg, 165);
+        gfx_text_vcenter(g, FONT_UI, 10, bx + 26, 69, "高铁模式", hst_fg, 255, ALIGN_CENTER);
     }
 
     if (s->airplane_mode) {
@@ -3307,7 +3322,10 @@ static void draw_page_network(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     else if (!s->data_enabled)
         snprintf(buf, sizeof(buf), "%s · 数据关闭", rat_s);
     else
-        snprintf(buf, sizeof(buf), s->registered ? (s->roaming ? "%s · R · 已连接" : "%s · 已连接") : "%s · 搜索中", rat_s);
+        snprintf(buf, sizeof(buf), s->registered
+            ? (s->hst_mode ? (s->roaming ? "%s · R · 高铁" : "%s · 高铁 · 已连接")
+                           : (s->roaming ? "%s · R · 已连接" : "%s · 已连接"))
+            : "%s · 搜索中", rat_s);
     int pw = gfx_text_width(FONT_UI, 11, buf) + 26;
     int px = 310 - pw;
     gfx_glass_card(g, px, 35, pw, 24, 12, 0);

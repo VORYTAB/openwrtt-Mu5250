@@ -83,6 +83,21 @@ static int send_msg(void *h, unsigned msg, void *request, unsigned req_sz,
     FILE *fp = fopen("status", "r"); char buf[512];
     assert(fp && fgets(buf, sizeof(buf), fp)); fclose(fp);
     assert(strstr(buf, "\"capture_ready\":true"));
+    if (is_case("trunc_dedup")) {
+        /* Item 7 regression: return a truncated vendor response on every poll.
+         * sig_fetch_zlog yields -1 because the declared length (1020) exceeds
+         * SIG_ZLOG_MAX (1016) and the B821 fast-path conditions are not met.
+         * The same signature (log_id=B821 @ resp+10, len=1020 @ resp+8,
+         * diag_ts=0x11223344 @ resp+12) repeats hundreds of times within the
+         * 2 s capture window; the dedup must collapse them to ONE error and
+         * ONE truncated_errors counter. */
+        uint16_t n = 1020;
+        resp[4] = (uint8_t)n; resp[5] = (uint8_t)(n >> 8);   /* zte_response_len -> 1020 */
+        resp[8] = (uint8_t)n; resp[9] = (uint8_t)(n >> 8);   /* declared_len (resp+8) */
+        resp[10] = 0x21; resp[11] = 0xb8;                    /* log_id B821 (resp+10) */
+        resp[12] = 0x44; resp[13] = 0x33; resp[14] = 0x22; resp[15] = 0x11; /* diag_ts_lo */
+        return 0;
+    }
     if (is_case("session")) {
         /* Input is the on-air NAS PDU. Supply the NR OTA header just as a
          * device read would, including the actual log ID in the response. */

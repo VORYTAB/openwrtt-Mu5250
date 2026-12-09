@@ -1047,6 +1047,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             }
         }
         if (json_get(js, "roaming", v, sizeof(v))) s->roaming = !strcmp(v, "true");
+        if (json_get(js, "hst_mode", v, sizeof(v))) s->hst_mode = !strcmp(v, "true");
         json_get(js, "rat", s->rat, sizeof(s->rat));
         json_get(js, "band", s->band, sizeof(s->band));
         s->bw_mhz = (int)json_get_int(js, "bandwidth_mhz", 0);

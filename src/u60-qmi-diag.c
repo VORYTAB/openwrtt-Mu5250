@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,7 +93,7 @@ typedef void (*diag_switch_logging_fn)(int mode, const char *dir_location);
 typedef int (*diag_callback_send_data_fn)(int proc_id, unsigned char *buf, int len);
 typedef int (*diag_callback_send_data_hdlc_fn)(int proc_id, unsigned char *buf, int len);
 
-static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_stop;
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
 static uint64_t monotonic_ms(void) {
@@ -1042,6 +1043,52 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
     }
     printf("{\"ok\":true,\"via\":\"zte_qmi\",\"rat\":\"NR5G\",\"locked\":%s,\"pci\":%u,\"arfcn\":%u,\"scs\":%u,\"band\":%u}\n",
            lock ? "true" : "false", pci, arfcn, eff_scs_khz, band);
+    return 0;
+}
+
+/* -------------------- 3b. High-Speed Train (HST) Mode via QMI NAS 0x013A -------------------- */
+static int cmd_hst_info(void) {
+    QmiContext qmi = {0};
+    char err[256] = {0};
+
+    if (open_qmi_service("libqmiservices.so", "nas_get_service_object_internal_v01",
+                         1, 409, 6, &qmi, err, sizeof(err)) != 0) {
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
+        return 1;
+    }
+
+    /* Exact 1-byte req / 12-byte resp struct from Stock B31 zte_topsw_nwinfo (0x3d2a8 & 0x29c2c):
+     * resp[0..3]=result, resp[4..7]=error, resp[8]=lte_valid, resp[9]=lte, resp[10]=nr_valid, resp[11]=nr */
+    uint8_t req[1] = {0};
+    uint8_t resp[16];
+    memset(resp, 0, sizeof(resp));
+
+    int rc = qmi.send(qmi.client, 0x013A, req, 1, resp, 12, 3000);
+    uint32_t qres = 0, qerr = 0;
+    memcpy(&qres, resp + 0, 4);
+    memcpy(&qerr, resp + 4, 4);
+
+    close_qmi_service(&qmi);
+
+    if (rc != 0 || qres != 0) {
+        printf("{\"ok\":false,\"rc\":%d,\"qmi_result\":%u,\"qmi_error\":%u}\n", rc, qres, qerr);
+        return 1;
+    }
+
+    uint8_t lte_valid = resp[8];
+    uint8_t lte_val   = resp[9];
+    uint8_t nr_valid  = resp[10];
+    uint8_t nr_val    = resp[11];
+    bool lte_on = (lte_valid == 1 && lte_val != 0);
+    bool nr_on  = (nr_valid == 1 && nr_val != 0);
+    bool active = lte_on || nr_on;
+
+    printf("{\"ok\":true,\"hst\":%s,\"hst_lte\":%u,\"hst_5g\":%u,\"hst_lte_valid\":%u,\"hst_5g_valid\":%u}\n",
+           active ? "true" : "false",
+           (unsigned)(lte_on ? lte_val : 0),
+           (unsigned)(nr_on ? nr_val : 0),
+           (unsigned)lte_valid,
+           (unsigned)nr_valid);
     return 0;
 }
 
@@ -3512,6 +3559,8 @@ typedef struct {
     uint32_t pdu_id;
     int segment_id;
     bool emit;
+    bool truncated;
+    size_t declared_payload_len;
     SigSession session;
 } SigParsed;
 
@@ -3719,7 +3768,9 @@ static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_l
         p->segment_id = (off == 35) ? b[34] : 0;
         p->payload = b + off;
         p->payload_len = blen - off;
-        if (declared <= p->payload_len) p->payload_len = declared;
+        p->declared_payload_len = declared;
+        p->truncated = declared > p->payload_len;
+        if (!p->truncated) p->payload_len = declared;
         p->channel = sig_nr_channel(p->version, p->pdu_id);
     } else {
         p->version = b[0];
@@ -3744,7 +3795,9 @@ static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_l
         uint16_t declared = sig_le16(b + len_off);
         p->payload = b + off;
         p->payload_len = blen - off;
-        if (declared <= p->payload_len) p->payload_len = declared;
+        p->declared_payload_len = declared;
+        p->truncated = declared > p->payload_len;
+        if (!p->truncated) p->payload_len = declared;
         p->channel = sig_lte_channel(p->version, p->pdu_id);
     }
 
@@ -3755,6 +3808,11 @@ static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_l
     } else {
         p->name = sig_rrc_name(p->rat, p->channel);
         p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
+    }
+    if (p->truncated) {
+        p->name = "RRC OTA (truncated)";
+        memset(assembler, 0, sizeof(*assembler));
+        return;
     }
     if (p->segment_id >= 1 && p->segment_id <= 6) {
         if (sig_store_segment(assembler, p)) p->emit = false;
@@ -4107,6 +4165,12 @@ typedef struct {
     char id[65];
     bool ready, failed;
     unsigned long long output_bytes;
+    unsigned count, max_records, diag_observed, diag_queue_dropped;
+    unsigned diag_callbacks, diag_valid_frames, diag_pending;
+    bool diag_enabled, diag_shutdown_timeout;
+    bool diag_mask_raw_sent, diag_mask_hdlc_sent;
+    int diag_mask_raw_rc, diag_mask_hdlc_rc;
+    unsigned diag_mask_acks, diag_mask_rejected;
 } SigCapture;
 
 /* A fresh, private inode for every publication. Never open or truncate the
@@ -4124,8 +4188,45 @@ static FILE *sig_new_file(const char *path, char tmp[PATH_MAX]) {
     return fp;
 }
 
+enum SigWriteResult { SIG_WRITE_OK, SIG_WRITE_BYTE_LIMIT, SIG_WRITE_RECORD_LIMIT, SIG_WRITE_ERROR };
+
+/* The capture thread owns the output fd and all sequence/limit accounting. */
+static enum SigWriteResult sig_write_record(SigCapture *cap, FILE *out, const char *line, size_t len) {
+    if (cap->count >= cap->max_records) return SIG_WRITE_RECORD_LIMIT;
+    if (len > SIG_BYTE_LIMIT - cap->output_bytes) return SIG_WRITE_BYTE_LIMIT;
+    ssize_t written;
+    do { written = write(fileno(out), line, len); } while (written < 0 && errno == EINTR);
+    if (written != (ssize_t)len) {
+        if (written > 0) {
+            int rc = ftruncate(fileno(out), (off_t)cap->output_bytes);
+            if (rc) perror("rollback partial signaling record");
+        }
+        return SIG_WRITE_ERROR;
+    }
+    cap->output_bytes += len;
+    cap->count++;
+    return SIG_WRITE_OK;
+}
+
+static bool sig_write_can_continue(SigCapture *cap, enum SigWriteResult status,
+                                   const char **reason, unsigned *errors) {
+    if (status == SIG_WRITE_OK && cap->count >= cap->max_records) status = SIG_WRITE_RECORD_LIMIT;
+    switch (status) {
+        case SIG_WRITE_OK: return true;
+        case SIG_WRITE_BYTE_LIMIT: *reason = "byte_limit"; break;
+        case SIG_WRITE_RECORD_LIMIT: *reason = "record_limit"; break;
+        case SIG_WRITE_ERROR:
+            *reason = "output_write_failed";
+            (*errors)++;
+            cap->failed = true;
+            break;
+    }
+    return false;
+}
+
 static bool sig_write_status(const SigCapture *cap, const char *path, bool running, time_t started, int duration,
                              unsigned count, unsigned fragments, unsigned errors,
+                             unsigned truncated_errors,
                              unsigned long long raw_bytes, const char *reason) {
     char tmp[PATH_MAX];
     FILE *fp = sig_new_file(path, tmp);
@@ -4139,10 +4240,19 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
             cap->id, cap->ready && running ? "true" : "false", cap->output_bytes);
     fprintf(fp, "\"ok\":%s,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
                 "\"updated_ts\":%lld,\"duration_sec\":%d,\"remaining_sec\":%ld,"
-                "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"raw_bytes\":%llu,\"reason\":",
+                "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"truncated_errors\":%u,\"raw_bytes\":%llu,\"reason\":",
             cap->failed ? "false" : "true", running ? "true" : "false", (int)getpid(), (long long)started, (long long)now,
-            duration, remaining, count, fragments, errors, raw_bytes);
+            duration, remaining, count, fragments, errors, truncated_errors, raw_bytes);
     sig_json_escape_str(fp, reason ? reason : "");
+#ifdef SIG_ENABLE_DIAG_AUX
+    fprintf(fp, ",\"diag_observed\":%u,\"diag_queue_dropped\":%u,\"diag_callbacks\":%u,\"diag_valid_frames\":%u,"
+                "\"diag_pending\":%u,\"diag_enabled\":%s,\"diag_shutdown_timeout\":%s",
+            cap->diag_observed, cap->diag_queue_dropped, cap->diag_callbacks, cap->diag_valid_frames, cap->diag_pending,
+            cap->diag_enabled ? "true" : "false", cap->diag_shutdown_timeout ? "true" : "false");
+    if (cap->diag_mask_raw_sent) fprintf(fp, ",\"diag_mask_raw_rc\":%d", cap->diag_mask_raw_rc);
+    if (cap->diag_mask_hdlc_sent) fprintf(fp, ",\"diag_mask_hdlc_rc\":%d", cap->diag_mask_hdlc_rc);
+    fprintf(fp, ",\"diag_mask_acks\":%u,\"diag_mask_rejected\":%u", cap->diag_mask_acks, cap->diag_mask_rejected);
+#endif
     fprintf(fp, "}\n");
     bool ok = !ferror(fp);
     if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0) {
@@ -4163,7 +4273,16 @@ static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_se
     memcpy(req + 8, &log_id, 2);
     req[10] = log_type;
     int rc = fn_send(cli, 0x000D, req, sizeof(req), resp, 0x40c, 1000);
+    /* Some long v26 B821 records fill the vendor reply and report 1022
+     * bytes. Keep only the verified prefix before the QMI result fields. */
+    if (!rc && get_le32(resp + 4) == 1022 && sig_le16(resp + 10) == 0xb821 &&
+        get_le32(resp + 20) == 26 && sig_le16(resp + 8) > 1022 &&
+        sig_le16(resp + 49) + 47u == sig_le16(resp + 8))
+        return SIG_ZLOG_MAX;
     int n = zte_response_len(rc, resp, 0x40c);
+    if (n > SIG_ZLOG_MAX && sig_le16(resp + 10) == 0xb821 &&
+        sig_le16(resp + 8) >= (unsigned)n && (get_le32(resp + 12) || get_le32(resp + 16)))
+        return -2; /* Structurally identified oversized B821 reply, not a generic error. */
     return (n > SIG_ZLOG_MAX || (n > 0 && n < 12)) ? -1 : n;
 }
 
@@ -4198,6 +4317,275 @@ static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
     return false;
 }
 
+/* Optional, opt-in DIAG secure-frame metadata. The callback only enqueues
+ * observations. The capture thread writes both sources in one sequence space. */
+#ifdef SIG_ENABLE_DIAG_AUX
+
+#define SIG_DIAG_AUX_MAX 8192
+#define SIG_DIAG_QUEUE_CAP 128
+#define SIG_DIAG_EMIT_CAP 512
+
+typedef struct {
+    uint16_t log_id, item_len;
+    uint32_t diag_seq;
+    uint64_t mono_ms, wall_ms;
+} SigDiagObservation;
+
+typedef struct {
+    pthread_mutex_t lock;
+    atomic_bool stop;
+    SigDiagObservation queued[SIG_DIAG_QUEUE_CAP];
+    SigDiagObservation seen[SIG_DIAG_EMIT_CAP];
+    size_t head, count, seen_next, seen_count;
+    unsigned dropped, callbacks, valid_frames;
+    bool raw_sent, hdlc_sent;
+    int raw_rc, hdlc_rc;
+    unsigned mask_acks, mask_rejected;
+    uint8_t frame[SIG_DIAG_AUX_MAX];
+    size_t frame_len;
+    bool escaped, overflow;
+} SigDiagAuxCtx;
+
+/* Static storage remains valid until process exit if a vendor call stalls. */
+static SigDiagAuxCtx g_sig_diag_aux = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static const char *sig_diag_aux_direction(uint16_t log_id) {
+    switch (log_id) {
+        case 0xB80B: case 0xB801: return "uplink";
+        case 0xB80A: case 0xB800: return "downlink";
+        case 0xB821: default:     return "unknown";
+    }
+}
+
+static const char *sig_diag_aux_layer(uint16_t log_id) {
+    switch (log_id) {
+        case 0xB80B: case 0xB80A: return "5GMM";
+        case 0xB801: case 0xB800: return "5GSM";
+        case 0xB821:              return "RRC";
+        default:                  return "UNKNOWN";
+    }
+}
+
+static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t item_len,
+                                 uint32_t diag_seq) {
+    for (size_t i = 0; i < ctx->seen_count; i++) {
+        const SigDiagObservation *seen = &ctx->seen[i];
+        if (seen->log_id == log_id && seen->item_len == item_len && seen->diag_seq == diag_seq)
+            return;
+    }
+    if (ctx->count == SIG_DIAG_QUEUE_CAP) {
+        ctx->dropped++;
+        return;
+    }
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    SigDiagObservation observation = { log_id, item_len, diag_seq, monotonic_ms(),
+        (uint64_t)rt.tv_sec * 1000 + (uint64_t)rt.tv_nsec / 1000000 };
+    ctx->queued[(ctx->head + ctx->count) % SIG_DIAG_QUEUE_CAP] = observation;
+    ctx->count++;
+    ctx->seen[ctx->seen_next] = observation;
+    ctx->seen_next = (ctx->seen_next + 1) % SIG_DIAG_EMIT_CAP;
+    if (ctx->seen_count < SIG_DIAG_EMIT_CAP) ctx->seen_count++;
+}
+
+static enum SigWriteResult sig_diag_aux_drain(SigDiagAuxCtx *ctx, SigCapture *cap, FILE *out) {
+    /* Bound the work per poll so a busy DIAG stream cannot starve zlog. */
+    for (unsigned i = 0; i < 16; i++) {
+        pthread_mutex_lock(&ctx->lock);
+        cap->diag_queue_dropped = ctx->dropped;
+        cap->diag_callbacks = ctx->callbacks;
+        cap->diag_valid_frames = ctx->valid_frames;
+        cap->diag_pending = (unsigned)ctx->count;
+        cap->diag_mask_raw_sent = ctx->raw_sent;
+        cap->diag_mask_hdlc_sent = ctx->hdlc_sent;
+        cap->diag_mask_raw_rc = ctx->raw_rc;
+        cap->diag_mask_hdlc_rc = ctx->hdlc_rc;
+        cap->diag_mask_acks = ctx->mask_acks;
+        cap->diag_mask_rejected = ctx->mask_rejected;
+        if (!ctx->count) {
+            pthread_mutex_unlock(&ctx->lock);
+            break;
+        }
+        SigDiagObservation item = ctx->queued[ctx->head];
+        ctx->head = (ctx->head + 1) % SIG_DIAG_QUEUE_CAP;
+        ctx->count--;
+        pthread_mutex_unlock(&ctx->lock);
+
+        const char *dir = sig_diag_aux_direction(item.log_id);
+        const char *family = sig_diag_aux_layer(item.log_id);
+        bool rrc = item.log_id == 0xb821;
+        char line[640];
+        int n = snprintf(line, sizeof(line),
+            "{\"capture_id\":\"%s\",\"recv_mono_ms\":%llu,\"ts_ms\":%llu,"
+            "\"seq\":%u,\"qxdm_ts\":\"0000000000000000\",\"log_id\":\"%04X\",\"log_type\":0,\"rat\":\"NR\","
+            "\"layer\":\"%s\",\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"DIAG 观测（内容未知）\","
+            "\"source\":\"diag_secure\",\"opaque\":true,\"diag_observed\":true,\"diag_seq\":%u,"
+            "\"diag_item_len\":%u,\"length\":0,\"record_len\":0,\"payload_hex\":\"\",\"raw_hex\":\"\"}\n",
+            cap->id, (unsigned long long)item.mono_ms, (unsigned long long)item.wall_ms,
+            cap->count + 1, item.log_id, rrc ? "RRC" : "NAS", dir, rrc ? "UNKNOWN" : family,
+            item.diag_seq, item.item_len);
+        if (n < 0 || (size_t)n >= sizeof(line)) return SIG_WRITE_ERROR;
+        enum SigWriteResult result = sig_write_record(cap, out, line, (size_t)n);
+        if (result != SIG_WRITE_OK) return result;
+        cap->diag_observed++;
+        if (cap->count >= cap->max_records) return SIG_WRITE_RECORD_LIMIT;
+    }
+    return SIG_WRITE_OK;
+}
+
+static uint16_t sig_diag_crc(const uint8_t *buf, size_t len);
+
+static void sig_diag_aux_handle_pkt(SigDiagAuxCtx *ctx, const uint8_t *f, size_t n) {
+    if (n >= 16 && f[0] == 0x73 && get_le32(f + 4) == 3 && get_le32(f + 12) == 0x0b) {
+        if (get_le32(f + 8) == 0) ctx->mask_acks++;
+        else ctx->mask_rejected++;
+        return;
+    }
+    if (n < 24 || f[0] != 0x9e) return;
+    uint16_t item_len = sig_le16(f + 20), log_id = sig_le16(f + 22);
+    if (n != (size_t)item_len + 20) return;
+    switch (log_id) {
+        case 0xB800: case 0xB801: case 0xB80A:
+        case 0xB80B: case 0xB821: break;
+        default: return;
+    }
+    sig_diag_aux_enqueue(ctx, log_id, item_len, get_le32(f + 12));
+}
+
+static int sig_diag_aux_cb(unsigned char *buf, int len, void *arg) {
+    SigDiagAuxCtx *ctx = arg;
+    if (!buf || len <= 0 || atomic_load(&ctx->stop)) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->callbacks++;
+    for (int i = 0; i < len && !atomic_load(&ctx->stop); i++) {
+        uint8_t value = buf[i];
+        if (value == 0x7e) {
+            if (!ctx->overflow && !ctx->escaped && ctx->frame_len >= 3 &&
+                sig_diag_crc(ctx->frame, ctx->frame_len) == 0xf0b8) {
+                ctx->valid_frames++;
+                sig_diag_aux_handle_pkt(ctx, ctx->frame, ctx->frame_len - 2);
+            }
+            ctx->frame_len = 0;
+            ctx->escaped = ctx->overflow = false;
+            continue;
+        }
+        if (ctx->overflow) continue;
+        if (ctx->escaped) {
+            value ^= 0x20;
+            ctx->escaped = false;
+        } else if (value == 0x7d) {
+            ctx->escaped = true;
+            continue;
+        }
+        if (ctx->frame_len == sizeof(ctx->frame)) ctx->overflow = true;
+        else ctx->frame[ctx->frame_len++] = value;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return 0;
+}
+
+/* CRC16/X.25 + HDLC framing for diag_callback_send_data_hdlc, mirrors
+ * u60-rrc-sniff.c / capability 7 so the log-mask command is accepted by both
+ * the raw and HDLC callback APIs. */
+static const uint16_t sig_diag_crc_tab[16] = {
+    0x0000, 0x1081, 0x2102, 0x3183, 0x4204, 0x5285, 0x6306, 0x7387,
+    0x8408, 0x9489, 0xa50a, 0xb58b, 0xc60c, 0xd68d, 0xe70e, 0xf78f
+};
+static uint16_t sig_diag_crc(const uint8_t *in, size_t n) {
+    uint16_t crc = 0xffff;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t b = in[i];
+        crc = (crc >> 4) ^ sig_diag_crc_tab[(crc ^ b) & 0x0f];
+        crc = (crc >> 4) ^ sig_diag_crc_tab[(crc ^ (b >> 4)) & 0x0f];
+    }
+    return crc;
+}
+
+static int sig_diag_hdlc_frame(const uint8_t *in, int n, uint8_t *out) {
+    uint16_t crc = sig_diag_crc(in, (size_t)n) ^ 0xffff;
+    uint8_t tmp[16 + 512 + 2]; int tn = 0;
+    for (int i = 0; i < n; i++) tmp[tn++] = in[i];
+    tmp[tn++] = (uint8_t)(crc & 0xff); tmp[tn++] = (uint8_t)(crc >> 8);
+    int on = 0;
+    for (int i = 0; i < tn; i++) {
+        uint8_t b = tmp[i];
+        if (b == 0x7d) { out[on++] = 0x7d; out[on++] = 0x5d; }
+        else if (b == 0x7e) { out[on++] = 0x7d; out[on++] = 0x5e; }
+        else out[on++] = b;
+    }
+    out[on++] = 0x7e;
+    return on;
+}
+
+static int sig_diag_build_logmask(uint8_t *out, uint32_t equip, uint32_t last_item,
+                                  const uint16_t *items, int nitems) {
+    uint32_t hdr[4] = { 0x73, 3, equip, last_item };
+    memcpy(out, hdr, 16);
+    int masklen = (int)(last_item / 8) + 1;
+    memset(out + 16, 0, (size_t)masklen);
+    for (int i = 0; i < nitems; i++) {
+        uint16_t it = items[i];
+        if (it <= last_item) out[16 + it / 8] |= (uint8_t)(1u << (it % 8));
+    }
+    return 16 + masklen;
+}
+
+static void *sig_diag_aux_thread(void *arg) {
+    SigDiagAuxCtx *ctx = (SigDiagAuxCtx *)arg;
+    bool started_router = false;
+    pid_t router = ensure_diag_router(&started_router);
+    void *dh = dlopen("libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!dh) dh = dlopen("/proc/1/root/usr/lib/libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!dh) goto done;
+
+    Diag_LSM_Init_fn pInit = (Diag_LSM_Init_fn)dlsym(dh, "Diag_LSM_Init");
+    Diag_LSM_DeInit_fn pDeInit = (Diag_LSM_DeInit_fn)dlsym(dh, "Diag_LSM_DeInit");
+    diag_register_callback_fn pRegCb = (diag_register_callback_fn)dlsym(dh, "diag_register_callback");
+    diag_switch_logging_fn pSwitch = (diag_switch_logging_fn)dlsym(dh, "diag_switch_logging");
+    diag_callback_send_data_fn pSendRaw = (diag_callback_send_data_fn)dlsym(dh, "diag_callback_send_data");
+    diag_callback_send_data_hdlc_fn pSendHdlc = (diag_callback_send_data_hdlc_fn)dlsym(dh, "diag_callback_send_data_hdlc");
+    if (atomic_load(&ctx->stop) || !pInit || !pDeInit || !pRegCb || !pSwitch || !pSendRaw)
+        goto close_library;
+    if (!pInit(NULL)) goto close_library;
+    if (atomic_load(&ctx->stop)) goto deinit;
+    pRegCb(sig_diag_aux_cb, ctx);
+    pSwitch(DIAG_CALLBACK_MODE, NULL);
+    usleep(200000);
+
+    /* equip 0x0B (LTE/NR), last_item 0x09ff -> B800/B801/B80A/B80B/B821 */
+    static const uint16_t items[] = { 0x800, 0x801, 0x80A, 0x80B, 0x821 };
+    uint8_t cmd[16 + 512];
+    int clen = sig_diag_build_logmask(cmd, 0x0B, 0x09ff, items,
+                                     (int)(sizeof(items) / sizeof(items[0])));
+    if (!atomic_load(&ctx->stop)) {
+        int rc = pSendRaw(0, cmd, clen);
+        pthread_mutex_lock(&ctx->lock);
+        ctx->raw_sent = true;
+        ctx->raw_rc = rc;
+        pthread_mutex_unlock(&ctx->lock);
+        if (pSendHdlc && !atomic_load(&ctx->stop)) {
+            uint8_t hdlcbuf[2048];
+            int hl = sig_diag_hdlc_frame(cmd, clen, hdlcbuf);
+            rc = pSendHdlc(0, hdlcbuf, hl);
+            pthread_mutex_lock(&ctx->lock);
+            ctx->hdlc_sent = true;
+            ctx->hdlc_rc = rc;
+            pthread_mutex_unlock(&ctx->lock);
+        }
+    }
+    while (!atomic_load(&ctx->stop)) usleep(40000);
+    pSwitch(DIAG_NO_LOGGING_MODE, NULL);
+deinit:
+    pDeInit();
+close_library:
+    dlclose(dh);
+done:
+    stop_diag_router_if_ours(started_router, router);
+    return NULL;
+}
+
+#endif /* SIG_ENABLE_DIAG_AUX */
+
 static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                                 int duration_sec, int max_records, const char *capture_id) {
     SigCapture cap = {0};
@@ -4220,6 +4608,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     if (duration_sec < 0) duration_sec = 0;
     if (duration_sec > 86400) duration_sec = 86400;
     if (max_records <= 0 || max_records > 20000) max_records = SIG_DEFAULT_LIMIT;
+    cap.max_records = (unsigned)max_records;
 
     int lock_fd = open_capture_lock();
     if (lock_fd < 0) {
@@ -4290,7 +4679,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     QmiContext qmi = {0};
     char err[256] = {0};
     time_t started = time(NULL);
-    if (!sig_write_status(&cap, status_json, true, started, duration_sec, 0, 0, 0, 0, "starting")) {
+    if (!sig_write_status(&cap, status_json, true, started, duration_sec, 0, 0, 0, 0, 0, "starting")) {
         close(lock_fd);
         puts("{\"ok\":false,\"error\":\"status_write_failed\"}");
         return 1;
@@ -4299,14 +4688,14 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                          1, 3, 5, &qmi,
                          err, sizeof(err)) != 0) {
         cap.failed = true;
-        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, err);
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, 0, err);
         close(lock_fd);
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
     if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0) {
         cap.failed = true;
-        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, "zlog_arm_failed");
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, 0, "zlog_arm_failed");
         close_qmi_service(&qmi);
         close(lock_fd);
         printf("{\"ok\":false,\"error\":\"zlog_arm_failed\"}\n");
@@ -4322,6 +4711,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     for (size_t i = 0; i < nqueries; i++) {
         uint8_t resp[0x40c];
         int n = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
+        if (n == -2) continue; /* Oversized stale cache record, await the next poll. */
         if (n < 0) { setup_error = "zlog_prime_failed"; break; }
         if (n == 0) continue;
         const uint8_t *raw = resp + 8;
@@ -4347,7 +4737,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     if (setup_error) {
         zte_arm_zlog_switch_cli(qmi.client, qmi.send);
         cap.failed = true;
-        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, setup_error);
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, 0, setup_error);
         close_qmi_service(&qmi);
         close(lock_fd);
         printf("{\"ok\":false,\"error\":\"%s\"}\n", setup_error);
@@ -4357,17 +4747,28 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     static SigAssembler nr_assembler, lte_assembler;
     memset(&nr_assembler, 0, sizeof(nr_assembler));
     memset(&lte_assembler, 0, sizeof(lte_assembler));
-    unsigned count = 0, fragments = 0, errors = 0;
+    unsigned fragments = 0, errors = 0, truncated_errors = 0;
+    struct { uint16_t id, length; uint64_t ts; } error_keys[32] = {{0}};
+    size_t next_error_key = 0;
     unsigned long long raw_bytes = 0;
     const char *reason = "completed";
     uint64_t started_mono = monotonic_ms();
     uint64_t last_status = 0, last_rearm = started_mono;
     cap.ready = true;
-    if (!sig_write_status(&cap, status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running")) {
+    if (!sig_write_status(&cap, status_json, true, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, "running")) {
         reason = "status_write_failed";
         cap.failed = true;
         errors++;
     }
+#ifdef SIG_ENABLE_DIAG_AUX
+    const char *enable_aux = getenv("U60_SIGNALING_DIAG_AUX");
+    SigDiagAuxCtx *aux_ctx = &g_sig_diag_aux;
+    pthread_t aux_tid;
+    if (!cap.failed && !g_stop && enable_aux && strcmp(enable_aux, "1") == 0) {
+        atomic_store(&aux_ctx->stop, false);
+        cap.diag_enabled = pthread_create(&aux_tid, NULL, sig_diag_aux_thread, aux_ctx) == 0;
+    }
+#endif
     while (!g_stop && !cap.failed) {
         uint64_t now_mono = monotonic_ms();
         if (duration_sec > 0 && now_mono - started_mono >= (uint64_t)duration_sec * 1000ULL) {
@@ -4389,11 +4790,35 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             last_rearm = now_mono;
         }
 
+#ifdef SIG_ENABLE_DIAG_AUX
+        if (cap.diag_enabled && !sig_write_can_continue(&cap, sig_diag_aux_drain(aux_ctx, &cap, out), &reason, &errors))
+            break;
+#endif
         bool fresh = false;
         for (size_t i = 0; i < nqueries && !g_stop; i++) {
             uint8_t resp[0x40c];
             int fetched = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
             uint64_t recv_mono_ms = monotonic_ms();
+            if (fetched == -2) {
+                uint16_t id = sig_le16(resp + 10), length = sig_le16(resp + 8);
+                uint64_t ts = (uint64_t)get_le32(resp + 12) | ((uint64_t)get_le32(resp + 16) << 32);
+                bool duplicate = false;
+                for (size_t key = 0; key < sizeof(error_keys) / sizeof(error_keys[0]); key++) {
+                    if (error_keys[key].id == id && error_keys[key].length == length && error_keys[key].ts == ts) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    error_keys[next_error_key].id = id;
+                    error_keys[next_error_key].length = length;
+                    error_keys[next_error_key].ts = ts;
+                    next_error_key = (next_error_key + 1) % (sizeof(error_keys) / sizeof(error_keys[0]));
+                    truncated_errors++;
+                    errors++;
+                }
+                continue;
+            }
             if (fetched < 0) { errors++; continue; }
             if (fetched < 12) continue;
             size_t rlen = (size_t)fetched;
@@ -4439,10 +4864,12 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                          "\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"%s\","
                          "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
                          "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
-                    cap.id, (unsigned long long)recv_mono_ms, count + 1, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
+                    cap.id, (unsigned long long)recv_mono_ms, cap.count + 1, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
                     src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
                     p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
             sig_hex_json(record, p.payload, p.payload_len);
+            if (p.truncated)
+                fprintf(record, ",\"truncated\":true,\"declared_payload_len\":%zu", p.declared_payload_len);
             sig_write_session(record, &p.session);
             fprintf(record, ",\"raw_hex\":");
             sig_hex_json(record, raw, rlen);
@@ -4451,24 +4878,13 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             if (fclose(record) != 0 || !valid) {
                 free(line); reason = "record_format_failed"; errors++; cap.failed = true; break;
             }
-            if (line_len > SIG_BYTE_LIMIT - cap.output_bytes) {
-                free(line); reason = "byte_limit"; g_stop = 1; break;
-            }
-            if (write(fileno(out), line, line_len) != (ssize_t)line_len) {
-                /* Discard any trailing partial JSON record after ENOSPC. */
-                if (ftruncate(fileno(out), (off_t)cap.output_bytes) != 0) errors++;
-                free(line); reason = "output_write_failed"; errors++; cap.failed = true; break;
-            }
+            enum SigWriteResult status = sig_write_record(&cap, out, line, line_len);
             free(line);
-            cap.output_bytes += line_len;
-            count++;
-            if ((int)count >= max_records) {
-                reason = "record_limit";
-                g_stop = 1;
-            }
+            if (!sig_write_can_continue(&cap, status, &reason, &errors)) break;
         }
+        if (strcmp(reason, "completed") != 0) break;
         if (!cap.failed && !g_stop && monotonic_ms() - last_status >= 1000ULL) {
-            if (!sig_write_status(&cap, status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running")) {
+            if (!sig_write_status(&cap, status_json, true, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, "running")) {
                 reason = "status_write_failed"; errors++; cap.failed = true;
             }
             last_status = monotonic_ms();
@@ -4476,15 +4892,39 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
         if (!g_stop) usleep(fresh ? 5000 : 40000);
     }
     if (g_stop && strcmp(reason, "completed") == 0) reason = "stopped";
+#ifdef SIG_ENABLE_DIAG_AUX
+    if (cap.diag_enabled) {
+        atomic_store(&aux_ctx->stop, true);
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 2;
+        cap.diag_shutdown_timeout = pthread_timedjoin_np(aux_tid, NULL, &until) != 0;
+        /* If the vendor worker stalled, retain the last snapshot rather
+         * than waiting on it again. Its queue has static lifetime. */
+        if (pthread_mutex_trylock(&aux_ctx->lock) == 0) {
+            cap.diag_queue_dropped = aux_ctx->dropped;
+            cap.diag_callbacks = aux_ctx->callbacks;
+            cap.diag_valid_frames = aux_ctx->valid_frames;
+            cap.diag_pending = (unsigned)aux_ctx->count;
+            cap.diag_mask_raw_sent = aux_ctx->raw_sent;
+            cap.diag_mask_hdlc_sent = aux_ctx->hdlc_sent;
+            cap.diag_mask_raw_rc = aux_ctx->raw_rc;
+            cap.diag_mask_hdlc_rc = aux_ctx->hdlc_rc;
+            cap.diag_mask_acks = aux_ctx->mask_acks;
+            cap.diag_mask_rejected = aux_ctx->mask_rejected;
+            pthread_mutex_unlock(&aux_ctx->lock);
+        }
+    }
+#endif
     if (fclose(out) != 0) { reason = "output_write_failed"; errors++; cap.failed = true; }
     zte_arm_zlog_switch_cli(qmi.client, qmi.send);
-    if (!sig_write_status(&cap, status_json, false, started, duration_sec, count, fragments, errors, raw_bytes, reason)) {
+    if (!sig_write_status(&cap, status_json, false, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, reason)) {
         reason = "status_write_failed"; cap.failed = true;
     }
     close_qmi_service(&qmi);
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
-    printf("{\"ok\":%s,\"count\":%u,\"reason\":\"%s\"}\n", cap.failed ? "false" : "true", count, reason);
+    printf("{\"ok\":%s,\"count\":%u,\"reason\":\"%s\"}\n", cap.failed ? "false" : "true", cap.count, reason);
     return cap.failed ? 1 : 0;
 }
 
@@ -4726,7 +5166,7 @@ static int cmd_nfc_set(bool enable, const char *ssid, const char *enc, const cha
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|hst-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
@@ -4737,6 +5177,8 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "ca-info") == 0) {
         bool dump_raw = (argc >= 3 && strcmp(argv[2], "--raw") == 0);
         return cmd_ca_info(dump_raw);
+    } else if (strcmp(cmd, "hst-info") == 0) {
+        return cmd_hst_info();
     } else if (strcmp(cmd, "lock-lte") == 0 && argc >= 4) {
         return cmd_cell_lock_lte(true, (uint16_t)strtoul(argv[2], NULL, 10), (uint32_t)strtoul(argv[3], NULL, 10));
     } else if (strcmp(cmd, "unlock-lte") == 0) {

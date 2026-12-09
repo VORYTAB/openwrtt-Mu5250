@@ -670,6 +670,50 @@ const methods = {
 				}
 			}
 
+			/* U60 Pro / SDX75: dynamically enumerate active USB Ethernet, USB Gadget LAN & cellular WAN ports when board.json has none */
+			if (length(ports) == 0) {
+				let seen = {};
+				let netdevs = sort(lsdir('/sys/class/net') || []);
+
+				for (let nd in netdevs) {
+					if (!match(nd, /^eth\d+$/))
+						continue;
+					let lnk = readlink(`/sys/class/net/${nd}`) || '';
+					if (index(lnk, 'xhci') >= 0 || index(lnk, 'usb') >= 0) {
+						push(ports, { role: 'lan', device: nd });
+						seen[nd] = true;
+					}
+				}
+
+				let act_uif = trim(readfile('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname') || '');
+				if (act_uif != '' && index(act_uif, '(') < 0 && index(act_uif, ' ') < 0 && !seen[act_uif] &&
+				    (access(`/sys/class/net/${act_uif}`) || readlink(`/sys/class/net/${act_uif}`) != null)) {
+					push(ports, { role: 'lan', device: act_uif });
+					seen[act_uif] = true;
+				} else {
+					for (let uif in [ 'ncm0', 'ecm0', 'rndis0', 'usb0' ]) {
+						if (seen[uif]) continue;
+						let lnk = readlink(`/sys/class/net/${uif}`) || '';
+						if (lnk != '' && index(lnk, 'xhci') < 0) {
+							push(ports, { role: 'lan', device: uif });
+							seen[uif] = true;
+							break;
+						}
+					}
+				}
+
+				for (let wif in [ 'rmnet_eth0', 'rmnet_data0' ]) {
+					if (seen[wif]) continue;
+					if (access(`/sys/class/net/${wif}`)) {
+						if (wif == 'rmnet_eth0' && trim(readfile('/sys/class/net/rmnet_eth0/operstate') || '') == 'down')
+							continue;
+						push(ports, { role: 'wan', device: wif });
+						seen[wif] = true;
+						break;
+					}
+				}
+			}
+
 			return { result: ports };
 		}
 	},

@@ -110,6 +110,60 @@ class SignalingDecodeTest(unittest.TestCase):
         self.assertTrue(DECODER["carries_ciphered_nas"]({"nas-Container-r15": ciphered_eps}))
         self.assertFalse(DECODER["carries_ciphered_nas"]({"otherOctets": ciphered_eps}))
 
+
+    def test_nas_hints_follow_capture_time_and_ignore_authentication(self):
+        from unittest.mock import patch
+        globals_ = DECODER['decode_names'].__globals__
+        with tempfile.NamedTemporaryFile('w+', encoding='utf-8') as f:
+            rows = []
+            def row(seq, t, payload, layer='NAS', capture='a', **kwargs):
+                rows.append(dict(seq=seq, recv_mono_ms=t, capture_id=capture,
+                                 payload_hex=payload, rat='NR', layer=layer, **kwargs))
+            row(1, 100, '7e005601', direction='downlink')
+            row(2, 101, '00', 'RRC', direction='uplink', channel='UL_DCCH')
+            row(3, 102, '2e0101c200', direction='downlink')
+            row(4, 103, '00', 'RRC', direction='uplink', channel='UL_DCCH')
+            row(5, 200, '7e0355667788027e005d01', direction='downlink')
+            row(6, 201, '', direction='uplink', diag_observed=True, diag_seq=19)
+            row(7, 2200, '3a053f02555de66e82ccc43b80', 'RRC', direction='uplink', channel='UL_DCCH')
+            row(8, 2201, rows[6]['payload_hex'], 'RRC', direction='uplink', channel='UL_DCCH')
+            row(9, 2300, '7e004201', direction='downlink')
+            row(10, 2301, '00', 'RRC', capture='b', direction='uplink', channel='UL_DCCH')
+            for r in rows:
+                f.write(json.dumps(r) + '\n')
+            f.flush()
+            index = DECODER['CaptureIndex']()
+            with open(f.name, 'rb') as handle:
+                index.refresh(handle)
+            detail = DECODER['decode_rrc'](rows[6])
+            self.assertTrue(detail['decoded'])
+            self.assertEqual(detail['nas_security_types'], [4])
+            key = DECODER['detail_cache_key'](rows[6])
+            with patch.dict(globals_, CAPTURE_INDEX=index, NAME_CACHE={key: (detail['name'], None, detail)},
+                            DETAIL_CACHE={key: json.dumps(detail).encode()}, CAPTURE_PATH=f.name):
+                for seq in (2, 4, 8, 10):
+                    self.assertNotIn('inferred_name', DECODER['with_nas_hint'](rows[seq - 1], detail))
+                self.assertNotIn('inferred_name', DECODER['with_nas_hint'](
+                    rows[6], dict(detail, nas_security_types=[2])))
+                result = DECODER['worker_response']('7', None)
+                self.assertEqual(result['record']['name'], detail['name'])
+                self.assertEqual(result['detail']['inferred_name'], '可能是 Security Mode Complete')
+                self.assertEqual(result['detail']['inference_seq'], 5)
+                self.assertEqual(result['detail']['inference_delay_ms'], 2000)
+                self.assertNotIn('inferred_name', detail)
+                class Lane:
+                    def enqueue_name(self, key, record):
+                        self_arg.assertFalse(record.get('diag_observed', False))
+                self_arg = self
+                result = DECODER['decode_names'](f.name, 20, Lane())
+                self.assertEqual(result['metadata']['7']['inferred_name'], '可能是 Security Mode Complete')
+                self.assertNotIn('inferred_name', result['metadata']['8'])
+                diag = DECODER['worker_response']('6', None)
+                self.assertEqual(diag['record']['diag_seq'], 19)
+                self.assertEqual(diag['detail']['reason'], 'diag_metadata_only')
+                self.assertFalse(diag['detail']['decoded'])
+                self.assertNotIn('nas_encrypted', diag['detail'])
+
     def test_json_value_bool_and_bitstring_tuples(self):
         json_value = DECODER["json_value"]
         self.assertEqual(json_value((True, 5)), [True, 5])

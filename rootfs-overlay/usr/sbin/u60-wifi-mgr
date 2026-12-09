@@ -1593,6 +1593,7 @@ function get_live_status(opts) {
 
 	let usb_ports = {};
 	let usb_if_proto = {};
+	let usb_if_speed = {};
 	let f1_lnk = fs.readlink('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1') || '';
 	let active_usb_proto = 'USB-CDC-NCM';
 	if (index(f1_lnk, 'rndis') >= 0) active_usb_proto = 'USB-RNDIS';
@@ -1608,10 +1609,11 @@ function get_live_status(opts) {
 			usb_if_proto[fn_if] = fn_entry[1];
 	}
 	let resolve_usb_proto = function(ifname) {
+		if (usb_if_proto[ifname || '']) return usb_if_proto[ifname];
 		if (ifname == 'ncm0') return 'USB-CDC-NCM';
 		if (ifname == 'ecm0') return 'USB-CDC-ECM';
 		if (ifname == 'rndis0') return 'USB-RNDIS';
-		return usb_if_proto[ifname || ''] || active_usb_proto;
+		return active_usb_proto;
 	};
 	let any_usb_carrier = false;
 	const USB_PEER_CACHE = '/tmp/u60-usb-peer.json';
@@ -1643,6 +1645,22 @@ function get_live_status(opts) {
 			if (pno > 0) usb_ports['' + pno] = uif;
 		}
 	}
+	// Also detect active external USB Host Ethernet NICs (e.g. RTL8156 2.5G / AX88179 -> eth0) bridged in br-lan
+	for (let eif in (fs.lsdir('/sys/class/net') || [])) {
+		if (!match(eif, /^eth\d+$/)) continue;
+		let elnk = fs.readlink(`/sys/class/net/${eif}`) || '';
+		if (index(elnk, 'xhci') < 0 && index(elnk, 'usb') < 0) continue;
+		if (trim(fs.readfile(`/sys/class/net/${eif}/carrier`) || '') != '1') continue;
+		let pstr = trim(fs.readfile(`/sys/class/net/${eif}/brport/port_no`) || '');
+		let pno = (substr(pstr, 0, 2) == '0x') ? hex(substr(pstr, 2)) : int(pstr);
+		let espd = int(trim(fs.readfile(`/sys/class/net/${eif}/speed`) || '0'));
+		if (espd > 0) usb_if_speed[eif] = espd;
+		usb_if_proto[eif] = (espd >= 2500) ? 'USB-2.5G 有线' : ((espd >= 1000) ? 'USB-1G 有线' : 'USB 有线网卡');
+		if (pno > 0) {
+			any_usb_carrier = true;
+			usb_ports['' + pno] = eif;
+		}
+	}
 
 	if (any_usb_carrier) {
 		let usb_fdb = {};
@@ -1670,6 +1688,7 @@ function get_live_status(opts) {
 			seen_wired[mac] = true;
 			let ls = leases[mac] || {};
 			let uproto = resolve_usb_proto(iface);
+			let spd_mbps = usb_if_speed[iface || ''] || usb_mbps;
 			let item = {
 				mac,
 				iface,
@@ -1679,9 +1698,9 @@ function get_live_status(opts) {
 				ip: ip_hint || ls.ip || '',
 				hostname: ls.hostname || (uproto + ' 终端'),
 				signal_dbm: 0,
-				tx_mbps: usb_mbps,
-				rx_mbps: usb_mbps,
-				rate_mbps: usb_mbps
+				tx_mbps: spd_mbps,
+				rx_mbps: spd_mbps,
+				rate_mbps: spd_mbps
 			};
 			last_wired_peer = item;
 			push(clients, item);
@@ -1861,7 +1880,7 @@ function apply_wifi() {
 	}
 	if (expected > 0) sleep(800); // Let hostapd AP-CSA-FINISHED complete before applying txpower limit
 
-	// Apply explicit TX power limits and bridge enslavement for USB multi-OS + AP interfaces
+	// Apply explicit TX power limits and bridge enslavement for USB multi-OS + external USB Ethernet + AP interfaces
 	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'usb2', 'usb3', 'ncm0']) {
 		let ulnk = fs.readlink(`/sys/class/net/${uif}`);
 		if (ulnk) {
@@ -1869,6 +1888,12 @@ function apply_wifi() {
 				continue;
 			sh_rc(`ip link set dev ${uif} master br-lan; ip link set dev ${uif} up`);
 		}
+	}
+	for (let eif in (fs.lsdir('/sys/class/net') || [])) {
+		if (!match(eif, /^eth\d+$/)) continue;
+		let elnk = fs.readlink(`/sys/class/net/${eif}`) || '';
+		if (index(elnk, 'xhci') >= 0 || index(elnk, 'usb') >= 0)
+			sh_rc(`ip link set dev ${eif} master br-lan; ip link set dev ${eif} up`);
 	}
 	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
 	for (let ifn in ['wlan0', 'wlan2']) {

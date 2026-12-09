@@ -251,7 +251,80 @@ def carries_ciphered_nas(value, in_nas=False):
     return in_nas and isinstance(value, (bytes, bytearray)) and ciphered_nas(value)
 
 
+
+# NAS procedure context is derived from capture order and the device's
+# monotonic receive time. Cached protocol decodes contain no context.
+NAS_HINTS = {
+    0x5D: (2000, 4, "Security Mode Complete"),
+    0x42: (3000, 2, "Registration Complete"),
+}
+
+
+def nas_context_marker(record):
+    if record.get('rat') != 'NR' or record.get('diag_observed') or record.get('truncated'):
+        return None
+    if record.get('layer') == 'RRC':
+        # A previous UL-DCCH may already contain the response. Treat it as
+        # a boundary even when its payload has not been decoded yet.
+        if record.get('direction') == 'uplink' and record.get('channel') == 'UL_DCCH':
+            return 0
+        return None
+    if record.get('layer') not in ('NAS', '5GMM', '5GSM'):
+        return None
+    if record.get('direction') != 'downlink':
+        return 0
+    try:
+        payload = bytes.fromhex(record.get('payload_hex', ''))
+    except (TypeError, ValueError):
+        return 0
+    # 5GMM Security Mode Command may use integrity-only protection with a
+    # new security context (type 3). The inner plain header is then visible.
+    if len(payload) >= 11 and payload[:2] == b'\x7e\x03' and payload[7:10] == b'\x7e\x00\x5d':
+        payload = payload[7:]
+    if len(payload) >= 4 and payload[:2] == b'\x7e\x00' and payload[2] in NAS_HINTS:
+        return payload[2]
+    return 0
+
+
+def diag_metadata_detail(record):
+    return {
+        'decoded': False, 'reason': 'diag_metadata_only',
+        'name': record.get('name') or 'DIAG 观测（内容未知）',
+        'message': '仅采集到 DIAG 日志头。消息载荷和具体类型不可用。',
+    }
+
+
+def rrc_nas_security_types(value, in_nas=False):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from rrc_nas_security_types(child, in_nas or key.lower().startswith(NAS_FIELD_PREFIXES))
+    elif isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
+        yield from rrc_nas_security_types(value[1], in_nas or value[0].lower().startswith(NAS_FIELD_PREFIXES))
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from rrc_nas_security_types(child, in_nas)
+    elif in_nas and isinstance(value, (bytes, bytearray)) and len(value) >= 8 and value[0] == 0x7e:
+        yield value[1] & 0x0f
+
+
 def decode_rrc(record):
+    if record.get("truncated"):
+        result = {"decoded": False, "reason": "truncated_rrc", "name": "RRC OTA (truncated)",
+                  "message": "基带日志只返回了部分 RRC 载荷。"}
+        if (record.get("rat"), record.get("version"), record.get("pdu_id"),
+                record.get("channel"), record.get("segment_id")) == ("NR", 26, 9, "UL_DCCH", 0):
+            # TS 38.331 UL-DCCH-MessageType starts with a one-bit outer
+            # choice followed by the four-bit c1 index. Index 9 is the
+            # ueCapabilityInformation alternative in the bundled schema.
+            try:
+                prefix = bytes.fromhex(record.get("payload_hex", "")[:2])
+            except (TypeError, ValueError):
+                prefix = b""
+            if prefix and prefix[0] >> 3 == 9:
+                result.update(name="ueCapabilityInformation (truncated)",
+                              rrc_prefix_type="ueCapabilityInformation",
+                              message="已从 RRC 消息选择位识别类型，能力字段仍待完整载荷。")
+        return result
     rat = record.get("rat")
     channel = record.get("channel")
     candidates = {"NR": NR_RRC_TYPES, "LTE": LTE_RRC_TYPES}.get(rat, {}).get(channel)
@@ -259,7 +332,8 @@ def decode_rrc(record):
         return {
             "decoded": False,
             "reason": "unsupported_rrc_channel",
-            "message": "当前 RRC 信道或 PDU 暂不支持 ASN.1 解码，已保留原始数据。",
+            "message": "RRC 信道未映射（日志 %s，版本 %s，PDU %s），已保留原始数据。" % (
+                record.get('log_id', '?'), record.get('version', '?'), record.get('pdu_id', '?')),
         }
 
     payload = bytes.fromhex(record.get("payload_hex", ""))
@@ -284,6 +358,8 @@ def decode_rrc(record):
             if name:
                 result["name"] = name
             if carries_ciphered_nas(value):
+                if rat == 'NR':
+                    result['nas_security_types'] = list(rrc_nas_security_types(value))
                 result.update(
                     name=(name or type_name) + " / NAS（已加密）",
                     nas_encrypted=True,
@@ -450,6 +526,8 @@ class CaptureIndex:
         self.prefix = b''
         self.mtime = None
         self.entries = {}
+        self.context = {}
+        self.last_nas = None
         self.pending = False
 
     def refresh(self, handle):
@@ -490,11 +568,39 @@ class CaptureIndex:
                 key = detail_cache_key(record)
             except (ValueError, TypeError, RecursionError):
                 continue
-            eligible = record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS
+            eligible = not record.get('diag_observed') and (record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
             self.entries[seq] = (start, len(line), key, eligible)
+            identity = record.get('capture_id')
+            received = record.get('recv_mono_ms')
+            if isinstance(identity, str) and identity and type(received) is int and received >= 0:
+                self.context[seq] = (identity, received, self.last_nas, record.get('direction'), record.get('layer'))
+                marker = nas_context_marker(record)
+                if marker is not None:
+                    self.last_nas = (identity, seq, received, marker)
+            else:
+                self.context.pop(seq, None)
+                self.last_nas = None
             if len(self.entries) > INDEX_LIMIT:
-                self.entries.pop(next(iter(self.entries)))
+                oldest = next(iter(self.entries))
+                self.entries.pop(oldest)
+                self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
+
+    def nas_hint(self, seq, identity, received):
+        if not isinstance(identity, str) or not identity or type(received) is not int:
+            return None
+        source = self.context.get(seq)
+        if source is None or source[:2] != (identity, received) or source[2] is None:
+            return None
+        capture, prior_seq, prior_time, marker = source[2]
+        if capture != identity or prior_seq >= seq or marker not in NAS_HINTS:
+            return None
+        window, security_type, label = NAS_HINTS[marker]
+        delta = received - prior_time
+        if 0 < delta <= window:
+            return {'inferred_name': '可能是 ' + label, 'inference_seq': prior_seq,
+                    'inference_delay_ms': delta, 'security_type': security_type}
+        return None
 
     def read(self, handle, seq):
         entry = self.entries.get(seq)
@@ -551,6 +657,7 @@ def detail_cache_key(record):
         record.get("channel"),
         record.get("version"),
         record.get("pdu_id"),
+        record.get("truncated", False),
         record.get("payload_hex", ""),
     ]
     raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -568,6 +675,8 @@ def cached_detail(key):
 
 def decode_record_cached(record):
     global DETAIL_CACHE_BYTES
+    if record.get('diag_observed') is True:
+        return diag_metadata_detail(record), False
     key = detail_cache_key(record)
     cached = cached_detail(key)
     if cached is not None:
@@ -599,7 +708,7 @@ def decode_record_cached(record):
             DETAIL_CACHE[key] = encoded
             DETAIL_CACHE_BYTES += len(encoded)
         NAME_CACHE[key] = (detail.get('name'), detail.get('direction'),
-                           {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text') if k in detail})
+                           {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_security_types') if k in detail})
         if len(NAME_CACHE) > NAME_CACHE_LIMIT:
             NAME_CACHE.pop(next(iter(NAME_CACHE)))
     with STATE_LOCK:
@@ -658,12 +767,18 @@ class DecodeLane:
 def decode_names(path, limit, lane=None):
     names, directions, metadata = {}, {}, {}
     misses = []
+    contexts = {}
     with INDEX_LOCK:
         try:
             with open(path, 'rb') as handle:
                 CAPTURE_INDEX.refresh(handle)
                 rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
                 for seq, (_, _, key, eligible) in rows:
+                    context = CAPTURE_INDEX.context.get(seq)
+                    if context is not None:
+                        identity, received, _, direction, layer = context
+                        hint = CAPTURE_INDEX.nas_hint(seq, identity, received) if (direction, layer) == ('uplink', 'RRC') else None
+                        contexts[seq] = (identity, hint)
                     if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
                         record = CAPTURE_INDEX.read(handle, seq)
                         if record is not None:
@@ -684,8 +799,15 @@ def decode_names(path, limit, lane=None):
                 names[str(seq)] = name
             if direction:
                 directions[str(seq)] = direction
-            if fields:
-                metadata[str(seq)] = fields
+            identity, hint = contexts.get(seq, (None, None))
+            if name or direction or fields:
+                item = dict(fields or {})
+                if identity is not None:
+                    item['capture_id'] = identity
+                if hint and name and name.startswith('ulInformationTransfer / ') and item.get('nas_security_types') == [hint['security_type']]:
+                    item.update({k: v for k, v in hint.items() if k != 'security_type'})
+                item.pop('nas_security_types', None)
+                metadata[str(seq)] = item
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
             'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
@@ -725,6 +847,19 @@ def parse_command(frame):
     return command
 
 
+def with_nas_hint(record, detail):
+    if (record.get('rat'), record.get('layer'), record.get('channel'), record.get('direction')) != (
+            'NR', 'RRC', 'UL_DCCH', 'uplink') or not detail.get('nas_encrypted'):
+        return detail
+    if not (detail.get('name') or '').startswith('ulInformationTransfer / '):
+        return detail
+    with INDEX_LOCK:
+        hint = CAPTURE_INDEX.nas_hint(record['seq'], record.get('capture_id'), record.get('recv_mono_ms'))
+    if hint and detail.get('nas_security_types') == [hint['security_type']]:
+        return dict(detail, **{k: v for k, v in hint.items() if k != 'security_type'})
+    return detail
+
+
 def worker_response(command, lane):
     if command == 'PING':
         with STATE_LOCK:
@@ -740,6 +875,8 @@ def worker_response(command, lane):
     if record is None:
         return {'ok': False, 'error': 'index_pending' if pending else 'record_not_found',
                 'seq': sequence}
+    if record.get('diag_observed') is True:
+        return {'ok': True, 'record': record, 'detail': diag_metadata_detail(record)}
     detail = cached_detail(detail_cache_key(record))
     cache_hit = detail is not None
     if not cache_hit:
@@ -753,6 +890,7 @@ def worker_response(command, lane):
             detail, cache_hit = outcome[0]
         finally:
             lane.detail_slots.release()
+    detail = with_nas_hint(record, detail)
     if detail.get("name"):
         record["name"] = detail["name"]
     if detail.get("direction"):
@@ -926,6 +1064,7 @@ def main():
             print(json.dumps({"ok": False, "error": "record_not_found", "seq": sequence}))
             return 3
         detail, _ = decode_record_cached(record)
+        detail = with_nas_hint(record, detail)
         if detail.get("name"):
             record["name"] = detail["name"]
         if detail.get("direction"):

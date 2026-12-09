@@ -1115,30 +1115,25 @@ if (cmd == 'signaling') {
 					log_id: r.log_id, rat: r.rat, layer: r.layer,
 					direction: r.direction, channel: r.channel, name: r.name,
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
-					length: int(r.length || 0, 10)
+					length: int(r.length || 0, 10),
+					truncated: r.truncated, declared_payload_len: r.declared_payload_len,
+					diag_observed: r.diag_observed, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
 		}
 		let st = sig_state();
 		if (st.decoder_warm && length(items) > 0) {
 			let named = sig_worker_call(`NAMES ${limit}`);
-			if (named.ok && type(named.names) == 'object') {
-				for (let r in items) {
-					let decoded_name = named.names['' + r.seq];
-					if (decoded_name) r.name = decoded_name;
-				}
-			}
 			if (named.ok && type(named.metadata) == 'object') {
 				for (let r in items) {
-					let meta = named.metadata['' + r.seq];
-					if (meta) for (let field in ['psi', 'pti', 'cause_code', 'cause_text'])
+					if (r.diag_observed) continue;
+					let key = '' + r.seq;
+					let meta = named.metadata[key];
+					if (!meta || (r.capture_id && meta.capture_id != r.capture_id)) continue;
+					if (named.names && named.names[key]) r.name = named.names[key];
+					if (named.directions && named.directions[key]) r.direction = named.directions[key];
+					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms'])
 						if (meta[field] != null) r[field] = meta[field];
-				}
-			}
-			if (named.ok && type(named.directions) == 'object') {
-				for (let r in items) {
-					let decoded_direction = named.directions['' + r.seq];
-					if (decoded_direction) r.direction = decoded_direction;
 				}
 			}
 		}
@@ -1162,8 +1157,8 @@ if (cmd == 'signaling') {
 			print(sprintf('%J\n', {
 				ok: true, record: rec,
 				detail: {
-					decoded: false, reason: 'decoder_unavailable',
-					message: '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
+					decoded: false, reason: rec.diag_observed ? 'diag_metadata_only' : 'decoder_unavailable',
+					message: rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用。' : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
 				}
 			}));
 			exit(0);

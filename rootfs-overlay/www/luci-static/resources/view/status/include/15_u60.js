@@ -73,6 +73,9 @@ return baseclass.extend({
 				E('span', {
 					'style': 'display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px;color:#fff;background:' + sigColor
 				}, [ st.airplane_mode ? '飞行模式' : ((m.operator_zh || '搜索网络中') + ' · ' + (m.rat || '5G')) ]),
+				(!st.airplane_mode && m.hst_mode) ? E('span', {
+					'style': 'display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px;color:#0ea5e9;background:rgba(14,165,233,0.16);border:1px solid rgba(56,189,248,0.48);'
+				}, [ '高铁模式' ]) : '',
 				E('span', { 'style': 'font-weight:600;' }, [
 					'频段 ' + (st.airplane_mode ? '--' : (m.band || '--')) + (!st.airplane_mode && m.bandwidth_mhz ? ' (' + m.bandwidth_mhz + ' MHz)' : '') +
 					' · PCI ' + (!st.airplane_mode && m.pci != null ? m.pci : '--')

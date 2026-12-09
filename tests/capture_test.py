@@ -73,6 +73,24 @@ class CaptureTests(unittest.TestCase):
                 for name in ('records', 'status', 'capture.lock'):
                     self.assertEqual(stat.S_IMODE(Path(root, name).stat().st_mode), 0o600)
 
+    def test_truncated_error_dedup(self):
+        """Item 7: a repeatedly-fetched truncated B821 record must count as a
+        single error (signature dedup), not one error per poll. The fixture
+        returns the same truncated signature on every zlog fetch for the full
+        2 s window, so without dedup errors would climb into the hundreds."""
+        with tempfile.TemporaryDirectory() as root:
+            r = self.invoke(root, 'trunc_dedup')
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            status = json.loads(Path(root, 'status').read_text())
+            self.assertEqual(status['reason'], 'duration')
+            self.assertTrue(status['ok'])
+            # The same truncated record is fetched hundreds of times but must
+            # collapse to exactly one truncated_errors and one contributing error.
+            self.assertEqual(status['truncated_errors'], 1)
+            self.assertLessEqual(status['errors'], 1)
+            self.assertEqual(status['count'], 0)
+            self.assertIn('truncated_errors', status)
+
     def test_session_metadata_in_jsonl(self):
         def transport(pdu, mt='68', ies=''):
             return f'7e00{mt}01{len(bytes.fromhex(pdu)):04x}{pdu}{ies}'

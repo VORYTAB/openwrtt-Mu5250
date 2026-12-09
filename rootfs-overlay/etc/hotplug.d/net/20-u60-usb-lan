@@ -72,8 +72,41 @@ case "$INTERFACE" in
 			fi
 		fi
 		;;
+	eth[0-9]*)
+		# External USB Host Ethernet NICs (e.g. RTL8156 2.5G / AX88179 / AQC111 on xHCI)
+		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
+			case "$devpath" in
+				*xhci*|*usb*)
+					if [ -d /sys/class/net/br-lan ] && [ ! -L "/sys/class/net/$INTERFACE/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$INTERFACE" ]; then
+						ip link set dev "$INTERFACE" master br-lan 2>/dev/null || :
+					fi
+					ip link set dev "$INTERFACE" txqueuelen 2000 2>/dev/null || :
+					ip link set dev "$INTERFACE" up 2>/dev/null || :
+					for rxq in /sys/class/net/$INTERFACE/queues/rx-*; do
+						[ -d "$rxq" ] || continue
+						echo d > "$rxq/rps_cpus" 2>/dev/null || :
+						echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || :
+					done
+					;;
+			esac
+		fi
+		;;
 	br-lan)
 		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			for eif in /sys/class/net/eth[0-9]*; do
+				[ -e "$eif" ] || continue
+				ename="${eif##*/}"
+				epath="$(readlink "$eif" 2>/dev/null || :)"
+				case "$epath" in
+					*xhci*|*usb*)
+						if [ ! -L "/sys/class/net/$ename/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$ename" ]; then
+							ip link set dev "$ename" master br-lan 2>/dev/null || :
+						fi
+						ip link set dev "$ename" txqueuelen 2000 up 2>/dev/null || :
+						;;
+				esac
+			done
 			if [ -d /sys/class/net/wlan2 ] && [ ! -d /sys/class/net/wlan2/brport ] && [ -f /var/run/hostapd-u60/wlan2.conf ]; then
 				ip link set dev wlan2 master br-lan 2>/dev/null || :
 			fi

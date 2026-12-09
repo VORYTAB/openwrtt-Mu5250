@@ -407,10 +407,10 @@ return view.extend({
 		var q = String((document.getElementById('u60-sig-flt-q') || {}).value || '').toLowerCase().trim();
 		return (this.sigItems || []).filter(function(r) {
 			if (rat !== 'all' && r.rat !== rat) return false;
-			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && String(r.name || '').indexOf('NAS（已加密）') >= 0)) return false;
+			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || String(r.name || '').indexOf('NAS（已加密）') >= 0))) return false;
 			if (dir !== 'all' && r.direction !== dir) return false;
 			if (q) {
-				var hay = [ r.name, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
+				var hay = [ r.name, r.inferred_name, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
 				if (hay.indexOf(q) < 0) return false;
 			}
 			return true;
@@ -436,6 +436,10 @@ return view.extend({
 		if (stats) {
 			stats.textContent = '已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
+				(st.diag_enabled ? ('  ·  DIAG 回调 ' + Number(st.diag_callbacks || 0) + ' / 有效帧 ' + Number(st.diag_valid_frames || 0) + ' / 记录 ' + Number(st.diag_observed || 0)) : '') +
+				(st.diag_enabled && st.diag_mask_acks != null ? ('  ·  掩码应答 ' + Number(st.diag_mask_acks) + ' / 拒绝 ' + Number(st.diag_mask_rejected || 0)) : '') +
+				(st.diag_queue_dropped ? ('  ·  DIAG 队列丢弃 ' + Number(st.diag_queue_dropped)) : '') +
+				(st.diag_shutdown_timeout ? '  ·  DIAG 退出超时' : '') +
 				(running && Number(st.duration_sec || 0) > 0 ? ('  ·  剩余 ' + Number(st.remaining_sec || 0) + ' 秒') : '');
 		}
 		if (btnToggle) {
@@ -486,7 +490,7 @@ return view.extend({
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.capture_id, r.seq, r.name, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.diag_seq, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -537,12 +541,13 @@ return view.extend({
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
 					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
-					isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '加密安全头' ]) : ''
+					r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ]) : (isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '加密安全头' ]) : ''),
+					r.inferred_name ? E('div', {}, [ '时序提示 · ' + r.inferred_name ]) : ''
 				]),
 				E('td', { 'class': 'td u60-ns-mono' }, [
 					(r.pci || r.arfcn) ? (present(r.pci) + ' / ' + present(r.arfcn)) : '--'
 				]),
-				E('td', { 'class': 'td u60-ns-mono' }, [ Number(r.length || 0) + ' B' ]),
+				E('td', { 'class': 'td u60-ns-mono' }, [ r.diag_observed ? '—' : Number(r.length || 0) + ' B' ]),
 				E('td', { 'class': 'td right' }, [
 					E('button', {
 						'class': 'cbi-button cbi-button-action',
@@ -572,8 +577,12 @@ return view.extend({
 			tree.appendChild(E('li', { 'class': 'u60-ns-tree-empty' }, [ '暂无结构化解码树，请切换至十六进制或 JSON 页签查看原始字节。' ]));
 
 		var textRaw = detail.text || '';
-		var jsonRaw = JSON.stringify({ record: rec, decoded: detail.decoded, nas_encrypted: !!detail.nas_encrypted, value: detail.value, reason: detail.reason }, null, 2);
-		var hexRaw = '净载荷 (' + Number(rec.length || 0) + ' 字节)\n' + hexDump(rec.payload_hex) + '\n\n完整原始 ZLOG 记录 (' + Number(rec.record_len || 0) + ' 字节)\n' + hexDump(rec.raw_hex);
+		var jsonRaw = JSON.stringify({ record: rec, decoded: detail.decoded, nas_encrypted: !!detail.nas_encrypted, value: detail.value, reason: detail.reason, inferred_name: detail.inferred_name, inference_seq: detail.inference_seq, inference_delay_ms: detail.inference_delay_ms }, null, 2);
+		var payloadLength = Number(rec.length || 0) + ' B';
+		if (rec.truncated && rec.declared_payload_len != null)
+			payloadLength = Number(rec.length || 0) + ' / ' + Number(rec.declared_payload_len) + ' B（已截断）';
+		var recordLabel = rec.truncated ? '原始 ZLOG 记录前段' : '完整原始 ZLOG 记录';
+		var hexRaw = rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用。' : '净载荷 (' + payloadLength + ')\n' + hexDump(rec.payload_hex) + '\n\n' + recordLabel + ' (' + Number(rec.record_len || 0) + ' 字节)\n' + hexDump(rec.raw_hex);
 		var textPre = E('pre', {}, [ textRaw || '暂无可读解码文本' ]);
 		var jsonPre = E('pre', {}, [ jsonRaw ]);
 		var hexPre = E('pre', { 'class': 'hex' }, [ hexRaw ]);
@@ -702,7 +711,7 @@ return view.extend({
 			metaBox('协议层 / 信道', present(rec.layer) + ' / ' + present(rec.channel)),
 			metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id)),
 			metaBox('PCI / ARFCN', (rec.pci || rec.arfcn) ? (present(rec.pci) + ' / ' + present(rec.arfcn)) : '--'),
-			metaBox('净载荷长度', Number(rec.length || 0) + ' B'),
+			...(rec.diag_observed ? [metaBox('DIAG 序号', rec.diag_seq), metaBox('DIAG 日志项长度', rec.diag_item_len ?? rec.declared_payload_len)] : [metaBox('净载荷长度', payloadLength)]),
 			metaBox('ASN.1 / 解码器', present(detail.asn1_type || detail.decoder || detail.decoder_class))
 		);
 
@@ -716,6 +725,7 @@ return view.extend({
 				E('button', { 'class': 'cbi-button cbi-button-neutral', 'style': 'padding:3px 10px;font-size:12px;', 'click': ui.hideModal }, [ '关闭' ])
 			]),
 			E('div', { 'class': 'u60-ns-detail-meta' }, metaItems),
+			(detail.inferred_name ? E('div', { 'class': 'u60-ns-warnbox' }, [ '时序提示 · ' + detail.inferred_name + '（依据 #' + detail.inference_seq + '，间隔 ' + detail.inference_delay_ms + ' ms）' ]) : ''),
 			(detail.nas_encrypted || !detail.decoded || detail.message)
 				? E('div', { 'class': 'u60-ns-warnbox' }, [ detail.message || detail.reason || '该信令包含未完全解码字段，原始字节已完整保留。' ])
 				: '',

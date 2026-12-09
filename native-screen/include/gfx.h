@@ -125,6 +125,7 @@ void gfx_qr(gfx_ctx_t *g, int x, int y, int box_px, const char *payload);
 void gfx_status_signal(gfx_ctx_t *g, int x, int cy, int bars, gfx_col_t col);
 void gfx_status_data_arrows(gfx_ctx_t *g, int x, int cy, int wan_up, int ul_active, int dl_active, gfx_col_t col);
 void gfx_status_repeater(gfx_ctx_t *g, int x, int cy, int ok, gfx_col_t col, int is_light);
+void gfx_status_hst(gfx_ctx_t *g, int x, int cy, gfx_col_t col, int is_light);
 void gfx_status_airplane(gfx_ctx_t *g, float cx, float cy, gfx_col_t col);
 void gfx_sim_dots(gfx_ctx_t *g, int x, int cy, gfx_col_t col);
 void gfx_status_battery(gfx_ctx_t *g, int x, int cy, int pct, int plugged, int charging, int is_light);

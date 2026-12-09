@@ -1154,6 +1154,7 @@
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <span class="badge ${air ? 'b-amber' : 'b-green'}" id="hm-rat">${air ? '飞行模式' : esc(m.rat || '5G')}</span>
             <span class="badge b-amber" id="hm-roam" style="${(!air && m.roaming) ? '' : 'display:none;'}">R</span>
+            <span class="badge b-purp" id="hm-hst" style="${(!air && m.hst_mode) ? '' : 'display:none;'}">${m.hst_5g && m.hst_lte ? '高铁模式 · 5G+4G' : (m.hst_5g ? '高铁模式 · 5G' : (m.hst_lte ? '高铁模式 · 4G' : '高铁模式'))}</span>
             <span class="badge b-blue" id="hm-band">${air ? '射频已关' : (esc(m.band || '--') + ' · ' + (m.bandwidth_mhz || 0) + ' MHz')}</span>
             <span class="badge b-amber" id="hm-lock" style="${(cl.nr_locked || cl.lte_locked) ? '' : 'display:none;'}">小区锁定</span>
           </div>
@@ -1270,6 +1271,12 @@
     }
     const roamEl = document.getElementById('hm-roam');
     if (roamEl) roamEl.style.display = (!air && m.roaming) ? '' : 'none';
+    const hstEl = document.getElementById('hm-hst');
+    if (hstEl) {
+      hstEl.style.display = (!air && m.hst_mode) ? '' : 'none';
+      const hstTxt = m.hst_5g && m.hst_lte ? '高铁模式 · 5G+4G' : (m.hst_5g ? '高铁模式 · 5G' : (m.hst_lte ? '高铁模式 · 4G' : '高铁模式'));
+      if (hstEl.textContent !== hstTxt) hstEl.textContent = hstTxt;
+    }
     const lockEl = document.getElementById('hm-lock');
     if (lockEl) lockEl.style.display = (cl.nr_locked || cl.lte_locked) ? '' : 'none';
 
@@ -1399,10 +1406,10 @@
     const q = sigQuery.toLowerCase().trim();
     return (sigItems || []).filter(r => {
       if (sigFltRat !== 'all' && r.rat !== sigFltRat) return false;
-      if (sigFltLayer !== 'all' && r.layer !== sigFltLayer && !(sigFltLayer === 'NAS' && String(r.name || '').includes('NAS（已加密）'))) return false;
+      if (sigFltLayer !== 'all' && r.layer !== sigFltLayer && !(sigFltLayer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || String(r.name || '').includes('NAS（已加密）')))) return false;
       if (sigFltDir !== 'all' && r.direction !== sigFltDir) return false;
       if (q) {
-        const hay = [r.name, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts].join(' ').toLowerCase();
+        const hay = [r.name, r.inferred_name, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1436,14 +1443,15 @@
               <span class="badge ${r.rat === 'NR' ? 'b-purp' : 'b-blue'}">${esc(r.rat || '--')}</span>
               ${dirBadge}
               <span class="sig-mono" style="color:#cbd5e1;">${esc((r.layer || '--') + ' / ' + (r.channel || '--'))}</span>
-              ${isEnc ? '<span class="badge b-amber">加密头</span>' : ''}
+              ${r.diag_observed ? '<span class="badge b-gray">仅 DIAG 日志头</span>' : (isEnc ? '<span class="badge b-amber">加密头</span>' : '')}
             </div>
             <span class="sig-mono muted">${esc(fmtSigTime(r.ts_ms))}</span>
           </div>
           <div class="sig-msg-name">${esc(r.name || r.channel || '--')}${r.cause_code != null ? ` · #${esc(String(r.cause_code))} ${esc(r.cause_text || '未知原因')}` : ''}</div>
+          ${r.inferred_name ? `<div class="muted">时序提示 · ${esc(r.inferred_name)}</div>` : ''}
           <div class="row-between muted sig-mono">
             <span>#${r.seq} · ${esc(radioMeta)}</span>
-            <span>${Number(r.length || 0)} B ›</span>
+            <span>${r.diag_observed ? '›' : `${Number(r.length || 0)} B ›`}</span>
           </div>
         </div>
       `;
@@ -1502,8 +1510,12 @@
         ? `<ul class="sig-tree-ul">${buildSigTreeHtml(det.name || det.asn1_type || det.decoder_class || 'Message', det.value, 0)}</ul>`
         : '<div class="muted" style="padding:12px 4px;">暂无结构化解码树，请切换至 HEX 或 JSON 查看原始字节。</div>';
       const textRaw = det.text || '';
-      const jsonRaw = JSON.stringify({ record: rec, decoded: det.decoded, nas_encrypted: !!det.nas_encrypted, value: det.value, reason: det.reason }, null, 2);
-      const hexRaw = `净载荷 (${Number(rec.length || 0)} B)\n${fmtHexDump(rec.payload_hex)}\n\n原始记录 (${Number(rec.record_len || 0)} B)\n${fmtHexDump(rec.raw_hex)}`;
+      const jsonRaw = JSON.stringify({ record: rec, decoded: det.decoded, nas_encrypted: !!det.nas_encrypted, value: det.value, reason: det.reason, inferred_name: det.inferred_name, inference_seq: det.inference_seq, inference_delay_ms: det.inference_delay_ms }, null, 2);
+      const payloadLength = rec.truncated && rec.declared_payload_len != null
+        ? `${Number(rec.length || 0)} / ${Number(rec.declared_payload_len)} B（已截断）`
+        : `${Number(rec.length || 0)} B`;
+      const recordLabel = rec.truncated ? '原始记录前段' : '原始记录';
+      const hexRaw = rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用。' : `净载荷 (${payloadLength})\n${fmtHexDump(rec.payload_hex)}\n\n${recordLabel} (${Number(rec.record_len || 0)} B)\n${fmtHexDump(rec.raw_hex)}`;
 
       const warnMsg = (det.nas_encrypted || !det.decoded || det.message)
         ? (det.message || det.reason || '该信令包含加密或未完全解码字段，原始字节已完整保留。')
@@ -1531,9 +1543,11 @@
           <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
           <div class="sig-meta-cell"><small>PCI / ARFCN</small><span class="sig-mono">${(rec.pci || rec.arfcn) ? esc((rec.pci ?? '--') + ' / ' + (rec.arfcn ?? '--')) : '--'}</span></div>
-          <div class="sig-meta-cell"><small>LogID / 长度</small><span class="sig-mono">0x${esc(rec.log_id || '--')} · ${Number(rec.length || 0)} B</span></div>
+          <div class="sig-meta-cell"><small>LogID / 长度</small><span class="sig-mono">0x${esc(rec.log_id || '--')} · ${esc(rec.diag_observed ? '载荷不可用' : payloadLength)}</span></div>
         </div>
+        ${rec.diag_observed && rec.diag_seq != null ? `<div class="muted">DIAG 序号 ${esc(String(rec.diag_seq))}${(rec.diag_item_len ?? rec.declared_payload_len) != null ? ` · 日志项长度 ${Number(rec.diag_item_len ?? rec.declared_payload_len)} B` : ''}</div>` : ''}
         ${warnMsg ? `<div class="sig-warn-banner">${esc(warnMsg)}</div>` : ''}
+        ${det.inferred_name ? `<div class="sig-warn-banner">时序提示 · ${esc(det.inferred_name)}（依据 #${Number(det.inference_seq)}，间隔 ${Number(det.inference_delay_ms)} ms）</div>` : ''}
         <div class="row-between" style="gap:6px;">
           <div class="seg-bar" style="flex:1;">
             <button class="seg-btn active" data-sdtab="tree">解码树</button>
@@ -1590,7 +1604,13 @@
     }
     const statEl = document.getElementById('sig-live-stats');
     if (statEl) {
-      statEl.textContent = `已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}`;
+      const diag = st.diag_enabled
+        ? ` · DIAG 回调 ${Number(st.diag_callbacks || 0)} / 有效帧 ${Number(st.diag_valid_frames || 0)} / 记录 ${Number(st.diag_observed || 0)}` : '';
+      const mask = st.diag_enabled && st.diag_mask_acks != null
+        ? ` · 掩码应答 ${Number(st.diag_mask_acks)} / 拒绝 ${Number(st.diag_mask_rejected || 0)}` : '';
+      const dropped = st.diag_queue_dropped ? ` · DIAG 队列丢弃 ${Number(st.diag_queue_dropped)}` : '';
+      const shutdown = st.diag_shutdown_timeout ? ' · DIAG 退出超时' : '';
+      statEl.textContent = `已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${diag}${mask}${dropped}${shutdown}`;
     }
     const decEl = document.getElementById('sig-dec-pill');
     if (decEl) {
@@ -1646,7 +1666,7 @@
 
     const listEl = document.getElementById('sig-list');
     if (listEl && Date.now() >= sigHoldUntil) {
-      const h = filtered.map(r => `${r.seq}:${r.name}:${r.direction}:${r.length}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
+      const h = filtered.map(r => `${r.capture_id}:${r.seq}:${r.name}:${r.inferred_name || ''}:${r.diag_seq ?? ''}:${r.direction}:${r.length}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
       if (h !== lastSigHash) {
         lastSigHash = h;
         listEl.innerHTML = renderSigListHtml();

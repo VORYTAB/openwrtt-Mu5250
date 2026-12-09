@@ -115,6 +115,9 @@ return view.extend({
 					(!airMode && m.roaming) ? E('span', {
 						'style': 'padding:2px 8px;border-radius:6px;font-size:12px;font-weight:800;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.5);color:#f59e0b;'
 					}, [ 'R' ]) : '',
+					(!airMode && m.hst_mode) ? E('span', {
+						'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(14,165,233,0.18);border:1px solid rgba(56,189,248,0.55);color:#0ea5e9;'
+					}, [ '高铁模式工作中' + (m.hst_5g && m.hst_lte ? ' (5G+4G)' : (m.hst_5g ? ' (5G)' : (m.hst_lte ? ' (4G)' : ''))) ]) : '',
 					(!airMode && opBadges.length) ? E('span', {
 						'style': 'padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(59,130,246,0.14);border:1px solid rgba(59,130,246,0.32);'
 					}, [ opBadges.join(' · ') ]) : '',
@@ -274,6 +277,7 @@ return view.extend({
 			[ '设备识别码 (IMEI)', (m.imei || '--') + (m.original_imei && m.imei !== m.original_imei ? '（已修改，出厂备份：' + m.original_imei + '）' : '') ],
 			[ 'SIM 卡标识 (ICCID / IMSI)', 'ICCID: ' + (m.iccid || '--') + '  ·  IMSI: ' + (m.imsi || '--') ],
 			[ '网络制式策略', ({ 'auto': '自动 (5G/4G/3G)', '5g_4g': '5G / 4G 自动切换', '5g_sa': '仅 5G SA 独立组网', '4g_only': '仅 4G LTE' })[m.mode_pref] || (m.mode_pref || '自动') ],
+			[ '高铁抗多普勒模式', airMode ? '射频已关闭' : (m.hst_mode ? ('工作中（基带自动触发 · ' + (m.hst_5g && m.hst_lte ? '5G+4G' : (m.hst_5g ? '5G NR' : '4G LTE')) + '）') : '待命（SDX75 基带自动检测触发）') ],
 			[ '电源与供电状态', (p.battery_pct != null ? p.battery_pct + '%' : '--') + ' · ' + (pModeMap[p.mode] || p.status || '') + ' · 电压 ' + (p.voltage_mv || 0) + ' mV · 功率 ' + (p.power_w || 0) + ' W' ],
 			[ '硬件温度监测', '处理器 ' + (p.temp_cpu_c || '--') + ' °C  ·  基带射频 ' + (p.temp_mdm_c || '--') + ' °C  ·  电池 ' + (p.temp_bat_c || '--') + ' °C' ]
 		];
