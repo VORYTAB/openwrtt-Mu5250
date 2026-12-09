@@ -10,9 +10,10 @@ tune_ini_file() {
 	# Single-pass POSIX awk update (preserves inode/mode via cat redirect, works with any BusyBox awk):
 	# - Unlock 6 GHz 320 MHz EHT (oem_6g_support_disable=0, BandCapability=7)
 	# - Disable dead IPA WDI3 hijack in OpenWrt bridge mode (gIPAConfig=0, hostArpOffload=0, hostNSOffload=0)
-	# - Enable WCN7851 hardware TCP Segmentation Offload + GRO + FISA (TSOEnable=1, GROEnable=1, dp_rx_fisa_enable=1)
-	# - Expand host TX descriptor rings 8x (512 -> 4096) so Wi-Fi 7 160/320MHz A-MPDU never starves
-	# - Lower packet-rate bus-bandwidth thresholds (600 / 1500) so 64KB TSO/GRO super-frames vote PCIe Gen3 + high SNOC/DDR
+	# - Match Stock B31 TSOEnable=0 & disable WCN7851 FISA UDP frag_list chaining (dp_rx_fisa_enable=0)
+	#   while keeping standard Linux GRO (GROEnable=1) so forwarded Wi-Fi TCP/UDP upload never stalls
+	# - Expand host TX descriptor rings (512 -> 2048) so Wi-Fi 7 160/320MHz A-MPDU never starves
+	# - Lower packet-rate bus-bandwidth thresholds (600 / 1500) so GRO super-frames vote PCIe Gen3 + high SNOC/DDR
 	# - Pin dp_rx_threads onto CPU1..CPU3 (0xe = 14) away from CPU0
 	awk '
 	BEGIN {
@@ -21,12 +22,12 @@ tune_ini_file() {
 		kv["gIPAConfig"] = "0"
 		kv["hostArpOffload"] = "0"
 		kv["hostNSOffload"] = "0"
-		kv["TSOEnable"] = "1"
+		kv["TSOEnable"] = "0"
 		kv["GROEnable"] = "1"
-		kv["dp_rx_fisa_enable"] = "1"
-		kv["dp_rx_fst_in_cmem"] = "1"
+		kv["dp_rx_fisa_enable"] = "0"
+		kv["dp_rx_fst_in_cmem"] = "0"
 		kv["dp_rx_flow_search_table_size"] = "256"
-		kv["dp_rx_fisa_lru_del_enable"] = "1"
+		kv["dp_rx_fisa_lru_del_enable"] = "0"
 		kv["dp_rx_refill_buff_pool"] = "1"
 		kv["dp_reo_dst_ring"] = "3584"
 		kv["dp_max_clients"] = "64"
@@ -156,18 +157,27 @@ load_stock_ko() {
 	fi
 }
 
-tune_sfe() {
-	# Load signed Qualcomm Shortcut-FE IPv4/IPv6 fastpath engines and register rmnet_data0
-	# as the Raw-IP cellular WAN prefix BEFORE arming shortcut-fe-cm (sfe_ipv4.c:3626)
-	[ -d /sys/module/shortcut_fe ] || load_stock_ko "shortcut_fe/shortcut-fe.ko"
-	[ -d /sys/module/shortcut_fe_ipv6 ] || load_stock_ko "shortcut_fe/shortcut-fe-ipv6.ko"
-	if [ -e /proc/ipv4_iface_name ] && [ "$(cat /proc/ipv4_iface_name 2>/dev/null || :)" != "rmnet_data0" ]; then
-		echo "rmnet_data0" > /proc/ipv4_iface_name 2>/dev/null || :
+unload_stock_ko() {
+	_mod="$1"
+	[ -d "/sys/module/$_mod" ] || return 0
+	if [ -x /sbin/rmmod ] && /sbin/rmmod "$_mod" >/dev/null 2>&1; then
+		return 0
 	fi
-	if [ -e /proc/ipv6_iface_name ] && [ "$(cat /proc/ipv6_iface_name 2>/dev/null || :)" != "rmnet_data0" ]; then
-		echo "rmnet_data0" > /proc/ipv6_iface_name 2>/dev/null || :
+	if [ -x /proc/1/root/sbin/rmmod ]; then
+		chroot /proc/1/root /sbin/rmmod "$_mod" >/dev/null 2>&1 || :
 	fi
-	[ -d /sys/module/shortcut_fe_cm ] || load_stock_ko "shortcut_fe/shortcut-fe-cm.ko"
+}
+
+disable_buggy_sfe() {
+	# Stock ZTE B31 never loads out-of-tree shortcut-fe:
+	# - sfe_ipv4_recv_tcp() (sfe_ipv4.c:2916) runs AFTER ptype_all in dev.c:5420 and mutates shared
+	#   CHECKSUM_PARTIAL SKBs from rmnet_data0 rx-gro-hw in-place without skb_try_make_writable(),
+	#   corrupting downlink TCP ACK checksums and freezing client upload at 64 KB (0 Mbps)!
+	# - sfe_ipv4_recv_tcp() pushes ETH_HLEN onto Raw-IP rmnet_data0 GRO packets without calling
+	#   skb_reset_mac_header(skb), corrupting WCN7851 L2/TCP header offsets on coalesced frames.
+	unload_stock_ko "shortcut_fe_cm"
+	unload_stock_ko "shortcut_fe_ipv6"
+	unload_stock_ko "shortcut_fe"
 }
 
 tune_runtime() {
@@ -176,9 +186,9 @@ tune_runtime() {
 	[ -e /sys/bus/platform/drivers/bt_power ] || load_stock_ko "bt/btpower.ko"
 	[ -w /sys/power/wake_unlock ] && { echo "dummy_vote_for_reboot" > /sys/power/wake_unlock; } 2>/dev/null || :
 
-	# 0b. Enable 256MB zstd ZRAM + Qualcomm SFE IPv4/IPv6 forwarding acceleration
+	# 0b. Enable 256MB zstd ZRAM & ensure buggy out-of-tree shortcut-fe stays unloaded (matches Stock B31)
 	tune_zram
-	tune_sfe
+	disable_buggy_sfe
 
 	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851 ONLY when all wlan* vdevs are DOWN (PSOC idle)
 	#    (wlan_hdd_main.c:14957 executes pld_set_pcie_gen_speed + pld_idle_restart inside 100ms PSOC idle timer;
@@ -265,7 +275,9 @@ tune_runtime() {
 		echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 		idx=$((idx + 1))
 	done
-	for irq in $(awk -F: '/[[:space:]](ipa|mhi)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+	# Pin IPAv5.5 GSI 5G WAN DMA (IRQ gsi) + IPA/MHI control IRQs onto CPU2 (mask 4),
+	# completely isolating 5G WAN DMA from CPU0 (where gic_msm_pci_msi delivers WCN7851 Wi-Fi 7 MSIs)
+	for irq in $(awk -F: '/[[:space:]](gsi|ipa|mhi)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
 		echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 	done
 	# Pin DWC3 SuperSpeedPlus USB Gadget IRQ to CPU1 (away from CPU0 system/GSI & CPU2-3 NCM RPS)
@@ -282,9 +294,14 @@ tune_runtime() {
 	for udev in usb0 usb1 usb2 usb3 ncm0 ecm0 rndis0; do
 		{ [ -d "/sys/class/net/$udev" ] || [ -L "/sys/class/net/$udev" ]; } && ip link set dev "$udev" txqueuelen 2000 2>/dev/null || :
 	done
-	# Shrink 5G WAN txqueuelen (1000 -> 256) to prevent weak-signal uplink bufferbloat from stalling TCP ACKs
+	# Match Stock B31 5G WAN txqueuelen=1000 so 100-200ms 5G NR CA / UL-CA RRC reconfigurations
+	# do not tail-drop parallel TCP speedtest streams into synchronized RTOs (local socket bloat
+	# is already bounded by net.ipv4.tcp_limit_output_bytes=262144).
+	if [ -d /sys/class/net/rmnet_ipa0 ]; then
+		ip link set dev rmnet_ipa0 txqueuelen 1000 2>/dev/null || :
+	fi
 	if [ -d /sys/class/net/rmnet_data0 ]; then
-		ip link set dev rmnet_data0 txqueuelen 256 2>/dev/null || :
+		ip link set dev rmnet_data0 txqueuelen 1000 2>/dev/null || :
 		echo 2 > /sys/class/net/rmnet_data0/napi_defer_hard_irqs 2>/dev/null || :
 		echo 20000 > /sys/class/net/rmnet_data0/gro_flush_timeout 2>/dev/null || :
 	fi
@@ -327,8 +344,8 @@ tune_runtime() {
 		[ -d "/sys/class/net/$dev/queues" ] || continue
 		rps_mask="e"
 		case "$dev" in
-			rmnet_ipa0) rps_mask="8" ;; # Qualcomm sdxpinn pnd_rps_mask=8 (CPU3 dedicated stage-1 QMAPv5 deaggregation)
-			rmnet_data0) rps_mask="6" ;; # Qualcomm sdxpinn vnd_rps_mask=6 (CPU1+CPU2 dedicated stage-2 L3/L4/NAT/TPROXY)
+			rmnet_ipa0) rps_mask="8" ;; # CPU3 dedicated stage-1 QMAPv5 deaggregation (GSI hardirq+NAPI runs on CPU2)
+			rmnet_data0) rps_mask="a" ;; # CPU1+CPU3 stage-2 L3/SFE/NAT/TPROXY (keeps CPU0 free for Wi-Fi MSI & CPU2 for GSI)
 			usb*|ecm0|rndis0|ncm0) rps_mask="d" ;; # CPU0+CPU2+CPU3 while CPU1 is dedicated to irq/149-dwc3
 		esac
 		for rxq in /sys/class/net/$dev/queues/rx-*; do

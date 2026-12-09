@@ -2551,6 +2551,7 @@ function calc_sms_unread() {
 let g_cached_bat_soh = 100;
 let g_cached_bat_cycles = -1;
 let g_last_bat_meta_s = 0;
+let g_live_wan_bps = 0;
 
 function build_full_state(ui_active) {
 	if (ui_active == null) ui_active = true;
@@ -2569,6 +2570,7 @@ function build_full_state(ui_active) {
 		tx_bps = int(((tx_b - prev_tx) * 8) / dt_s);
 	}
 	prev_rx = rx_b; prev_tx = tx_b; prev_net_ms = t_ms;
+	g_live_wan_bps = rx_bps + tx_bps;
 
 	let traf = update_traffic_state(rx_b, tx_b);
 	let st_cfg = load_speedtest_cfg();
@@ -3384,17 +3386,23 @@ while (true) {
 	                                          cached_wifi.radios?.['6g']?.enabled ||
 	                                          cached_wifi.repeater?.enabled);
 
+	let high_tput = (g_live_wan_bps > 25000000);
+	let sim_iv_s = high_tput ? 15 : 3;
+	let med_iv_ms = high_tput ? 8000 : (web_fast ? 2500 : 3500);
+	let sms_iv_s = high_tput ? 15 : 6;
+	let slow_iv_s = high_tput ? 45 : 20;
+
 	let swapped = false;
-	if (force_slow || (ui_active && (now_s - g_last_sim_poll_s) >= 3) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
+	if (force_slow || (ui_active && (now_s - g_last_sim_poll_s) >= sim_iv_s) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
 		g_last_sim_poll_s = now_s;
 		swapped = poll_sim_hotswap();
 	}
-	let medium_due = ((loop_t0_ms - g_last_medium_poll_ms) >= (web_fast ? 2500 : 3500)) || (loop_t0_ms < g_last_medium_poll_ms);
+	let medium_due = ((loop_t0_ms - g_last_medium_poll_ms) >= med_iv_ms) || (loop_t0_ms < g_last_medium_poll_ms);
 	if (swapped || force_slow || ((web_fast || scr_awake) && medium_due) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 12 == 0))) {
 		g_last_medium_poll_ms = loop_t0_ms;
 		poll_modem_medium();
 	}
-	if (ui_active && (now_s - g_last_ui_sms_s) >= 6) {
+	if (ui_active && (now_s - g_last_ui_sms_s) >= sms_iv_s) {
 		g_last_ui_sms_s = now_s;
 		force_wifi_refresh = true;
 		poll_sms_summary();
@@ -3413,7 +3421,7 @@ while (true) {
 				system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
 		}
 	}
-	if (swapped || force_slow || (ui_active && (now_s - g_last_ui_slow_s) >= 20)) {
+	if (swapped || force_slow || (ui_active && (now_s - g_last_ui_slow_s) >= slow_iv_s)) {
 		g_last_ui_slow_s = now_s;
 		fs.unlink('/tmp/.u60-force-slow');
 		force_wifi_refresh = true;

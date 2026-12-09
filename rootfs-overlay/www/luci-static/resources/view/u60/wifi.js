@@ -606,8 +606,10 @@ return view.extend({
 					var e6 = document.getElementById('u60-wf-en-6g').checked;
 					var prefer = (e5 && e6) ? '5g_6g' : ((e2 && e6) ? '2g_6g' : '2g_5g');
 
+					var ccEl = document.getElementById('u60-wf-country');
+					if (e6 && ccEl && ccEl.value === 'CN') ccEl.value = 'US';
 					var payload = {
-						country_code: document.getElementById('u60-wf-country').value,
+						country_code: ccEl ? ccEl.value : 'US',
 						prefer_pair: prefer,
 						idle_off_min: Number(document.getElementById('u60-wf-idle-min').value),
 						radios: {}
@@ -617,8 +619,11 @@ return view.extend({
 						var ssid = document.getElementById('u60-wf-ssid-' + b).value.trim();
 						var key  = document.getElementById('u60-wf-key-' + b).value;
 						var enc  = document.getElementById('u60-wf-enc-' + b).value;
-						if (!ssid || ssid.length > 32) {
-							ui.addNotification(null, E('p', bandShortName(b) + ' 频段 SSID 长度需为 1–32 个字符'), 'warning');
+						var ssidBytes = (typeof TextEncoder === 'function')
+							? new TextEncoder().encode(ssid).length
+							: unescape(encodeURIComponent(ssid)).length;
+						if (!ssid || ssidBytes > 32) {
+							ui.addNotification(null, E('p', bandShortName(b) + ' 频段 SSID 长度需为 1–32 UTF-8 字节'), 'warning');
 							return;
 						}
 						if (enc !== 'none' && key.length < 8) {

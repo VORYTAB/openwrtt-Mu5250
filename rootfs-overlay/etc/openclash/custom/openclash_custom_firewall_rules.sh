@@ -50,10 +50,11 @@ for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/jump openclash 
    nft delete rule inet fw4 dstnat handle "$h" 2>/dev/null || true
 done
 nft flush chain inet fw4 openclash 2>/dev/null || true
-if [ -z "$(nft list chain inet fw4 dstnat 2>/dev/null | grep 'iifname \"rmnet\\*\"')" ]; then
-   nft 'insert rule inet fw4 dstnat position 0 iifname "rmnet*" counter return comment "OpenClash Skip WAN DNS Hijack"' 2>/dev/null || true
-fi
-if [ "$wisp_enabled" = "1" ] && [ -z "$(nft list chain inet fw4 dstnat 2>/dev/null | grep 'iifname \"wlan0\"')" ]; then
+for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/OpenClash Skip (WAN|WISP WAN) DNS Hijack/ {print $NF}'); do
+   nft delete rule inet fw4 dstnat handle "$h" 2>/dev/null || true
+done
+nft 'insert rule inet fw4 dstnat position 0 iifname "rmnet*" counter return comment "OpenClash Skip WAN DNS Hijack"' 2>/dev/null || true
+if [ "$wisp_enabled" = "1" ]; then
    nft 'insert rule inet fw4 dstnat position 0 iifname "wlan0" counter return comment "OpenClash Skip WISP WAN DNS Hijack"' 2>/dev/null || true
 fi
 
@@ -255,11 +256,9 @@ if nft list chain inet fw4 openclash_mangle_output_v6 >/dev/null 2>&1; then
    fi
 fi
 
-# 7. Flush Qualcomm SFE fastpath connection cache cleanly (syncs stats to nf_conntrack with 0 TCP resets)
-#    so mode transitions (direct <-> rule <-> global) immediately honor updated mangle TPROXY rules!
-if [ -d /sys/module/shortcut_fe_cm ] && [ -x /proc/1/root/sbin/rmmod ] && [ -f /proc/1/root/lib/modules/shortcut_fe/shortcut-fe-cm.ko ]; then
-   chroot /proc/1/root /sbin/rmmod shortcut_fe_cm >/dev/null 2>&1 && \
-      chroot /proc/1/root /sbin/insmod /lib/modules/shortcut_fe/shortcut-fe-cm.ko >/dev/null 2>&1 || true
+# 7. Ensure buggy out-of-tree shortcut-fe stays unloaded (matches Stock B31; prevents Raw-IP CHECKSUM_PARTIAL ACK corruption)
+if [ -d /sys/module/shortcut_fe_cm ] && [ -x /proc/1/root/sbin/rmmod ]; then
+   chroot /proc/1/root /sbin/rmmod shortcut_fe_cm >/dev/null 2>&1 || true
 fi
 
 # 8. Auto-sync GLOBAL selector on OpenClash startup so Global mode works immediately even from Zashboard/LuCI

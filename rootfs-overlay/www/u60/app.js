@@ -2582,8 +2582,10 @@
       const e2 = document.getElementById('wf-en-2g').checked;
       const e5 = document.getElementById('wf-en-5g').checked;
       const e6 = document.getElementById('wf-en-6g').checked;
+      const ccSel = document.getElementById('wf-country');
+      if (e6 && ccSel && ccSel.value === 'CN') ccSel.value = 'US';
       const payload = {
-        country_code: document.getElementById('wf-country').value,
+        country_code: ccSel ? ccSel.value : 'US',
         prefer_pair: (e5 && e6) ? '5g_6g' : ((e2 && e6) ? '2g_6g' : '2g_5g'),
         radios: {}
       };

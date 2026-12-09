@@ -263,6 +263,14 @@ function compute_6g_seg0(ch, htmode) {
 	return 215;
 }
 
+function normalize_2g_channel(ch, country) {
+	ch = int(ch) || 11;
+	if (ch < 1 || ch > 14) ch = 11;
+	if (country == 'US' && ch > 11) ch = 11;
+	if (country != 'JP' && ch == 14) ch = 11;
+	return ch;
+}
+
 function normalize_5g_channel(ch, htmode) {
 	ch = int(ch) || 36;
 	if (htmode == 'EHT160' || htmode == 'HE160') {
@@ -273,6 +281,18 @@ function normalize_5g_channel(ch, htmode) {
 		return 36;
 	}
 	return ch;
+}
+
+function normalize_6g_psc_channel(ch, country) {
+	ch = int(ch) || 37;
+	// Valid 6 GHz Preferred Scanning Channels (PSC):
+	// - U-NII-5 (5925..6425 MHz): 5, 21, 37, 53, 69, 85 (universal across US, KR, HK, JP, TW, SG, DE, GB, AU)
+	// - U-NII-6..8 (6425..7125 MHz): 101, 117, 133, 149, 165, 181, 197, 213 (only allowed in full-band FCC/KCC: US, KR)
+	let u5_pscs = [5, 21, 37, 53, 69, 85];
+	let all_pscs = [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213];
+	let allowed = (country == 'US' || country == 'KR') ? all_pscs : u5_pscs;
+	if (index(allowed, ch) >= 0) return ch;
+	return 37;
 }
 
 function compute_5g_seg0(ch, htmode) {
@@ -355,8 +375,11 @@ function load_cfg() {
 	let idle_raw = g.idle_off_min;
 	let idle_off_min = (idle_raw != null && idle_raw != '') ? int(idle_raw) : 10;
 	if (idle_off_min < 0) idle_off_min = 0;
+	let cc_val = g.country_code || 'US';
+	if ((r6.enabled ?? '0') == '1' && (cc_val == 'CN' || cc_val == '00'))
+		cc_val = 'US';
 	return {
-		country_code: g.country_code || 'US',
+		country_code: cc_val,
 		prefer_pair: g.prefer_pair || '2g_5g',
 		idle_off_min,
 		idle_sleeping: !!fs.access(IDLE_SLEEP_FILE),
@@ -376,7 +399,7 @@ function load_cfg() {
 				ssid: r2.ssid || 'ZTE_U60Pro',
 				key: r2.key || '12345678',
 				encryption: r2.encryption || 'sae-mixed',
-				channel: int(r2.channel || 11),
+				channel: normalize_2g_channel(r2.channel || 11, cc_val),
 				htmode: r2.htmode || 'EHT40',
 				txpower: int(r2.txpower || 23),
 				hidden: (r2.hidden ?? '0') == '1'
@@ -396,7 +419,7 @@ function load_cfg() {
 				ssid: r6.ssid || 'ZTE_U60Pro_6G',
 				key: r6.key || '12345678',
 				encryption: 'sae', // IEEE 802.11ax/be mandates WPA3-SAE + PMF on 6 GHz
-				channel: int(r6.channel || 37),
+				channel: normalize_6g_psc_channel(r6.channel || 37, cc_val),
 				htmode: r6.htmode || 'EHT320',
 				txpower: int(r6.txpower || 20),
 				pwr_type: int(r6.pwr_type || 0),
@@ -404,18 +427,6 @@ function load_cfg() {
 			}
 		}
 	};
-}
-
-function normalize_6g_psc_channel(ch, country) {
-	ch = int(ch) || 37;
-	// Valid 6 GHz Preferred Scanning Channels (PSC): 5, 21, 37, 53, 69, 85 (U-NII-5, HK+US universal)
-	// and 101, 117, 133, 149, 165, 181, 197, 213 (US only; invisible to HK devices!).
-	// Default non-PSC channels to PSC 37 (6135 MHz) so Apple/Android PSC scans always hit it.
-	let u5_pscs = [5, 21, 37, 53, 69, 85];
-	let all_pscs = [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213];
-	let allowed = (country == 'HK' || country == 'JP' || country == 'TW' || country == 'SG') ? u5_pscs : all_pscs;
-	if (index(allowed, ch) >= 0) return ch;
-	return 37;
 }
 
 function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) {
@@ -438,13 +449,14 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 	];
 
 	if (band == '2g') {
+		let ch2 = normalize_2g_channel(r.channel || 11, country);
 		push(lines,
 			`country_code=${country}`,
 			'ieee80211d=1',
 			'hw_mode=g',
 			'ht2040_coex_disable=1',
 			'obss_interval=0',
-			`channel=${r.channel || 11}`,
+			`channel=${ch2}`,
 			'ieee80211n=1',
 			'ieee80211ac=1',
 			'ieee80211ax=1',
@@ -456,16 +468,19 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 			'eht_su_beamformee=1',
 			'eht_mu_beamformer=1');
 		if (r.htmode == 'EHT40' || r.htmode == 'HT40') {
-			push(lines, (r.channel >= 7) ? 'ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]');
+			push(lines, (ch2 >= 7) ? 'ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]');
 		} else {
 			push(lines, 'ht_capab=[SHORT-GI-20]');
 		}
 	} else if (band == '5g') {
-		// WCN7851 qcacld-3.0 STA+SAP rule: 160 MHz on 5 GHz spans DFS channels (52..64 / 100..128),
-		// causing sapdfs lock ("Set channel with CSA IE failed, can't allow STA"). Cap to non-DFS EHT80 in WISP mode.
-		let eff_ht = (rep_on && (r.htmode == 'EHT160' || r.htmode == 'HE160')) ? 'EHT80' : (r.htmode || 'EHT80');
+		// WCN7851 qcacld-3.0 STA+SAP & 5G+6G HBS rules:
+		// 1) In WISP mode, 160 MHz on 5 GHz spans DFS channels, causing sapdfs CSA lock; cap to non-DFS EHT80.
+		// 2) In 5G+6G HBS mode, WCN7851 SBS diplexer requires 5G Low (U-NII-1: ch 36..48, <= 5240 MHz, EHT80)
+		//    paired with 6G High (>= ch 133 on US/KR, or ch 85 EHT80 on U-NII-5 countries) to avoid 0 dBm / freq hijack.
+		let eff_ht = ((rep_on || hbs_5g_6g) && (r.htmode == 'EHT160' || r.htmode == 'HE160')) ? 'EHT80' : (r.htmode || 'EHT80');
 		let ch = normalize_5g_channel(r.channel || 36, eff_ht);
-		if (rep_on && ch >= 52 && ch <= 144) ch = 36;
+		if (hbs_5g_6g && ch > 48) ch = 36;
+		else if (rep_on && ch >= 52 && ch <= 144) ch = 36;
 		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
 		let is40  = (eff_ht == 'EHT40' || eff_ht == 'HT40');
 		let is20  = (eff_ht == 'EHT20' || eff_ht == 'HT20');
@@ -513,6 +528,14 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 		// WCN7851 hardware rule: 320 MHz requires both baseband pipes (standalone 6G only).
 		// Whenever a 2nd radio (2.4G/5G AP or WISP STA) is active concurrently, WCN7851 caps each MAC at 160 MHz.
 		let eff_ht = colocated && (r.htmode == 'EHT320') ? 'EHT160' : (r.htmode || 'EHT320');
+		if (hbs_5g_6g) {
+			if (country == 'US' || country == 'KR') {
+				if (ch < 133) ch = 149;
+			} else {
+				if (ch < 85) ch = 85;
+				if (eff_ht == 'EHT160' || eff_ht == 'HE160') eff_ht = 'EHT80';
+			}
+		}
 		let is320 = (eff_ht == 'EHT320');
 		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
 		let op_class = is320 ? 137 : (is160 ? 134 : 133);
@@ -1849,6 +1872,42 @@ function pause_openclash_if_idle() {
 	system('/usr/libexec/u60-oc-power.sh pause </dev/null >/dev/null 2>&1 &');
 }
 
+function get_phy_reg_country() {
+	let m = match(sh('iw reg get'), /phy#\d+.*\ncountry\s+([A-Z0-9]{2}):/);
+	return m ? m[1] : '';
+}
+
+function sync_phy_country(cc) {
+	if (!cc || !match(cc, /^[A-Z]{2}$/)) cc = 'US';
+	sh_rc(`iw reg set ${sq_arg(cc)}`);
+	let cur_cc = get_phy_reg_country();
+	if (cur_cc == cc) return true;
+
+	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	for (let ifn in ['wlan2', 'wlan0']) {
+		if (!fs.access(`/sys/class/net/${ifn}`) || !is_netdev_up(ifn)) continue;
+		if (fs.access(`/var/run/hostapd/${ifn}`))
+			sh_rc(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} driver ${sq_arg('COUNTRY ' + cc)}`);
+		sh_rc(`/usr/sbin/u60-ipa-ctl country ${ifn} ${sq_arg(cc)}`);
+		sleep(250);
+		if (get_phy_reg_country() == cc) {
+			invalidate_wifi_status_cache(true);
+			return true;
+		}
+	}
+
+	// Fallback when hostapd/wpa_supplicant are currently stopped (e.g. cold start, idle-wake, or recovery):
+	// temporarily open wlan0 in managed mode to deliver SIOCDEVPRIVATE+1 "COUNTRY <CC>" into qcacld-3.0
+	if (fs.access('/sys/class/net/wlan0')) {
+		sh_rc('ip link set dev wlan0 down; ip link set dev wlan0 nomaster; iw dev wlan0 set type managed; ip link set dev wlan0 up');
+		sh_rc(`/usr/sbin/u60-ipa-ctl country wlan0 ${sq_arg(cc)}`);
+		sleep(250);
+		sh_rc('ip link set dev wlan0 down; iw dev wlan0 set type __ap');
+	}
+	invalidate_wifi_status_cache(true);
+	return (get_phy_reg_country() == cc);
+}
+
 function apply_wifi() {
 	fs.writefile(APPLYING_FILE, '' + time());
 	invalidate_wifi_status_cache(true);
@@ -1860,9 +1919,12 @@ function apply_wifi() {
 	}
 	let res = generate_runtime_configs();
 	sync_wan_firewall(res.repeater_active);
-	sh_rc(`iw reg set ${res.cfg.country_code}`);
+	// Switch WCN7851 self-managed phy#0 regulatory domain BEFORE stopping hostapd (fast <250ms path),
+	// and verify/re-apply via SIOCDEVPRIVATE+1 fallback if hostapd was already stopped.
+	sync_phy_country(res.cfg.country_code);
 	sh_rc('/etc/init.d/u60-wifi stop');
 	sleep(3000); // Wait for cnss PCIe RC0 power-down (~2.4s) before re-opening vdevs
+	sync_phy_country(res.cfg.country_code);
 	sh_rc('/etc/init.d/u60-wifi start');
 
 	// Wait up to 9s for expected interfaces to reach AP / STA mode
@@ -1932,15 +1994,16 @@ function apply_wifi_checked() {
 	let st = apply_wifi();
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
-	let want_cnt = ((ctx.get('u60_wifi', 'radio_2g', 'enabled') == '1') ? 1 : 0) +
-	               ((ctx.get('u60_wifi', 'radio_5g', 'enabled') == '1') ? 1 : 0) +
-	               ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1') ? 1 : 0);
+	let want_2g = (ctx.get('u60_wifi', 'radio_2g', 'enabled') == '1');
+	let want_5g = (ctx.get('u60_wifi', 'radio_5g', 'enabled') == '1');
+	let want_6g = (ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1');
+	let want_cnt = (want_2g ? 1 : 0) + (want_5g ? 1 : 0) + (want_6g ? 1 : 0);
 	let got_cnt  = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
-	if (want_cnt > 0 && got_cnt == 0 && fs.access('/tmp/u60_wifi.bak')) {
+	if (((want_cnt > 0 && got_cnt == 0) || (want_6g && !st.radios['6g'].active)) && fs.access('/tmp/u60_wifi.bak')) {
 		sh_rc('cp -f /tmp/u60_wifi.bak /etc/config/u60_wifi');
 		st = apply_wifi();
 		st.rolled_back = true;
-		st.warning = '新无线参数未能启动 AP，已自动回退到上一份可用配置';
+		st.warning = '新无线参数（如 6GHz 频段或信道组合）未能启动 AP，已自动回退到上一份可用配置';
 	}
 	fs.writefile('/tmp/.u60-force-slow', '1');
 	return st;
@@ -2025,11 +2088,14 @@ if (cmd == 'status') {
 		let r = run_locked_self(`set-channel ${band} ${ch}`);
 		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
 	}
+	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
+		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	let sec = `radio_${band}`;
+	let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 	if (band == '2g') {
-		if (ch < 1 || ch > 14) ch = 11;
+		ch = normalize_2g_channel(ch, cc);
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	} else if (band == '5g') {
 		let cur_ht = ctx.get('u60_wifi', sec, 'htmode') || 'EHT80';
@@ -2040,7 +2106,6 @@ if (cmd == 'status') {
 		ch = normalize_5g_channel(ch, cur_ht);
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	} else {
-		let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 		ch = normalize_6g_psc_channel(ch, cc);
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	}
@@ -2053,7 +2118,7 @@ if (cmd == 'status') {
 		print(sprintf('%J\n', { ok: true, preset_only: true, band, channel: ch }));
 		exit(0);
 	}
-	let out = is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'));
+	let out = is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'));
 	fs.writefile('/tmp/.u60-force-slow', '1\n');
 	print(sprintf('%J\n', out));
 } else if (cmd == 'repeater-toggle') {
@@ -2293,6 +2358,8 @@ if (cmd == 'status') {
 		let r = run_locked_self(`toggle ${band} ${val ? 1 : 0}`);
 		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
 	}
+	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
+		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	ctx.set('u60_wifi', `radio_${band}`, 'enabled', val ? '1' : '0');
@@ -2331,16 +2398,23 @@ if (cmd == 'status') {
 		else if (e2 && e5) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_5g');
 	}
 	// Note: 6 GHz requires a 6GHz-allowing country code (CN restricts 6 GHz in regdb)
+	let eff_cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 	if ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1')) {
-		let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
-		if (cc == 'CN' || cc == '00') {
+		if (eff_cc == 'CN' || eff_cc == '00') {
+			eff_cc = 'US';
 			ctx.set('u60_wifi', 'global', 'country_code', 'US');
 		}
+		let c6 = int(ctx.get('u60_wifi', 'radio_6g', 'channel') || 37, 10);
+		let n6 = normalize_6g_psc_channel(c6, eff_cc);
+		if (n6 != c6) ctx.set('u60_wifi', 'radio_6g', 'channel', '' + n6);
 	}
+	let c2 = int(ctx.get('u60_wifi', 'radio_2g', 'channel') || 11, 10);
+	let n2 = normalize_2g_channel(c2, eff_cc);
+	if (n2 != c2) ctx.set('u60_wifi', 'radio_2g', 'channel', '' + n2);
 	ctx.commit('u60_wifi');
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
-	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'))));
 } else if (cmd == 'set') {
 	let raw = args[1] || fs.stdin.read('all');
 	let payload = safe_json(raw, null);
@@ -2448,9 +2522,28 @@ if (cmd == 'status') {
 		else if (e5 && e6) ctx.set('u60_wifi', 'global', 'prefer_pair', '5g_6g');
 		else if (e2 && e5) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_5g');
 	}
+	let final_cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 	if ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1') &&
-	    (ctx.get('u60_wifi', 'global', 'country_code') == 'CN' || ctx.get('u60_wifi', 'global', 'country_code') == '00')) {
+	    (final_cc == 'CN' || final_cc == '00')) {
+		final_cc = 'US';
 		ctx.set('u60_wifi', 'global', 'country_code', 'US');
+	}
+	let cur_2g_ch = int(ctx.get('u60_wifi', 'radio_2g', 'channel') || 11, 10);
+	let norm_2g_ch = normalize_2g_channel(cur_2g_ch, final_cc);
+	if (norm_2g_ch != cur_2g_ch) ctx.set('u60_wifi', 'radio_2g', 'channel', '' + norm_2g_ch);
+	let cur_6g_ch = int(ctx.get('u60_wifi', 'radio_6g', 'channel') || 37, 10);
+	let norm_6g_ch = normalize_6g_psc_channel(cur_6g_ch, final_cc);
+	if (norm_6g_ch != cur_6g_ch) ctx.set('u60_wifi', 'radio_6g', 'channel', '' + norm_6g_ch);
+	if (!rep_on && e5 && e6) {
+		let h5_ch = int(ctx.get('u60_wifi', 'radio_5g', 'channel') || 36, 10);
+		let h5_ht = ctx.get('u60_wifi', 'radio_5g', 'htmode') || 'EHT80';
+		if (h5_ch > 48) ctx.set('u60_wifi', 'radio_5g', 'channel', '36');
+		if (h5_ht == 'EHT160' || h5_ht == 'HE160') ctx.set('u60_wifi', 'radio_5g', 'htmode', 'EHT80');
+		if (final_cc == 'US' || final_cc == 'KR') {
+			if (norm_6g_ch < 133) ctx.set('u60_wifi', 'radio_6g', 'channel', '149');
+		} else {
+			if (norm_6g_ch < 85) ctx.set('u60_wifi', 'radio_6g', 'channel', '85');
+		}
 	}
 	ctx.commit('u60_wifi');
 	sh_rc('sync');

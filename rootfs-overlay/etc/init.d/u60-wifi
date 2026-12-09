@@ -36,11 +36,17 @@ start_service() {
 
 stop_service() {
 	for c in /proc/[0-9]*/cmdline; do
-		if grep -qaE "/var/run/hostapd-u60/|/proc/1/root/usr/sbin/(hostapd|wpa_supplicant)|/usr/sbin/(hostapd|wpa_supplicant)" "$c" 2>/dev/null; then
-			p="${c%/cmdline}"
-			pid="${p#/proc/}"
-			[ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || :
-		fi
+		p="${c%/cmdline}"
+		pid="${p#/proc/}"
+		[ "$pid" != "$$" ] || continue
+		comm="$(cat "$p/comm" 2>/dev/null || :)"
+		case "$comm" in
+			hostapd|wpa_supplicant|ld-musl-aarch64|u60-wifi-hapd*|u60-wifi-sta*)
+				if grep -qaE "/var/run/hostapd-u60/|/proc/1/root/usr/sbin/(hostapd|wpa_supplicant)|/usr/sbin/(hostapd|wpa_supplicant)" "$c" 2>/dev/null; then
+					kill "$pid" 2>/dev/null || :
+				fi
+				;;
+		esac
 	done
 	rm -f /var/run/hostapd/wlan0 /var/run/hostapd/wlan2 /var/run/wpa_supplicant/wlan0 2>/dev/null || :
 	for IFACE in wlan2 wlan0; do

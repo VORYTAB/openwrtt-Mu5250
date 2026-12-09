@@ -555,12 +555,28 @@ else
 	[ -n "$ST_CC" ]      || ST_CC="CN"
 	SSID_SHOW="$ST_SSID_5G"
 
+	ST_SSID_6G="${ST_SSID_5G}_6G"
+	if [ "$(printf '%s' "$ST_SSID_6G" | wc -c 2>/dev/null || echo 0)" -gt 32 ]; then
+		ST_SSID_6G="$(SSID_IN="$ST_SSID_5G" chroot "$NEW_ROOT" /usr/bin/ucode -e '
+			let s = getenv("SSID_IN") || "ZTE_U60Pro";
+			let i = 0, n = length(s), end = 0;
+			while (i < n) {
+				let b = ord(s, i);
+				let cl = (b < 0x80) ? 1 : ((b < 0xE0) ? 2 : ((b < 0xF0) ? 3 : 4));
+				if (i + cl > 29) break;
+				i += cl;
+				end = i;
+			}
+			print((end > 0 ? substr(s, 0, end) : "ZTE_U60Pro") + "_6G");
+		' 2>/dev/null || echo "ZTE_U60Pro_6G")"
+	fi
+
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.global.country_code="$ST_CC"
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_2g.ssid="$ST_SSID_2G"
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_2g.key="$ST_KEY_2G"
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_5g.ssid="$ST_SSID_5G"
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_5g.key="$ST_KEY_5G"
-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_6g.ssid="${ST_SSID_5G}_6G"
+	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_6g.ssid="$ST_SSID_6G"
 	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_6g.key="$ST_KEY_5G"
 	chroot "$NEW_ROOT" /sbin/uci commit u60_wifi
 

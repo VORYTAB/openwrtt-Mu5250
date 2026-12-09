@@ -469,8 +469,11 @@ if [ "$IP_FAM" = "12" ] || [ "${PDU_TYPE:-}" = "Ethernet" ]; then
 	if [ -n "$old_pfx" ]; then
 		uci -q delete network.lan.ip6prefix || :
 		uci commit network
-		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
 	fi
+	while ip -6 rule show 2>/dev/null | grep -q 'iif br-lan unreachable'; do
+		ip -6 rule del pref 4200000000 2>/dev/null || break
+	done
+	/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 	if [ -x /sbin/udhcpc ] && [ -f /usr/share/udhcpc/default.script ]; then
 		/sbin/udhcpc -i rmnet_eth0 -p /tmp/run/udhcpc-rmnet_eth0.pid \
 			-s /usr/share/udhcpc/default.script -f -t 5 -T 3 -A 15 -R >/dev/null 2>&1 &
@@ -527,22 +530,32 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 	fi
 
 	# Delegate the 3GPP /64 prefix to br-lan for native LAN/Wi-Fi SLAAC (only when Wi-Fi Repeater is NOT active)
-	# IMPORTANT: Do NOT call `ubus call network reload` here — rebuilding br-lan bounces usb1
-	# (f_ncm NOTIFY_NETWORK_CONNECTION 0->1), which wedges macOS AppleUSBNCMData TX!
+	# IMPORTANT:
+	#   1. Do NOT call `ubus call network reload` (rebuilding br-lan bounces USB NCM / Wi-Fi bridge ports).
+	#   2. Never persist `network.lan.ip6prefix` into /etc/config/network (on next boot netifd would load the
+	#      rotated prefix and install a stale `4200000000: from <old_pfx>::1/64 iif br-lan unreachable` rule).
+	#   3. Always run `/etc/init.d/odhcpd restart` (not `reload`) so odhcpd re-scans br-lan kernel addresses
+	#      and immediately broadcasts SLAAC RAs with the live /64 prefix + valid default router lifetime!
 	if [ -n "$pfx64" ] && [ "$rep_active" = "0" ]; then
 		old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
-		if [ "$old_pfx" != "$pfx64" ]; then
-			[ -n "$old_pfx" ] && ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
-			[ -n "$old_pfx" ] && ip -6 route del unreachable "$old_pfx" dev lo 2>/dev/null || :
-			uci set network.lan.ip6prefix="$pfx64"
+		if [ -n "$old_pfx" ]; then
+			[ "$old_pfx" != "$pfx64" ] && ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
+			ip -6 route del unreachable "$old_pfx" dev lo 2>/dev/null || :
+			uci -q delete network.lan.ip6prefix || :
 			uci commit network
 		fi
+		while ip -6 rule show 2>/dev/null | grep -q 'iif br-lan unreachable'; do
+			ip -6 rule del pref 4200000000 2>/dev/null || break
+		done
 		# Purge any rotated global IPv6 address on br-lan (keep ULA fd*/fc* and current pfx64)
 		ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
 			case "$a6" in
 				fd*|fc*|"$lan_addr") ;;
 				*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null)" || continue
-				   [ "${existing% *}" = "$pfx64" ] || ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
+				   if [ "${existing% *}" != "$pfx64" ]; then
+					   ip -6 addr del "$a6" dev br-lan 2>/dev/null || :
+					   ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || :
+				   fi ;;
 			esac
 		done
 		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
@@ -562,7 +575,7 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 		[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
 		ip -6 addr replace "$lan_addr" dev br-lan 2>/dev/null || :
 		ip -6 route replace "$pfx64" dev br-lan metric 256 2>/dev/null || :
-		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+		/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC $pfx64"
 	fi
 else
@@ -575,6 +588,9 @@ else
 		uci -q delete network.lan.ip6prefix || :
 		uci commit network
 	fi
+	while ip -6 rule show 2>/dev/null | grep -q 'iif br-lan unreachable'; do
+		ip -6 rule del pref 4200000000 2>/dev/null || break
+	done
 	for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
 		[ -d "/sys/class/net/$_bp" ] || [ -L "/sys/class/net/$_bp" ] || continue
 		case "$_bp" in
@@ -593,10 +609,12 @@ else
 	ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
 		case "$a6" in
 			fd*|fc*) ;;
-			*) ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
+			*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
+			   ip -6 addr del "$a6" dev br-lan 2>/dev/null || :
+			   [ -n "${existing% *}" ] && ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || : ;;
 		esac
 	done
-	/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+	/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 	log "Carrier session is IPv4-only (PDH6=0); cleared stale global IPv6 routes/SLAAC"
 fi
 

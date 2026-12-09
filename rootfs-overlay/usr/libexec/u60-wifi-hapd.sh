@@ -27,7 +27,24 @@ done
 
 PHY="$(ls /sys/class/ieee80211 2>/dev/null | head -n 1 || echo phy0)"
 CC="$(uci -q get u60_wifi.global.country_code 2>/dev/null || echo US)"
+if [ "$NEED_WLAN2" = "1" ] && grep -q '^op_class=13' /var/run/hostapd-u60/wlan2.conf 2>/dev/null; then
+	case "$CC" in ""|CN|00) CC="US" ;; esac
+fi
 [ -n "$CC" ] && iw reg set "$CC" 2>/dev/null || :
+# Ensure WCN7851 self-managed phy#0 regulatory domain matches CC before hostapd opens 6 GHz channels
+if [ -n "$CC" ] && [ -x /usr/sbin/u60-ipa-ctl ] && [ -d /sys/class/net/wlan0 ]; then
+	PHY_CC="$(iw reg get 2>/dev/null | awk '/^phy#/{p=1; next} p && /^country /{sub(/:.*/,"",$2); print $2; exit}')"
+	if [ "$PHY_CC" != "$CC" ] && [ ! -f /var/run/hostapd-u60/wpa_supplicant-wlan0.conf ]; then
+		ip link set dev wlan0 down 2>/dev/null || :
+		ip link set dev wlan0 nomaster 2>/dev/null || :
+		iw dev wlan0 set type managed 2>/dev/null || :
+		ip link set dev wlan0 up 2>/dev/null || :
+		/usr/sbin/u60-ipa-ctl country wlan0 "$CC" >/dev/null 2>&1 || :
+		sleep 1
+		ip link set dev wlan0 down 2>/dev/null || :
+		iw dev wlan0 set type __ap 2>/dev/null || :
+	fi
+fi
 if [ "$NEED_WLAN2" = "1" ] && [ ! -d /sys/class/net/wlan2 ]; then
 	iw phy "$PHY" interface add wlan2 type __ap 2>/dev/null || :
 	_m5="$(sed -n "/config wifi-iface 'main_5g'/,/^config /s/.*option macaddr '\([^']*\)'.*/\1/p" /proc/1/root/etc/config/wireless 2>/dev/null | head -n 1 | tr 'A-F' 'a-f')"
@@ -92,7 +109,37 @@ else
 	sleep 2
 fi
 # Prefer Qualcomm's official WCN7851 / qcacld-3.0 vendor hostapd (properly handles 160MHz DFS CAC,
-# firmware probe-response offload, EHT RSNXE & iOS WPA3-SAE/PMF handshake without getting stuck in UNINITIALIZED)
+# firmware probe-response offload, EHT RSNXE & iOS WPA3-SAE/PMF handshake without getting stuck in UNINITIALIZED).
+# Safety net: if dual-band startup fails (e.g. wlan2.conf rejected by regdb/channel), immediately fall back
+# to wlan0.conf alone so 2.4 GHz management Wi-Fi never goes completely dark!
+run_hapd() {
+	if [ -x /proc/1/root/usr/sbin/hostapd ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+		# shellcheck disable=SC2086
+		/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd "$@"
+		return $?
+	fi
+	# shellcheck disable=SC2086
+	/usr/sbin/hostapd "$@"
+}
+
+if [ "$NEED_WLAN2" = "1" ] && [ -f /var/run/hostapd-u60/wlan0.conf ]; then
+	# shellcheck disable=SC2086
+	run_hapd $CONFS
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		logger -t u60-wifi "Warning: dual-AP hostapd exited ($rc); keeping wlan0 AP online as failsafe"
+		rm -f /var/run/hostapd/wlan2 /var/run/hostapd/wlan0 2>/dev/null || :
+		[ -d /sys/class/net/wlan2 ] && ip link set dev wlan2 down 2>/dev/null || :
+		exec /bin/sh -c '
+			if [ -x /proc/1/root/usr/sbin/hostapd ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+				exec /proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd /var/run/hostapd-u60/wlan0.conf
+			fi
+			exec /usr/sbin/hostapd /var/run/hostapd-u60/wlan0.conf
+		'
+	fi
+	exit 0
+fi
+
 if [ -x /proc/1/root/usr/sbin/hostapd ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
 	# shellcheck disable=SC2086
 	exec /proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd $CONFS

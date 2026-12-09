@@ -339,10 +339,11 @@ elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
 	       -e 's/^BandCapability=.*/BandCapability=7/' \
 	       -e 's/^gIPAConfig=.*/gIPAConfig=0/' \
-	       -e 's/^TSOEnable=.*/TSOEnable=1/' \
+	       -e 's/^TSOEnable=.*/TSOEnable=0/' \
+	       -e 's/^dp_rx_fisa_enable=.*/dp_rx_fisa_enable=0/' \
 	       -e 's/^dp_reo_dst_ring=.*/dp_reo_dst_ring=3584/' \
 	       -e 's/^dp_max_clients=.*/dp_max_clients=64/' \
-	       -e 's/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=1/' \
+	       -e 's/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=0/' \
 	       -e 's/^dp_rx_refill_buff_pool=.*/dp_rx_refill_buff_pool=1/' \
 	       -e 's/^dp_tx_desc=.*/dp_tx_desc=2048/' \
 	       -e 's/^dp_tx_ext_desc=.*/dp_tx_ext_desc=2048/' \
@@ -367,8 +368,20 @@ if [ ! -d /sys/module/wlan ]; then
 	_wlan_ko="/lib/modules/5.15-perf/extra/wlan.ko"
 	[ -f "$_wlan_ko" ] || _wlan_ko="/lib/modules/$KREL/extra/wlan.ko"
 	[ -f "$_wlan_ko" ] || _wlan_ko="$(find /lib/modules -name wlan.ko 2>/dev/null | head -n 1 || :)"
-	klog "Loading signed vendor Wi-Fi 7 driver $_wlan_ko"
-	[ -n "$_wlan_ko" ] && insmod "$_wlan_ko" || klog "Warning: insmod wlan.ko returned $?"
+	_wlan_cc="$(awk '
+		/^config / { sec = $3; gsub(/[\x27"]/, "", sec) }
+		sec == "global" && $1 == "option" && $2 == "country_code" { cc = $3; gsub(/[\x27"]/, "", cc) }
+		sec == "radio_6g" && $1 == "option" && $2 == "enabled" { e6 = $3; gsub(/[\x27"]/, "", e6) }
+		END {
+			if (e6 == "1" && (cc == "" || cc == "CN" || cc == "00")) cc = "US"
+			if (cc ~ /^[A-Z][A-Z]$/) print cc
+		}
+	' "$ROOTFS/etc/config/u60_wifi" 2>/dev/null || :)"
+	klog "Loading signed vendor Wi-Fi 7 driver $_wlan_ko (country=${_wlan_cc:-default})"
+	if [ -n "$_wlan_ko" ]; then
+		insmod "$_wlan_ko" ${_wlan_cc:+country_code=$_wlan_cc} 2>/dev/null || \
+			insmod "$_wlan_ko" || klog "Warning: insmod wlan.ko returned $?"
+	fi
 fi
 
 attempt=0

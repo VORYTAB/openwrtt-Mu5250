@@ -4,9 +4,8 @@
  *
  * Subcommands:
  *   u60-ipa-ctl query [ifname]          - Read-only query of EPID, IPA pipe pairs, MRU, SG, features
- *   u60-ipa-ctl init  [ifname] [mux_id] [vchan_name]
- *                                       - Cold-boot IPA egress/ingress v2 pipe setup + mux registration
- *                                         matching /etc/data/netmgr_config.xml (<listitem name="sdxpinn">)
+ *   u60-ipa-ctl offload                 - Apply IPAv5.5 / Linux 5.15 GRO/GSO/checksum offloads
+ *   u60-ipa-ctl country <ifname> <CC>   - Push self-managed WCN7851 regulatory country code via SIOCDEVPRIVATE+1
  */
 
 #ifndef _GNU_SOURCE
@@ -35,23 +34,15 @@
 #define RMNET_IFLA_FLAGS                    2
 #define RMNET_IFLA_UL_AGG_PARAMS            4
 
-/* 0x01 (DEAGG) | 0x10 (COALESCE) | 0x20 (IN_CKSUMV5) | 0x40 (EG_CKSUMV5) | 0x80000000 (UL_AGG) */
-#define RMNET_SDXPINN_VND_FLAGS             0x80000071U
-#define RMNET_UL_AGG_BYTE_COUNT             8192U
-#define RMNET_UL_AGG_PKT_COUNT              20U
-#define RMNET_UL_AGG_TIME_NS                3000000U
-#define RMNET_UL_AGG_PAGE_RECYCLE           1U
+/* 0x01 (DEAGG) | 0x10 (COALESCE) | 0x20 (IN_CKSUMV5) | 0x40 (EG_CKSUMV5)
+ * Matches Stock B31 /etc/data/netmgr_config.xml (<listitem name="sdxpinn">):
+ * dataformat_agg_ul_pkt=0, dataformat_agg_ul_size=0 (no software 0x80000000 UL_AGG timer;
+ * uplink aggregation is handled directly by kernel GSO + IPAv5.5 egress HW aggr_en=1). */
+#define RMNET_SDXPINN_VND_FLAGS             0x00000071U
 
 struct rmnet_ifla_flags_msg {
     uint32_t flags;
     uint32_t mask;
-};
-
-struct rmnet_ul_agg_params_msg {
-    uint16_t byte_count;
-    uint8_t  packet_count;
-    uint8_t  features;
-    uint32_t time_limit;
 };
 
 #define RMNET_IOCTL_EXTENDED                0x000089FD
@@ -368,7 +359,9 @@ static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
     const char *kstr = is_eth ? "rmnet_eth" : "rmnet";
 
     unsigned int vnd_idx = if_nametoindex(vnd_name);
-    if (vnd_idx == 0 && !allow_create)
+    if (vnd_idx != 0)
+        return 0; /* Already exists: never invoke buggy datarmnet rmnet_changelink() */
+    if (!allow_create)
         return 0;
 
     int nlfd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -403,17 +396,20 @@ static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
     req.ifm.ifi_family = AF_UNSPEC;
     req.ifm.ifi_index = creating ? 0 : (int)vnd_idx;
 
-    if (creating && !is_eth) {
-        uint32_t txqs = RMNET_NL_NUM_TX_QUEUES;
-        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_NL_IFLA_NUM_TX_QUEUES, &txqs, sizeof(txqs)) < 0)
+    if (creating) {
+        if (!is_eth) {
+            uint32_t txqs = RMNET_NL_NUM_TX_QUEUES;
+            if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_NL_IFLA_NUM_TX_QUEUES, &txqs, sizeof(txqs)) < 0)
+                goto nla_err;
+        }
+        /* Only pass IFLA_LINK & IFLA_IFNAME when creating: Linux 5.15 do_setlink() rejects
+         * IFLA_LINK with -EOPNOTSUPP after rmnet_changelink() commits flags, causing a warning. */
+        uint32_t link_idx = real_idx;
+        if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_LINK, &link_idx, sizeof(link_idx)) < 0)
+            goto nla_err;
+        if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_IFNAME, vnd_name, strlen(vnd_name) + 1) < 0)
             goto nla_err;
     }
-
-    uint32_t link_idx = real_idx;
-    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_LINK, &link_idx, sizeof(link_idx)) < 0)
-        goto nla_err;
-    if (rtnl_add_attr(&req.nlh, sizeof(req), IFLA_IFNAME, vnd_name, strlen(vnd_name) + 1) < 0)
-        goto nla_err;
 
     struct rtattr *linkinfo = rtnl_nest_start(&req.nlh, sizeof(req), IFLA_LINKINFO);
     if (!linkinfo)
@@ -436,15 +432,6 @@ static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
             .mask  = 0xFFFFFFFFU,
         };
         if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_FLAGS, &fmsg, sizeof(fmsg)) < 0)
-            goto nla_err;
-
-        struct rmnet_ul_agg_params_msg agg = {
-            .byte_count   = RMNET_UL_AGG_BYTE_COUNT,
-            .packet_count = RMNET_UL_AGG_PKT_COUNT,
-            .features     = RMNET_UL_AGG_PAGE_RECYCLE,
-            .time_limit   = RMNET_UL_AGG_TIME_NS,
-        };
-        if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_UL_AGG_PARAMS, &agg, sizeof(agg)) < 0)
             goto nla_err;
     }
 
@@ -490,14 +477,15 @@ static int ensure_rmnet_vnd_rtnl(const char *real_dev, uint16_t mux_id,
 static int cmd_offload(int fd)
 {
     /*
-     * Aligns with Qualcomm SDX75 (<listitem name="sdxpinn">) netmgrd offload pipeline:
-     *   - Ensure existing rmnet_data0 has QMAPv5 UL aggregation (0x80000071 + 8KB page-recycle)
+     * Aligns with Qualcomm SDX75 (<listitem name="sdxpinn">) Stock B31 offload pipeline:
+     *   - Sync rmnet_data0 QMAPv5 flags (0x00000071, no extra software UL_AGG delay)
      *   - Enable IPAv5.5 MAPv5 hardware RX/TX checksums + scatter-gather so Linux unlocks GSO
      *   - Enable IPAv5.5 hardware RSC/RSB TCP+UDP coalescing (rx-gro-hw) + software GRO
-     *   - Enable Linux 5.15 QUIC/HTTP3 UDP GRO forwarding across WAN, Wi-Fi 7, and USB NCM
-     *   - Keep hardware TSO/USO disabled on rmnet since sdxpinn uses ulso_en=0 + kernel GSO
+     *   - Keep hardware TSO/USO disabled on rmnet AND wlan* (matches Stock B31 TSOEnable=0;
+     *     prevents WCN7851 qdf_nbuf TSO mac_header / HW checksum corruption on forwarded frames)
+     *   - Keep rx-udp-gro-forwarding / rx-gro-list disabled so Linux 5.15 udp_gro_receive() never
+     *     merges pre-TPROXY / forwarded UDP upload packets into unsegmentable SKB_GSO_UDP_L4 super-frames
      */
-    (void)ensure_rmnet_vnd_rtnl("rmnet_ipa0", 1, "rmnet_data0", false);
 
     static const char *const rmnet_en[] = {
         "rx-checksum",
@@ -507,7 +495,6 @@ static int cmd_offload(int fd)
         "tx-generic-segmentation",
         "rx-gro",
         "rx-gro-hw",
-        "rx-udp-gro-forwarding",
         NULL
     };
     static const char *const rmnet_dis[] = {
@@ -516,25 +503,46 @@ static int cmd_offload(int fd)
         "tx-tcp-mangleid-segmentation",
         "tx-tcp6-segmentation",
         "tx-udp-segmentation",
+        "rx-udp-gro-forwarding",
+        "rx-gro-list",
         NULL
     };
     static const char *const lan_en[] = {
         "rx-gro",
+        NULL
+    };
+    static const char *const lan_dis[] = {
         "rx-udp-gro-forwarding",
+        "rx-gro-list",
+        NULL
+    };
+    static const char *const wlan_dis[] = {
+        "tx-tcp-segmentation",
+        "tx-tcp-ecn-segmentation",
+        "tx-tcp-mangleid-segmentation",
+        "tx-tcp6-segmentation",
+        "tx-udp-segmentation",
+        "rx-udp-gro-forwarding",
+        "rx-gro-list",
         NULL
     };
     static const char *const rmnet_devs[] = { "rmnet_ipa0", "rmnet_data0", NULL };
+    static const char *const wlan_devs[] = { "wlan0", "wlan2", NULL };
     static const char *const lan_devs[] = {
-        "wlan0", "wlan2", "usb0", "usb1", "ncm0", "ecm0", "rndis0", "br-lan", NULL
+        "usb0", "usb1", "ncm0", "ecm0", "rndis0", "br-lan", NULL
     };
 
     for (int i = 0; rmnet_devs[i]; i++) {
         if (if_nametoindex(rmnet_devs[i]) != 0)
             (void)set_netdev_features(fd, rmnet_devs[i], rmnet_en, rmnet_dis);
     }
+    for (int i = 0; wlan_devs[i]; i++) {
+        if (if_nametoindex(wlan_devs[i]) != 0)
+            (void)set_netdev_features(fd, wlan_devs[i], lan_en, wlan_dis);
+    }
     for (int i = 0; lan_devs[i]; i++) {
         if (if_nametoindex(lan_devs[i]) != 0)
-            (void)set_netdev_features(fd, lan_devs[i], lan_en, NULL);
+            (void)set_netdev_features(fd, lan_devs[i], lan_en, lan_dis);
     }
     return 0;
 }
@@ -688,19 +696,54 @@ static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vcha
         perror("RMNET_IOCTL_ADD_MUX_CHANNEL(rmnet_eth)");
     }
 
-    static const char *const eth_en[] = { "rx-gro", "rx-udp-gro-forwarding", NULL };
+    static const char *const eth_en[] = { "rx-gro", NULL };
+    static const char *const eth_dis[] = { "rx-udp-gro-forwarding", "rx-gro-list", NULL };
     if (if_nametoindex(vchan) != 0)
-        (void)set_netdev_features(fd, vchan, eth_en, NULL);
+        (void)set_netdev_features(fd, vchan, eth_en, eth_dis);
 
     printf("ipa_eth_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
+    return 0;
+}
+
+static int cmd_country(int fd, const char *ifname, const char *cc)
+{
+    if (!ifname || !*ifname || !cc || strlen(cc) != 2 ||
+        cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') {
+        fprintf(stderr, "Usage: u60-ipa-ctl country <ifname> <2-letter-ISO-CC>\n");
+        return 2;
+    }
+
+    struct {
+        char *buf;
+        int   used_len;
+        int   total_len;
+    } priv_cmd;
+    char cmd_buf[64];
+    struct ifreq ifr;
+
+    memset(cmd_buf, 0, sizeof(cmd_buf));
+    int n = snprintf(cmd_buf, sizeof(cmd_buf), "COUNTRY %s", cc);
+    memset(&priv_cmd, 0, sizeof(priv_cmd));
+    priv_cmd.buf = cmd_buf;
+    priv_cmd.used_len = n + 1;
+    priv_cmd.total_len = (int)sizeof(cmd_buf);
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ifr.ifr_data = (char *)&priv_cmd;
+
+    if (ioctl(fd, SIOCDEVPRIVATE + 1, &ifr) != 0) {
+        perror("SIOCDEVPRIVATE+1(COUNTRY)");
+        return 1;
+    }
     return 0;
 }
 
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n  %s country <ifname> <CC>\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -732,6 +775,10 @@ int main(int argc, char **argv)
         rc = cmd_eth(fd, ifname, mux_id, vchan);
     } else if (strcmp(sub, "offload") == 0) {
         rc = cmd_offload(fd);
+    } else if (strcmp(sub, "country") == 0) {
+        const char *cc = (argc >= 4) ? argv[3] : ((argc >= 3) ? argv[2] : "");
+        const char *wif = (argc >= 4) ? argv[2] : "wlan0";
+        rc = cmd_country(fd, wif, cc);
     } else {
         fprintf(stderr, "Unknown subcommand: %s\n", sub);
         rc = 2;
