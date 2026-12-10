@@ -228,6 +228,20 @@ case "$mode" in
 			case "$_prev_rf" in
 				"$CUSTOM_BASE/versions/"*)
 					if [ "$_prev_rf" != "$_cur_rf" ] && [ -x "$_prev_rf/sbin/procd" ]; then
+						_rb_ts="$(date -Iseconds 2>/dev/null || date)"
+						printf '%s | rolled_back_after_upgrade_boot_failure | failed_rootfs=%s -> %s\n' \
+							"$_rb_ts" "$_cur_rf" "$_prev_rf" > "$STATE_DIR/last_rollback_reason" 2>/dev/null || :
+						{
+							echo "=== U60 EARLY-BOOT ROLLBACK REPORT ==="
+							echo "timestamp=$_rb_ts"
+							echo "reason=rolled_back_after_upgrade_boot_failure (boot_fail_count=$fails)"
+							echo "failed_rootfs=$_cur_rf"
+							echo "restored_rootfs=$_prev_rf"
+							echo "--- tail boot.log ---"
+							tail -n 80 "$STATE_DIR/boot.log" 2>/dev/null || :
+							echo "--- tail procd-console.log ---"
+							tail -n 80 "$STATE_DIR/procd-console.log" 2>/dev/null || :
+						} > "$STATE_DIR/last_rollback_report.log" 2>/dev/null || :
 						ln -sfn "$_prev_rf" "$CUSTOM_BASE/current"
 						fails=0
 						echo "rolled_back_after_upgrade_boot_failure" > "$STATE_DIR/last_fallback_reason"

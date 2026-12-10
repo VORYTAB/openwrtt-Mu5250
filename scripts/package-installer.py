@@ -265,6 +265,10 @@ def main():
         if not p.is_file():
             sys.exit(f"Missing required compiled binary: {p}")
 
+    procd_path = bin_injections["sbin/procd"]
+    if b"PROCD_SUBREAPER" not in procd_path.read_bytes():
+        sys.exit(f"Refusing to package: {procd_path} is missing the PROCD_SUBREAPER patch!")
+
     new_symlinks = {
         "etc/rc.d/S22u60-wifi": "../init.d/u60-wifi",
         "etc/rc.d/K20u60-wifi": "../init.d/u60-wifi",

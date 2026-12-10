@@ -246,17 +246,17 @@ return view.extend({
 				var isDormantScc = (idx > 0 && (Number(c.state) === 1 || (c.rsrp != null && Number(c.rsrp) <= -140)));
 				var roleLbl = (idx === 0)
 					? 'PCC 主载波'
-					: ('SCC' + (idx - 1) + ' 辅载波' + (Number(c.state) === 2 ? ' (激活)' : (Number(c.state) === 1 ? ' (待命)' : '')));
+					: ('SCC' + (idx - 1) + ' 辅载波' + (Number(c.state) === 2 ? ' (激活)' : (isDormantScc ? ' (未激活)' : '')));
 				caTbl.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, [ roleLbl ]),
 					E('td', { 'class': 'td' }, [ (c.pci != null && c.pci !== '') ? String(c.pci) : '--' ]),
 					E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [ (c.band || '--').toUpperCase() ]),
 					E('td', { 'class': 'td' }, [ String(c.arfcn || '--') ]),
 					E('td', { 'class': 'td' }, [ (c.bandwidth_mhz ? c.bandwidth_mhz + ' MHz' : '--') ]),
-					E('td', { 'class': 'td', 'style': isDormantScc ? 'opacity:0.65;' : '' }, [ fmtSig(c.rsrp, 'dBm') ]),
-					E('td', { 'class': 'td' }, [ fmtSig(c.rsrq, 'dB') ]),
-					E('td', { 'class': 'td' }, [ fmtSig(c.sinr, 'dB') ]),
-					E('td', { 'class': 'td' }, [ fmtSig(c.rssi, 'dBm') ])
+					E('td', { 'class': 'td', 'style': isDormantScc ? 'opacity:0.65;' : '' }, [ isDormantScc ? '未激活' : fmtSig(c.rsrp, 'dBm') ]),
+					E('td', { 'class': 'td' }, [ isDormantScc ? '--' : fmtSig(c.rsrq, 'dB') ]),
+					E('td', { 'class': 'td' }, [ isDormantScc ? '--' : fmtSig(c.sinr, 'dB') ]),
+					E('td', { 'class': 'td' }, [ isDormantScc ? '--' : fmtSig(c.rssi, 'dBm') ])
 				]));
 			});
 		}

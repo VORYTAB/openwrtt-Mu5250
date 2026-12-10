@@ -262,22 +262,16 @@ tune_runtime() {
 		echo 48 > "$ddrbw/window_ms" 2>/dev/null || :
 	done
 
-	# 3. Distribute WCN7851 PCIe MSI DP & CE interrupts across all 4 Cortex-A55 cores
-	#    (On ARM64 GICv3, default affinity 0xf delivers 100% of interrupts to CPU0!)
-	idx=0
-	for irq in $(awk -F: '/pci0_wlan_grp_dp_|pci0_wlan_ce_/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
-		case $((idx % 4)) in
-			0) mask=2 ;; # CPU1
-			1) mask=4 ;; # CPU2
-			2) mask=8 ;; # CPU3
-			*) mask=1 ;; # CPU0
-		esac
-		echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
-		idx=$((idx + 1))
+	# 3. Pin WCN7851 PCIe MSI interrupts (shared gic_msm_pci_msi parent SPI: pci0_wlan_* + mhi)
+	#    to CPU0 (mask 1), keeping all Wi-Fi 7 PCIe MSIs cleanly isolated from CPU2 (5G IPAv5.5 GSI)
+	#    and CPU1 (USB3 DWC3). Writing mask 4 to mhi previously clobbered the shared parent MSI
+	#    controller affinity and forced all WCN7851 interrupts onto CPU2!
+	for irq in $(awk -F: '/gic_msm_pci_msi/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+		echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 	done
-	# Pin IPAv5.5 GSI 5G WAN DMA (IRQ gsi) + IPA/MHI control IRQs onto CPU2 (mask 4),
-	# completely isolating 5G WAN DMA from CPU0 (where gic_msm_pci_msi delivers WCN7851 Wi-Fi 7 MSIs)
-	for irq in $(awk -F: '/[[:space:]](gsi|ipa|mhi)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+	# Pin IPAv5.5 GSI 5G WAN DMA (IRQ gsi) + IPA control IRQ onto CPU2 (mask 4),
+	# completely isolating 5G WAN DMA from CPU0 (WCN7851 Wi-Fi 7 MSIs) and CPU1 (USB3 DWC3)
+	for irq in $(awk -F: '/[[:space:]](gsi|ipa)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
 		echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 	done
 	# Pin DWC3 SuperSpeedPlus USB Gadget IRQ to CPU1 (away from CPU0 system/GSI & CPU2-3 NCM RPS)
@@ -377,19 +371,24 @@ tune_runtime() {
 		done
 	done
 
-	# 5. Multi-Gigabit Low-Latency TCP TSQ / Socket Buffer & NAPI Backlog Tunables
-	sysctl -qw net.core.rmem_max=16777216 2>/dev/null || :
-	sysctl -qw net.core.wmem_max=16777216 2>/dev/null || :
-	sysctl -qw net.core.rmem_default=524288 2>/dev/null || :
-	sysctl -qw net.core.wmem_default=524288 2>/dev/null || :
+	# 5. Balanced 5G + Wi-Fi 7 Low-Latency TCP TSQ / Socket Buffer & NAPI Backlog Tunables
+	#    Keep UDP/QUIC socket ceilings high (4 MB) while bounding TCP autotuning (768 KB rx / 256 KB tx)
+	#    and tcp_notsent_lowat (16 KB) so local transparent-proxy / TPROXY upload flows from fast Wi-Fi 7
+	#    clients (1200+ Mbps) cannot overfill 16-32 MB of router TCP buffers ahead of a 30-150 Mbps 5G
+	#    uplink and trigger 2-4s Zero-Window sawtooth stalls. Direct NAT forwarding does not terminate in
+	#    router TCP sockets and remains full line-rate.
+	sysctl -qw net.core.rmem_max=4194304 2>/dev/null || :
+	sysctl -qw net.core.wmem_max=4194304 2>/dev/null || :
+	sysctl -qw net.core.rmem_default=131072 2>/dev/null || :
+	sysctl -qw net.core.wmem_default=65536 2>/dev/null || :
 	sysctl -qw net.core.optmem_max=65536 2>/dev/null || :
 	sysctl -qw net.core.netdev_max_backlog=16384 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget=600 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget_usecs=8000 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 16777216" 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_wmem=4096 131072 16777216" 2>/dev/null || :
-	sysctl -qw net.ipv4.tcp_limit_output_bytes=262144 2>/dev/null || :
-	sysctl -qw net.ipv4.tcp_notsent_lowat=131072 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_rmem=4096 87380 786432" 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_wmem=4096 32768 262144" 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_limit_output_bytes=131072 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_notsent_lowat=16384 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_mtu_probing=1 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_thin_linear_timeouts=1 2>/dev/null || :

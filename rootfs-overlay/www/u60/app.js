@@ -1111,12 +1111,14 @@
       const rawSinr = (c && c.sinr != null) ? c.sinr : (isPcc ? m.sinr : null);
       const rawRssi = (c && c.rssi != null) ? c.rssi : (isPcc ? m.rssi : null);
 
-      const sRsrp = fmtCaSig('rsrp', rawRsrp);
-      const sRsrq = fmtCaSig('rsrq', rawRsrq);
-      const sSinr = fmtCaSig('sinr', rawSinr);
-      const sRssi = fmtCaSig('rssi', rawRssi);
+      // SCC configured by RRC but MAC-CE deactivated by gNB (no DL demand): MPSS reports sentinel -140
+      const sccIdle = (i > 0 && c && (Number(c.state) === 1 || (c.rsrp != null && Number(c.rsrp) <= -140)));
+      const sRsrp = sccIdle ? '未激活' : fmtCaSig('rsrp', rawRsrp);
+      const sRsrq = sccIdle ? '-' : fmtCaSig('rsrq', rawRsrq);
+      const sSinr = sccIdle ? '-' : fmtCaSig('sinr', rawSinr);
+      const sRssi = sccIdle ? '-' : fmtCaSig('rssi', rawRssi);
 
-      const cRsrp = sRsrp === '-' ? 'unknown' : sigStatusCls('rsrp', rawRsrp);
+      const cRsrp = (sccIdle || sRsrp === '-') ? 'unknown' : sigStatusCls('rsrp', rawRsrp);
       const cRsrq = sRsrq === '-' ? 'unknown' : sigStatusCls('rsrq', rawRsrq);
       const cSinr = sSinr === '-' ? 'unknown' : sigStatusCls('sinr', rawSinr);
       const cRssi = sRssi === '-' ? 'unknown' : sigStatusCls('rssi', rawRssi);

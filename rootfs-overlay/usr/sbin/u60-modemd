@@ -720,6 +720,18 @@ function poll_sim_hotswap() {
 	return swapped;
 }
 
+function normalize_apn_name(s) {
+	let v = lc(trim(s || ''));
+	v = replace(v, /(\.apn)?(\.epc)?\.mnc[0-9]+\.mcc[0-9]+\.(3gppnetwork\.org|gprs)$/i, '');
+	return v;
+}
+
+function apn_alias_group(s) {
+	if (s == 'ctnet' || s == 'ctlte') return 'ct_data';
+	if (s == '3gnet' || s == 'wonet' || s == 'uninet') return 'cu_data';
+	return s;
+}
+
 function poll_ambr_live() {
 	let env5g = read_live_5g_env();
 	let live_apn = env5g.apn;
@@ -738,7 +750,8 @@ function poll_ambr_live() {
 	if (aj && aj.ok) {
 		let dts = aj.diag_ts || '';
 		let raw_dnn = aj.dnn || '';
-		let short_dnn = replace(raw_dnn, /\.mnc[0-9]+\.mcc[0-9]+\.gprs$/i, '');
+		let short_dnn = normalize_apn_name(raw_dnn);
+		let norm_live = normalize_apn_name(live_apn);
 		let stale = false;
 
 		// Guard 1: Reject pre-swap MPSS zlog packet with identical DIAG timestamp
@@ -754,7 +767,8 @@ function poll_ambr_live() {
 		}
 
 		// Guard 3: Cross-verify against live WDS session APN if available
-		if (live_apn != '' && short_dnn != '' && lc(live_apn) != lc(short_dnn))
+		// (Allow carrier equivalent data APN aliases such as China Telecom ctnet <-> ctlte)
+		if (norm_live != '' && short_dnn != '' && apn_alias_group(norm_live) != apn_alias_group(short_dnn))
 			stale = true;
 
 		if (!stale) {

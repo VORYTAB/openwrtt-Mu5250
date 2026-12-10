@@ -21,7 +21,7 @@ OPENWRT_DIR="${OPENWRT_DIR:-$WORK_DIR/openwrt}"
 FT_DIR="${FT_DIR:-$WORK_DIR/freetype-musl}"
 OUT_BIN_DIR="$REPO_ROOT/bin"
 OUT_BUILD_DIR="$REPO_ROOT/build"
-OPENWRT_TAG="${OPENWRT_TAG:-openwrt-25.12}"
+OPENWRT_TAG="${OPENWRT_TAG:-v25.12.6}"
 FT_VER="2.13.3"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
@@ -138,6 +138,10 @@ if [ "$BINS_ONLY" = "0" ]; then
 
     TGT_ROOT="$(ls -d build_dir/target-aarch64_generic_musl*/root-armsr | head -n 1)"
     cp -f "$TGT_ROOT/sbin/procd" "$OUT_BIN_DIR/procd"
+    if ! grep -qa 'PROCD_SUBREAPER' "$OUT_BIN_DIR/procd"; then
+        echo "ERROR: Built procd ($OUT_BIN_DIR/procd) is missing PROCD_SUBREAPER patch!" >&2
+        exit 1
+    fi
     if [ -f "$TGT_ROOT/usr/bin/dropbearconvert" ]; then
         cp -f "$TGT_ROOT/usr/bin/dropbearconvert" "$OUT_BIN_DIR/dropbearconvert"
     else
@@ -281,6 +285,10 @@ for b in procd dropbearconvert; do
         chmod 0755 "$OUT_BIN_DIR/$b"
     fi
 done
+if [ -f "$OUT_BIN_DIR/procd" ] && ! grep -qa 'PROCD_SUBREAPER' "$OUT_BIN_DIR/procd"; then
+    echo "ERROR: $OUT_BIN_DIR/procd is missing PROCD_SUBREAPER patch!" >&2
+    exit 1
+fi
 
     if [ ! -f "$OUT_BIN_DIR/mihomo" ]; then
         MIHOMO_VER="${MIHOMO_VER:-v1.19.34}"

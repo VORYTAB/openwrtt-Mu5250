@@ -165,6 +165,9 @@ while :; do
 	fi
 	if [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && \
 	   printf '%s\n' "$dms_out" | grep -qE "Mode: '(low-power|shutting-down|persistent-low-power)'"; then
+		# Arm MPSS OTA QoS capture BEFORE bringing RF online so cold-boot auto-attached
+		# 5G SA / LTE PDU sessions (e.g. China Telecom ctlte/ctnet) are captured on first attach.
+		run_qmi_diag arm-ambr >/dev/null 2>&1 || :
 		log "Modem cold-booted in CFUN=0 ($dms_out); turning radio online (CFUN=1)"
 		/usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1 || \
 			qmicli --device=qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
@@ -176,6 +179,9 @@ while :; do
 	fi
 	sleep 2
 done
+
+# Ensure MPSS OTA QoS capture is armed even when modem cold-booted directly into CFUN=1
+run_qmi_diag arm-ambr >/dev/null 2>&1 || :
 
 optimize_modem_once
 

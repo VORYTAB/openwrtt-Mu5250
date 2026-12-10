@@ -25,10 +25,15 @@ fi
 mkdir /tmp/.u60-shutdown.lock 2>/dev/null || exit 0
 
 rm -f /data/openwrt-custom/state/poweroff_charger_once 2>/dev/null || :
-# Quiesce background QMI/Diag pollers before tearing down WDS PDU session to prevent MPSS QRTR shutdown races
-/etc/init.d/u60-modemd stop >/dev/null 2>&1 || :
+# Cleanly quiesce /data-writing services and background QMI/Diag pollers before tearing down
+# WDS PDU session and forcing kernel reboot, preventing ext4 metadata races on /data.
+for _svc in openclash u60-screen u60-voice u60-modemd; do
+	[ -x "/etc/init.d/$_svc" ] && "/etc/init.d/$_svc" stop >/dev/null 2>&1 || :
+done
 pkill -TERM -f '[u]60-qmi-diag' >/dev/null 2>&1 || :
 sync
 /etc/init.d/u60-5g stop >/dev/null 2>&1 || :
+sync
+sleep 1
 sync
 exec /bin/busybox reboot -f "$@"

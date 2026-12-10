@@ -394,6 +394,7 @@ tar -xzpf "$SRC_PKG" -C "$STAGE_DIR"
 [ -n "$LOCAL_FILE" ] || rm -f "$TMP_PKG"
 
 [ -x "$STAGE_DIR/rootfs/sbin/procd" ] || die "解压后的 rootfs 缺少 /sbin/procd，安装中止。"
+grep -qa 'PROCD_SUBREAPER' "$STAGE_DIR/rootfs/sbin/procd" || die "解压后的 /sbin/procd 缺少 PROCD_SUBREAPER 补丁，安装中止以防止无法启动。"
 [ -f "$STAGE_DIR/boot/launch-custom.sh" ] || die "解压后的归档缺少引导脚本，安装中止。"
 
 # 安装独立工具与引导脚本
@@ -443,9 +444,14 @@ restore_extra_apks() (
 	[ -r "$old/etc/apk/world" ] || return 0
 	[ -r "$baseline" ] || baseline="$new/usr/share/u60/firmware-apk-world"
 	[ -r "$baseline" ] || return 0
+	# 过滤掉核心基础包，禁止第三方/在线源覆盖定制 procd 与底层网络初始化组件
 	awk 'function name(s) {sub(/[<>=~@].*/, "", s); return s}
 	     FILENAME == ARGV[1] {base[name($0)] = 1; next}
-	     NF && !($0 ~ /^#/) && !(name($0) in base) {print}' \
+	     NF && !($0 ~ /^#/) && !(name($0) in base) {
+		n = name($0)
+		if (n ~ /^(procd|procd-ujail|procd-seccomp|base-files|busybox|netifd|ubox|ubus|uci|dropbear|uhttpd)$/) next
+		print
+	     }' \
 		"$baseline" "$old/etc/apk/world" > "$state/apk-upgrade-world.tmp" 2>/dev/null || return 0
 	mv -f "$state/apk-upgrade-world.tmp" "$state/apk-upgrade-world" 2>/dev/null || return 0
 
@@ -470,10 +476,42 @@ restore_extra_apks() (
 	[ "$#" -gt 0 ] || return 0
 
 	info "检测到 $# 个用户额外安装的 APK 软件包，正在尝试向新系统槽自动恢复..."
+	# 在执行 apk add 前备份定制核心二进制与初始化链接，使用 --no-scripts 避免宿主机/跨槽脚本污染，事后强制还原
+	guard_dir="$new/.u60-apk-guard"
+	rm -rf "$guard_dir"
+	mkdir -p "$guard_dir/sbin" "$guard_dir/etc" "$guard_dir/usr/sbin" "$guard_dir/usr/libexec"
+	for _gf in sbin/procd sbin/reboot sbin/poweroff; do
+		[ -e "$new/$_gf" ] && cp -af "$new/$_gf" "$guard_dir/$_gf" 2>/dev/null || :
+	done
+	[ -d "$new/etc/rc.d" ] && cp -af "$new/etc/rc.d" "$guard_dir/etc/rc.d" 2>/dev/null || :
+	for _gu in "$new"/usr/sbin/u60-* "$new"/usr/libexec/u60-*; do
+		[ -e "$_gu" ] || continue
+		_grel="${_gu#$new/}"
+		cp -af "$_gu" "$guard_dir/$_grel" 2>/dev/null || :
+	done
+
 	loader="$new/lib/ld-musl-aarch64.so.1"
-	if [ -x "$loader" ] && [ -x "$new/usr/bin/apk" ] && \
-	   "$loader" --library-path "$new/usr/lib:$new/lib" "$new/usr/bin/apk" \
-	       --root "$new" -U --timeout 20 add -- "$@"; then
+	apk_rc=1
+	if [ -x "$loader" ] && [ -x "$new/usr/bin/apk" ]; then
+		"$loader" --library-path "$new/usr/lib:$new/lib" "$new/usr/bin/apk" \
+			--root "$new" -U --no-scripts --timeout 20 add -- "$@" && apk_rc=0
+	fi
+
+	# 无论 apk add 成功或失败，无条件还原受保护的 U60 核心二进制与开机启动项
+	for _gf in sbin/procd sbin/reboot sbin/poweroff; do
+		[ -e "$guard_dir/$_gf" ] && cp -af "$guard_dir/$_gf" "$new/$_gf" 2>/dev/null || :
+	done
+	if [ -d "$guard_dir/etc/rc.d" ]; then
+		cp -af "$guard_dir/etc/rc.d/." "$new/etc/rc.d/" 2>/dev/null || :
+	fi
+	for _gu in "$guard_dir"/usr/sbin/u60-* "$guard_dir"/usr/libexec/u60-*; do
+		[ -e "$_gu" ] || continue
+		_grel="${_gu#$guard_dir/}"
+		cp -af "$_gu" "$new/$_grel" 2>/dev/null || :
+	done
+	rm -rf "$guard_dir"
+
+	if [ "$apk_rc" = "0" ]; then
 		rm -f "$state/apk-upgrade-world" 2>/dev/null || :
 		ok "已自动恢复 $# 个额外安装的 APK 软件包。"
 	else
@@ -658,6 +696,13 @@ fi
 chmod 0600 "$NEW_ROOT/etc/dropbear/dropbear_ed25519_host_key"
 cp -pf "$NEW_ROOT/etc/dropbear/dropbear_ed25519_host_key" "$STATE_DIR/dropbear_ed25519_host_key"
 chmod 0600 "$STATE_DIR/dropbear_ed25519_host_key"
+
+# 切换槽位前二次校验核心 procd 与基础配置文件，杜绝半残槽位被激活
+[ -x "$NEW_ROOT/sbin/procd" ] && grep -qa 'PROCD_SUBREAPER' "$NEW_ROOT/sbin/procd" || \
+	die "新系统槽 /sbin/procd 校验失败（缺少 PROCD_SUBREAPER），已保留原槽位不变！"
+for _rcfg in etc/config/network etc/config/dropbear etc/config/uhttpd; do
+	[ -s "$NEW_ROOT/$_rcfg" ] || die "新系统槽核心配置缺失: /$_rcfg，已保留原槽位不变！"
+done
 
 # 原子切换 rootfs 版本目录（默认完整保留上一版 rootfs 作为回退槽位）
 _prev=""

@@ -22,6 +22,7 @@ show_status() {
 	fails="$(cat "$FAIL_FILE" 2>/dev/null || echo 0)"
 	last_st="$(cat "$STATUS_FILE" 2>/dev/null || echo none)"
 	last_rsn="$(cat "$REASON_FILE" 2>/dev/null || echo none)"
+	last_rb="$(cat "$STATE_DIR/last_rollback_reason" 2>/dev/null || echo none)"
 	cur_link="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || echo none)"
 	prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || :)"
 	if [ -n "$prev_rf" ]; then
@@ -42,6 +43,8 @@ show_status() {
 	printf 'boot_fail_count=%s\n' "$fails"
 	printf 'last_boot_status=%s\n' "$last_st"
 	printf 'last_fallback_reason=%s\n' "$last_rsn"
+	printf 'last_rollback_reason=%s\n' "$last_rb"
+	[ -s "$STATE_DIR/last_rollback_report.log" ] && printf 'last_rollback_report=%s\n' "$STATE_DIR/last_rollback_report.log"
 	printf 'current_rootfs=%s\n' "$cur_link"
 	printf 'previous_rootfs=%s\n' "$prev_info"
 }

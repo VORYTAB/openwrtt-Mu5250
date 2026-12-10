@@ -39,6 +39,39 @@ fallback_to_stock() {
 	reason="$1"
 	klog "CRITICAL: Custom OpenWrt failed ($reason) -> falling back to Stock firmware!"
 	stop_bootsplash
+
+	# Persist a permanent diagnostic snapshot BEFORE killing container processes or rolling back
+	# current_rootfs, and never clear last_rollback_reason / last_rollback_report.log on subsequent
+	# healthy boots so root causes of upgrade rollbacks are always inspectable afterwards.
+	_rb_ts="$(date -Iseconds 2>/dev/null || date)"
+	_rb_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || echo unknown)"
+	_rb_prev_rf="$(cat "$STATE_DIR/previous_rootfs" 2>/dev/null || echo none)"
+	printf '%s | %s | failed_rootfs=%s\n' "$_rb_ts" "$reason" "$_rb_cur_rf" > "$STATE_DIR/last_rollback_reason" 2>/dev/null || :
+	{
+		echo "=== U60 ROLLBACK DIAGNOSTIC REPORT ==="
+		echo "timestamp=$_rb_ts"
+		echo "reason=$reason"
+		echo "failed_rootfs=$_rb_cur_rf"
+		echo "previous_rootfs=$_rb_prev_rf"
+		echo "rollback_on_fail=$( [ -f "$STATE_DIR/rollback_on_fail" ] && echo yes || echo no )"
+		echo "boot_fail_count=$(cat "$STATE_DIR/boot_fail_count" 2>/dev/null || echo ?)"
+		echo "--- br-lan addr ---"
+		ip -4 addr show dev br-lan 2>&1 || :
+		echo "--- listening tcp/tcp6 ---"
+		awk '$4 == "0A" {print FILENAME, $2, $4}' /proc/net/tcp /proc/net/tcp6 2>/dev/null || :
+		echo "--- custom rootfs processes ---"
+		for _dp in /proc/[0-9]*; do
+			[ "$_dp/root" -ef "$ROOTFS" ] 2>/dev/null || continue
+			_dpid="${_dp#/proc/}"
+			_dcmd="$(tr '\0' ' ' < "$_dp/cmdline" 2>/dev/null || :)"
+			printf '  %s %s\n' "$_dpid" "${_dcmd:-<kernel>}"
+		done
+		echo "--- tail boot.log ---"
+		tail -n 80 "$STATE_DIR/boot.log" 2>/dev/null || :
+		echo "--- tail procd-console.log ---"
+		tail -n 80 "$STATE_DIR/procd-console.log" 2>/dev/null || :
+	} > "$STATE_DIR/last_rollback_report.log" 2>/dev/null || :
+
 	rm -f "$STATE_DIR/promote_on_healthy" "$STATE_DIR/cleanup_old_rootfs"
 	if [ -f "$STATE_DIR/rollback_on_fail" ]; then
 		rm -f "$STATE_DIR/rollback_on_fail"
@@ -505,6 +538,9 @@ mkdir -p "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc/m
 ensure_openwrt_usb_gadget
 
 # 4. Launch OpenWrt 25.12.6 subreaper procd inside private mount namespace
+if [ ! -x "$ROOTFS/sbin/procd" ] || ! grep -qa 'PROCD_SUBREAPER' "$ROOTFS/sbin/procd" 2>/dev/null; then
+	fallback_to_stock "procd_missing_subreaper_patch"
+fi
 echo "2|启动服务" > /tmp/.u60-boot-stage 2>/dev/null || :
 if [ -f "$STATE_DIR/procd-console.log" ] && [ "$(wc -c < "$STATE_DIR/procd-console.log" 2>/dev/null || echo 0)" -gt 524288 ]; then
 	mv -f "$STATE_DIR/procd-console.log" "$STATE_DIR/procd-console.log.prev" 2>/dev/null || :
