@@ -18,10 +18,19 @@ function fmtBytes(b) {
 	return b + ' B';
 }
 
+var lastWebBeatMs = 0;
+function touchWebActive() {
+	var now = Date.now();
+	if (now - lastWebBeatMs < 6000) return;
+	lastWebBeatMs = now;
+	fs.write('/tmp/u60-web.active', String(Math.floor(now / 1000)) + '\n').catch(function() {});
+}
+
 return baseclass.extend({
 	title: _('蜂窝基带 · Wi-Fi 7 · 电源与温控'),
 
 	load: function() {
+		touchWebActive();
 		return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 			try { return JSON.parse(raw || '{}'); }
 			catch (e) { return {}; }

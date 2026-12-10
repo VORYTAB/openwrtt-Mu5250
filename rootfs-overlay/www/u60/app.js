@@ -5,7 +5,7 @@
   const NR_BANDS = [1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79];
   const LTE_BANDS = [1, 3, 5, 7, 8, 20, 28, 34, 38, 39, 40, 41];
 
-  let token = localStorage.getItem('u60_token') || '';
+  let token = sessionStorage.getItem('u60_token') || localStorage.getItem('u60_token') || '';
   let curTab = 'home';
   let cellSub = 'sig';   // sig | nbr | lock | imei (default shows live signaling analysis)
   let hubSub = 'voice';  // voice | sms | oc
@@ -922,9 +922,21 @@
       opts = { method: 'GET', headers, credentials: 'same-origin' };
     }
     const r = await fetch(API + '?action=' + encodeURIComponent(action), opts);
+    const refTok = r.headers.get('X-U60-Refresh-Token');
+    if (refTok && /^[0-9a-f]{32}$/.test(refTok)) {
+      token = refTok;
+      if (localStorage.getItem('u60_token')) {
+        localStorage.setItem('u60_token', refTok);
+      } else if (sessionStorage.getItem('u60_token')) {
+        sessionStorage.setItem('u60_token', refTok);
+      }
+    }
     const j = await r.json().catch(() => ({}));
     if (r.status === 401 || j.auth_required) {
       if (token === reqToken) {
+        token = '';
+        sessionStorage.removeItem('u60_token');
+        localStorage.removeItem('u60_token');
         document.getElementById('login-modal').classList.remove('hidden');
       }
       throw new Error('AUTH');
@@ -4176,6 +4188,7 @@
           <a href="/cgi-bin/luci" class="btn-soft" style="text-decoration:none;">打开 LuCI 后台</a>
           <button class="btn-danger" id="sys-reboot-btn">重启设备</button>
         </div>
+        <button class="btn-soft full" id="sys-logout-btn" style="margin-top:10px;">退出当前登录</button>
       </section>
 
       <section class="card">
@@ -4413,6 +4426,32 @@
         toast('正在重启设备...');
       };
     };
+    const loBtn = document.getElementById('sys-logout-btn');
+    if (loBtn) {
+      loBtn.onclick = async () => {
+        loBtn.disabled = true;
+        try {
+          const curTok = token;
+          const hdrs = { 'Content-Type': 'application/json', 'X-U60-API': '1' };
+          if (curTok) hdrs['Authorization'] = 'Bearer ' + curTok;
+          await fetch(API + '?action=logout', {
+            method: 'POST',
+            headers: hdrs,
+            credentials: 'same-origin',
+            body: JSON.stringify({ action: 'logout', token: curTok })
+          }).catch(() => {});
+        } finally {
+          token = '';
+          sessionStorage.removeItem('u60_token');
+          localStorage.removeItem('u60_token');
+          const passEl = document.getElementById('login-pass');
+          if (passEl) passEl.value = '';
+          document.getElementById('login-modal').classList.remove('hidden');
+          loBtn.disabled = false;
+          toast('已退出当前登录');
+        }
+      };
+    }
   }
 
   // ---------- QR SHEET ----------
@@ -4596,10 +4635,22 @@
     };
   });
 
+  (function initRememberPref() {
+    const remEl = document.getElementById('login-remember');
+    if (!remEl) return;
+    try {
+      if (localStorage.getItem('u60_remember_pref') === '1') remEl.checked = true;
+      remEl.addEventListener('change', () => {
+        try { localStorage.setItem('u60_remember_pref', remEl.checked ? '1' : '0'); } catch (e) {}
+      });
+    } catch (e) {}
+  })();
+
   document.getElementById('login-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const username = document.getElementById('login-user').value.trim() || 'admin';
     const password = document.getElementById('login-pass').value;
+    const remember = !!(document.getElementById('login-remember') && document.getElementById('login-remember').checked);
     const errEl = document.getElementById('login-err');
     errEl.textContent = '';
     try {
@@ -4607,7 +4658,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ action: 'login', username, password })
+        body: JSON.stringify({ action: 'login', username, password, remember })
       });
       const j = await r.json();
       if (!r.ok || !j.ok) {
@@ -4615,7 +4666,18 @@
         return;
       }
       token = j.token || '';
-      if (token) localStorage.setItem('u60_token', token);
+      try {
+        localStorage.setItem('u60_remember_pref', remember ? '1' : '0');
+        if (token) {
+          if (remember) {
+            localStorage.setItem('u60_token', token);
+            sessionStorage.removeItem('u60_token');
+          } else {
+            sessionStorage.setItem('u60_token', token);
+            localStorage.removeItem('u60_token');
+          }
+        }
+      } catch (e) {}
       document.getElementById('login-modal').classList.add('hidden');
       await pollStatus(true);
     } catch (e) {

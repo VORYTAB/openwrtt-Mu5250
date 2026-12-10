@@ -295,18 +295,24 @@ function normalize_6g_psc_channel(ch, country) {
 	return 37;
 }
 
+function is_5g_ht40_plus(ch) {
+	ch = int(ch) || 36;
+	if (ch >= 149)
+		return (int((ch - 149) / 4) % 2) == 0;
+	return (int((ch - 36) / 4) % 2) == 0;
+}
+
 function compute_5g_seg0(ch, htmode) {
 	ch = normalize_5g_channel(ch, htmode);
+	if (ch == 165 || htmode == 'EHT20' || htmode == 'HT20') {
+		return ch;
+	}
 	if (htmode == 'EHT160' || htmode == 'HE160') {
 		if (ch >= 100 && ch <= 128) return 114;
 		return 50;
 	}
-	if (htmode == 'EHT20' || htmode == 'HT20') {
-		return ch;
-	}
 	if (htmode == 'EHT40' || htmode == 'HT40') {
-		let plus = (((ch - 36) / 4) % 2 == 0);
-		return plus ? (ch + 2) : (ch - 2);
+		return is_5g_ht40_plus(ch) ? (ch + 2) : (ch - 2);
 	}
 	if (ch >= 36 && ch <= 48) return 42;
 	if (ch >= 52 && ch <= 64) return 58;
@@ -481,6 +487,7 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 		let ch = normalize_5g_channel(r.channel || 36, eff_ht);
 		if (hbs_5g_6g && ch > 48) ch = 36;
 		else if (rep_on && ch >= 52 && ch <= 144) ch = 36;
+		if (ch == 165) eff_ht = 'EHT20';
 		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
 		let is40  = (eff_ht == 'EHT40' || eff_ht == 'HT40');
 		let is20  = (eff_ht == 'EHT20' || eff_ht == 'HT20');
@@ -502,8 +509,8 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 			'ieee80211ax=1',
 			'ieee80211be=1');
 		if (!is20) {
-			let plus = (((ch - 36) / 4) % 2 == 0);
-			push(lines, plus ? 'ht_capab=[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40-][HT40+][SHORT-GI-20][SHORT-GI-40]');
+			let plus = is_5g_ht40_plus(ch);
+			push(lines, plus ? 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]');
 		} else {
 			push(lines, 'ht_capab=[SHORT-GI-20]');
 		}
@@ -1640,28 +1647,19 @@ function get_live_status(opts) {
 	};
 	let any_usb_carrier = false;
 	const USB_PEER_CACHE = '/tmp/u60-usb-peer.json';
+	let usb_host_mode = (trim(fs.readfile('/sys/devices/platform/soc/a600000.ssusb/mode') || '') == 'host') ||
+	                    (index(fs.readfile('/sys/class/typec/port0/data_role') || '', '[host]') >= 0) ||
+	                    (trim(fs.readfile('/sys/kernel/config/usb_gadget/g1/UDC') || '') == '');
 	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'usb2', 'usb3', 'ncm0']) {
-		if (udc_st != '' && udc_st != 'configured') break;
+		if (usb_host_mode || (udc_st != '' && udc_st != 'configured')) break;
+		if (!fs.access(`/sys/class/net/${uif}`)) continue;
 		let lnk = fs.readlink(`/sys/class/net/${uif}`);
 		if (!lnk) continue;
 		if (substr(uif, 0, 3) == 'usb' && index(lnk, 'xhci') >= 0) continue;
 
 		let c_raw = fs.readfile(`/sys/class/net/${uif}/carrier`);
-		let carrier_up = false;
-		let pstr = '';
-		if (c_raw != null) {
-			carrier_up = (trim(c_raw) == '1');
-			if (carrier_up) pstr = trim(fs.readfile(`/sys/class/net/${uif}/brport/port_no`) || '');
-		} else if (udc_st == '' || udc_st == 'configured') {
-			// After dwc3 UDC unbind/rebind on Linux 5.15, u_ether reuses usbX while gadget/net/usbX
-			// sysfs kobject becomes a dangling symlink; query live RTNETLINK flags & port_no directly.
-			let dtxt = sh(`ip -d link show dev ${uif}`);
-			if (match(dtxt, /[,<]LOWER_UP[,>]/) && !match(dtxt, /[,<]NO-CARRIER[,>]/)) {
-				carrier_up = true;
-				let pm = match(dtxt, /[ \t]port_no[ \t]+(0x[0-9a-fA-F]+|[0-9]+)/);
-				if (pm) pstr = pm[1];
-			}
-		}
+		let carrier_up = (c_raw != null && trim(c_raw) == '1');
+		let pstr = carrier_up ? trim(fs.readfile(`/sys/class/net/${uif}/brport/port_no`) || '') : '';
 		if (carrier_up) {
 			any_usb_carrier = true;
 			let pno = (substr(pstr, 0, 2) == '0x') ? hex(substr(pstr, 2)) : int(pstr);
@@ -1943,9 +1941,16 @@ function apply_wifi() {
 	if (expected > 0) sleep(800); // Let hostapd AP-CSA-FINISHED complete before applying txpower limit
 
 	// Apply explicit TX power limits and bridge enslavement for USB multi-OS + external USB Ethernet + AP interfaces
-	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'usb2', 'usb3', 'ncm0']) {
-		let ulnk = fs.readlink(`/sys/class/net/${uif}`);
-		if (ulnk) {
+	let wf_usb_host = (trim(fs.readfile('/sys/devices/platform/soc/a600000.ssusb/mode') || '') == 'host') ||
+	                  (index(fs.readfile('/sys/class/typec/port0/data_role') || '', '[host]') >= 0) ||
+	                  (trim(fs.readfile('/sys/kernel/config/usb_gadget/g1/UDC') || '') == '');
+	if (!wf_usb_host && !fs.access('/dev/.u60-usb-bind.lock')) {
+		let act_uif = trim(fs.readfile('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname') || '');
+		let cands = (act_uif != '' && index(act_uif, '(') < 0 && index(act_uif, ' ') < 0)
+		            ? [ act_uif ] : ['ecm0', 'rndis0', 'usb0', 'usb1', 'usb2', 'usb3', 'ncm0'];
+		for (let uif in cands) {
+			if (!fs.access(`/sys/class/net/${uif}`)) continue;
+			let ulnk = fs.readlink(`/sys/class/net/${uif}`) || '';
 			if (substr(uif, 0, 3) == 'usb' && index(ulnk, 'xhci') >= 0)
 				continue;
 			sh_rc(`ip link set dev ${uif} master br-lan; ip link set dev ${uif} up`);
@@ -1953,6 +1958,7 @@ function apply_wifi() {
 	}
 	for (let eif in (fs.lsdir('/sys/class/net') || [])) {
 		if (!match(eif, /^eth\d+$/)) continue;
+		if (!fs.access(`/sys/class/net/${eif}`)) continue;
 		let elnk = fs.readlink(`/sys/class/net/${eif}`) || '';
 		if (index(elnk, 'xhci') >= 0 || index(elnk, 'usb') >= 0)
 			sh_rc(`ip link set dev ${eif} master br-lan; ip link set dev ${eif} up`);

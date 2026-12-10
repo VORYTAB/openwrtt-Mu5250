@@ -118,6 +118,8 @@ enum {
     ACT_OC_TEST,
     ACT_SPEEDTEST_TOGGLE,
     ACT_SPEEDTEST_SELECT,
+    ACT_SPEEDTEST_MODE,
+    ACT_SPEEDTEST_DUR,
     ACT_TRAF_QUOTA_STEP,
     ACT_TRAF_QUOTA_PRESET,
     ACT_TRAF_DAY_STEP,
@@ -3677,8 +3679,12 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     /* Row 2: 3 Quick Tool Tiles (网速测速 | 出口查询 | 延迟检测, y=184, h=62) */
     const char *tt[3] = { "网速测速", "出口查询", "延迟检测" };
     char ts0[32], ts2[32];
-    int sel_st = (s->st_sel >= 0 && s->st_sel < 3) ? s->st_sel : 0;
-    utf8_fit_px(ts0, sizeof(ts0), s->st_names[sel_st][0] ? s->st_names[sel_st] : "多节点可选", FONT_UI, 11, 76);
+    static const char *const st_src_names[4] = { "全球网测", "自动择优", "Ookla", "多源 CDN" };
+    int sel_st = (s->st_src >= 0 && s->st_src < 4) ? s->st_src : 0;
+    if (s->st_running)
+        snprintf(ts0, sizeof(ts0), "正在测速...");
+    else
+        utf8_fit_px(ts0, sizeof(ts0), st_src_names[sel_st], FONT_UI, 11, 76);
     int lat_busy_tile = s->lat_loading && ms_before(now_ms, s->lat_pend_until);
     {
         int done_c = 0, ok_c = 0, sum_ms = 0;
@@ -3706,7 +3712,7 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        int t_busy = (i == 2 && lat_busy_tile);
+        int t_busy = (i == 0 && s->st_running) || (i == 2 && lat_busy_tile);
         gfx_glass_card(g, cx, 184, cw, 62, 14, t_busy);
         gfx_text_vcenter(g, FONT_UI, 13, cx + 11, 205, tt[i], th->txt_main, 255, ALIGN_LEFT);
         if (t_busy) {
@@ -5039,48 +5045,168 @@ static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     return y + 12;
 }
 
-static int draw_sub_speedtest(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
+static int draw_sub_speedtest(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
-    char v1[24], buf[96];
-    int y = 72;
-    int sel = (s->st_sel >= 0 && s->st_sel < 3) ? s->st_sel : 0;
+    static const char *const src_lbl[4]  = { "全球网测", "自动", "Ookla", "CDN" };
+    static const char *const src_full[4] = { "全球网测", "自动择优", "Ookla", "多源 CDN" };
+    static const char *const mode_lbl[3] = { "上下行", "仅下载", "仅上传" };
+    char v1[24], u1[20], buf[128], fit[128];
+    int y = 68;
+    int src_i  = (s->st_src >= 0 && s->st_src < 4) ? s->st_src : 0;
+    int mode_i = (s->st_mode >= 0 && s->st_mode < 3) ? s->st_mode : 0;
+    int dur_s  = (s->st_dur == 5 || s->st_dur == 10 || s->st_dur == 15 || s->st_dur == 30) ? s->st_dur : 10;
+    double scale = s->unit_mb_s ? 0.125 : 1.0;
+    const char *base_u = s->unit_mb_s ? "MB/s" : "Mbps";
 
-    gfx_glass_card(g, 10, y, 300, 188, 16, s->st_running);
-    snprintf(buf, sizeof(buf), s->st_running ? "正在测速：%s..." : "当前测速源：%s",
-             s->st_names[sel][0] ? s->st_names[sel] : "默认测速源");
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20, buf, th->txt_sub, 240, ALIGN_LEFT);
-    snprintf(v1, sizeof(v1), "%.1f", s->st_running ? s->st_cur_mbps : s->st_peak_dl_mbps);
-    gfx_val_unit(g, 22, y + 70, v1, 40, th->txt_main, 6, "Mbps", 14, th->txt_muted, ALIGN_LEFT);
-    gfx_sparkline(g, 22, y + 84, 276, 48, s->st_hist, 32, 0, RGB(82, 156, 255), 75, 1);
+    gfx_col_t mint_c = RGB(45, 212, 191);
+    gfx_col_t sky_c  = RGB(96, 165, 250);
+    gfx_col_t hero_c = (s->st_phase == 3) ? sky_c : mint_c;
 
-    gfx_round_rect(g, 80, y + 144, 160, 32, 16,
-                   s->st_running ? th->bad : RGB(59, 130, 246), 240, RGB(255, 255, 255), 40);
-    gfx_text_vcenter(g, FONT_UI, 13, 160, y + 160, s->st_running ? "停止测速" : "开始测速",
-                     RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_hit_add(g, 74, y + 140, 172, 40, ACT_SPEEDTEST_TOGGLE, 0);
-    y += 198;
+    /* Card 1: Better-Speedtest Live Dashboard (y=68, h=238) */
+    gfx_glass_card(g, 10, y, 300, 238, 16, s->st_running);
 
-    /* 3 Selectable Custom Speedtest Nodes (configured in LuCI / WebApp) */
-    gfx_glass_card(g, 10, y, 300, 172, 16, 0);
-    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, "测速源选择（可在 Web 后台配置最多 3 组）", th->txt_muted, 240, ALIGN_LEFT);
-    for (int i = 0; i < 3; i++) {
-        int ry = y + 36 + i * 42;
-        int on = (sel == i);
-        int has_url = (s->st_urls[i][0] != 0);
-        gfx_round_rect(g, 18, ry, 284, 36, 10,
-                       on ? RGB(59, 130, 246) : RGB(255, 255, 255), on ? 215 : 20,
-                       RGB(255, 255, 255), on ? 48 : 26);
-        const char *nm = s->st_names[i][0] ? s->st_names[i] : (i == 0 ? "默认测速源" : "备用节点");
-        snprintf(buf, sizeof(buf), "%d. %s", i + 1, nm);
-        gfx_text_vcenter(g, FONT_UI, 13, 30, ry + 18, buf,
-                         on ? RGB(255, 255, 255) : (has_url ? th->txt_main : th->txt_muted), 255, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 11, 290, ry + 18,
-                         on ? "已选中" : (has_url ? "切换" : "未配置"),
-                         on ? RGB(255, 255, 255) : th->txt_muted, 235, ALIGN_RIGHT);
-        if (has_url)
-            gfx_hit_add(g, 18, ry, 284, 36, ACT_SPEEDTEST_SELECT, i);
+    if (s->st_running && s->st_phase <= 1) {
+        gfx_spinner(g, 27.0f, (float)(y + 20), 4.8f, 1.6f, now_ms, mint_c);
+        snprintf(buf, sizeof(buf), "%s", s->st_meta[0] ? s->st_meta : "正在定位就近测速节点…");
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 196);
+        gfx_text_vcenter(g, FONT_UI, 12, 38, y + 20, fit, mint_c, 255, ALIGN_LEFT);
+    } else if (s->st_running && s->st_phase == 2) {
+        snprintf(buf, sizeof(buf), "下载测速 · %s", s->st_node[0] ? s->st_node : src_full[src_i]);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 212);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, fit, mint_c, 255, ALIGN_LEFT);
+    } else if (s->st_running && s->st_phase == 3) {
+        snprintf(buf, sizeof(buf), "上传测速 · %s", s->st_node[0] ? s->st_node : src_full[src_i]);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 212);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, fit, sky_c, 255, ALIGN_LEFT);
+    } else if (s->st_phase == 4) {
+        snprintf(buf, sizeof(buf), "测速完成 · %s", s->st_node[0] ? s->st_node : src_full[src_i]);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 212);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, fit, mint_c, 255, ALIGN_LEFT);
+    } else if (s->st_phase == 5) {
+        snprintf(buf, sizeof(buf), "%s", s->st_meta[0] ? s->st_meta : "测速异常，请稍后重试");
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 212);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, fit, th->bad, 255, ALIGN_LEFT);
+    } else {
+        snprintf(buf, sizeof(buf), "Better-Speedtest · %s", src_full[src_i]);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 12, 212);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, fit, th->txt_sub, 240, ALIGN_LEFT);
     }
-    return y + 184;
+
+    /* Right source pill badge */
+    gfx_round_rect(g, 240, y + 10, 58, 20, 10, hero_c, 34, hero_c, 90);
+    gfx_text_vcenter(g, FONT_UI, 10, 269, y + 20, src_lbl[src_i], hero_c, 250, ALIGN_CENTER);
+
+    /* Hero Value + Unit + Peak */
+    double hero_v = s->st_cur_mbps * scale;
+    double peak_v = s->st_peak_mbps * scale;
+    snprintf(v1, sizeof(v1), "%.1f", hero_v);
+    if (s->st_phase == 3 || (s->st_phase == 4 && s->st_dl_mbps <= 0.0 && s->st_ul_mbps > 0.0))
+        snprintf(u1, sizeof(u1), "%s ↑", base_u);
+    else
+        snprintf(u1, sizeof(u1), "%s ↓", base_u);
+    gfx_val_unit(g, 22, y + 66, v1, 38, th->txt_main, 6, u1, 13, hero_c, ALIGN_LEFT);
+
+    snprintf(buf, sizeof(buf), "峰值 %.1f", peak_v);
+    gfx_text_vcenter(g, FONT_UI, 11, 296, y + 48, buf, th->txt_muted, 230, ALIGN_RIGHT);
+    if (s->st_meta[0] && (s->st_phase == 4 || s->st_phase == 2 || s->st_phase == 3)) {
+        utf8_fit_px(fit, sizeof(fit), s->st_meta, FONT_UI, 10, 116);
+        gfx_text_vcenter(g, FONT_UI, 10, 296, y + 64, fit, th->txt_sub, 215, ALIGN_RIGHT);
+    }
+
+    /* Live Throughput Sparkline */
+    gfx_sparkline(g, 22, y + 76, 276, 40, s->st_hist, 32, 0, hero_c, 72, 1);
+
+    /* 4-Column Better-Speedtest Metrics Strip (下载 | 上传 | 延迟 | 抖动) */
+    static const char *const mk[4] = { "下载", "上传", "延迟", "抖动" };
+    for (int i = 0; i < 4; i++) {
+        int mx = 18 + i * 71;
+        gfx_round_rect(g, mx, y + 124, 68, 48, 10, RGB(255, 255, 255), 16, RGB(255, 255, 255), 24);
+        gfx_text_vcenter(g, FONT_UI, 10, mx + 8, y + 137, mk[i], th->txt_muted, 230, ALIGN_LEFT);
+        gfx_col_t vc = th->txt_main;
+        if (i == 0) {
+            if (s->st_dl_mbps > 0.0) {
+                snprintf(buf, sizeof(buf), "%.1f", s->st_dl_mbps * scale);
+                vc = mint_c;
+            } else {
+                snprintf(buf, sizeof(buf), "--");
+            }
+        } else if (i == 1) {
+            if (s->st_ul_na) {
+                snprintf(buf, sizeof(buf), "N/A");
+                vc = th->txt_muted;
+            } else if (s->st_ul_mbps > 0.0) {
+                snprintf(buf, sizeof(buf), "%.1f", s->st_ul_mbps * scale);
+                vc = sky_c;
+            } else {
+                snprintf(buf, sizeof(buf), "--");
+            }
+        } else if (i == 2) {
+            if (s->st_ping_ms > 0.0)
+                snprintf(buf, sizeof(buf), "%d ms", (int)(s->st_ping_ms + 0.5));
+            else
+                snprintf(buf, sizeof(buf), "--");
+        } else {
+            if (s->st_jitter_ms > 0.0)
+                snprintf(buf, sizeof(buf), "%.1f", s->st_jitter_ms);
+            else
+                snprintf(buf, sizeof(buf), "--");
+        }
+        gfx_text_vcenter(g, (buf[0] >= '0' && buf[0] <= '9') ? FONT_NUM : FONT_UI, 14,
+                         mx + 8, y + 157, buf, vc, 255, ALIGN_LEFT);
+    }
+
+    /* Primary Start / Stop Button */
+    gfx_round_rect(g, 74, y + 186, 172, 36, 18,
+                   s->st_running ? th->bad : RGB(59, 130, 246), 242, RGB(255, 255, 255), 42);
+    gfx_text_vcenter(g, FONT_UI, 13, 160, y + 204, s->st_running ? "停止测速" : "开始测速",
+                     RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_hit_add(g, 68, y + 182, 184, 44, ACT_SPEEDTEST_TOGGLE, 0);
+    y += 246;
+
+    /* Card 2: Source, Direction & Duration Selector (y=314, h=146) */
+    gfx_glass_card(g, 10, y, 300, 146, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 11, 20, y + 18, "测速源选择（测速核心按需启动）", th->txt_muted, 235, ALIGN_LEFT);
+    for (int i = 0; i < 4; i++) {
+        int bx = 18 + i * 72;
+        int on = (src_i == i);
+        gfx_round_rect(g, bx, y + 32, 68, 32, 10,
+                       on ? RGB(59, 130, 246) : RGB(255, 255, 255),
+                       on ? 225 : (s->st_running ? 10 : 22),
+                       RGB(255, 255, 255), on ? 48 : 26);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 34, y + 48, src_lbl[i],
+                         on ? RGB(255, 255, 255) : (s->st_running ? th->txt_muted : th->txt_main),
+                         255, ALIGN_CENTER);
+        if (!s->st_running)
+            gfx_hit_add(g, bx, y + 30, 68, 36, ACT_SPEEDTEST_SELECT, i);
+    }
+
+    gfx_text_vcenter(g, FONT_UI, 11, 20, y + 82, "测速方向与单向时长", th->txt_muted, 235, ALIGN_LEFT);
+    for (int i = 0; i < 3; i++) {
+        int bx = 18 + i * 72;
+        int on = (mode_i == i);
+        gfx_round_rect(g, bx, y + 96, 68, 32, 10,
+                       on ? mint_c : RGB(255, 255, 255),
+                       on ? 195 : (s->st_running ? 10 : 22),
+                       RGB(255, 255, 255), on ? 52 : 26);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 34, y + 112, mode_lbl[i],
+                         on ? RGB(4, 24, 20) : (s->st_running ? th->txt_muted : th->txt_main),
+                         255, ALIGN_CENTER);
+        if (!s->st_running)
+            gfx_hit_add(g, bx, y + 94, 68, 36, ACT_SPEEDTEST_MODE, i);
+    }
+    {
+        int bx = 18 + 3 * 72;
+        snprintf(buf, sizeof(buf), "%d秒", dur_s);
+        gfx_round_rect(g, bx, y + 96, 68, 32, 10,
+                       RGB(255, 255, 255), s->st_running ? 10 : 28,
+                       RGB(255, 255, 255), 36);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 34, y + 112, buf,
+                         s->st_running ? th->txt_muted : th->txt_sub, 255, ALIGN_CENTER);
+        if (!s->st_running)
+            gfx_hit_add(g, bx, y + 94, 68, 36, ACT_SPEEDTEST_DUR, 0);
+    }
+
+    return y + 154;
 }
 
 static int draw_sub_traffic(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
@@ -5837,7 +5963,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
     case SUB_CARRIERS:  end_y = draw_sub_carriers(g, s, th); break;
     case SUB_CLIENTS:   end_y = draw_sub_clients(g, s, th); break;
-    case SUB_SPEEDTEST: end_y = draw_sub_speedtest(g, s, th); break;
+    case SUB_SPEEDTEST: end_y = draw_sub_speedtest(g, s, now_ms, th); break;
     case SUB_SMS:        end_y = draw_sub_sms(g, s, nv, th); break;
     case SUB_SMS_DETAIL: end_y = draw_sub_sms_detail(g, s, nv, th); break;
     case SUB_CHARTS:     end_y = draw_sub_charts(g, s, th); break;
@@ -6897,6 +7023,17 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     case ACT_SPEEDTEST_SELECT:
         if (state_act_speedtest_select(s, param, now_ms))
             show_toast(nv, "已切换测速源", now_ms);
+        break;
+    case ACT_SPEEDTEST_MODE:
+        if (state_act_speedtest_mode(s, param, now_ms))
+            show_toast(nv, "已切换测速方向", now_ms);
+        break;
+    case ACT_SPEEDTEST_DUR:
+        if (state_act_speedtest_dur_cycle(s, now_ms)) {
+            char dbuf[48];
+            snprintf(dbuf, sizeof(dbuf), "测速时长：%d 秒", s->st_dur);
+            show_toast(nv, dbuf, now_ms);
+        }
         break;
     case ACT_TRAF_QUOTA_STEP: {
         int q = s->quota_gb + param;

@@ -12,13 +12,6 @@ config device
 	option type 'bridge'
 	option bridge_empty '1'
 	option macaddr '02:52:50:00:01:fe'
-	list ports 'ecm0'
-	list ports 'rndis0'
-	list ports 'usb0'
-	list ports 'usb1'
-	list ports 'usb2'
-	list ports 'usb3'
-	list ports 'ncm0'
 
 config interface 'lan'
 	option device 'br-lan'

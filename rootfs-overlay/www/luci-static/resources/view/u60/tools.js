@@ -1841,15 +1841,11 @@ return view.extend({
 		body.appendChild(paneAt);
 
 		// =====================================================================
-		// PANE 4: 设备与测速源 (IMEI + LCD Speedtest Nodes)
+		// PANE 4: 设备与测速引擎 (IMEI + Better-Speedtest Small-Screen Defaults)
 		// =====================================================================
-		var defNodes = [
-			{ name: '米哈游 CDN', url: 'https://autopatchcn.yuanshen.com/client_app/download/pc_zip/20211117173857_8JkfDHNPmqKi67qR/YuanShen_2.3.0.zip' },
-			{ name: '腾讯云 CDN', url: 'https://dldir1.qq.com/qqfile/qq/PCQQ9.7.17/QQ9.7.17.29230.exe' },
-			{ name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down?bytes=200000000' }
-		];
-		var curNodes = (spdtObj.nodes && spdtObj.nodes.length === 3) ? spdtObj.nodes : defNodes;
-		var curSel = Number(spdtObj.selected || 0);
+		var curSrc = [ 'cnspeed', 'auto', 'ookla', 'cdn' ].indexOf(spdtObj.source) >= 0 ? spdtObj.source : 'cnspeed';
+		var curMode = [ 'both', 'down', 'up' ].indexOf(spdtObj.mode) >= 0 ? spdtObj.mode : 'both';
+		var curDur = [ 5, 10, 15, 30 ].indexOf(Number(spdtObj.duration)) >= 0 ? Number(spdtObj.duration) : 10;
 
 		var paneDevice = E('div', {
 			'class': 'ut-pane' + (savedTab === 'device' ? ' is-active' : ''),
@@ -1857,8 +1853,8 @@ return view.extend({
 		}, [
 			E('div', { 'class': 'ut-page-head' }, [
 				E('div', {}, [
-					E('h2', { 'class': 'ut-page-title' }, [ '设备识别码与测速源' ]),
-					E('p', { 'class': 'ut-page-sub' }, [ '管理基带 NV 识别码（自动备份出厂值）及机身 320×480 小屏网络测速下载源。' ])
+					E('h2', { 'class': 'ut-page-title' }, [ '设备识别码与网络测速' ]),
+					E('p', { 'class': 'ut-page-sub' }, [ '管理基带 NV 识别码（自动备份出厂值）及机身 320×480 小屏 Better-Speedtest 默认测速参数。' ])
 				])
 			]),
 
@@ -1954,63 +1950,57 @@ return view.extend({
 					])
 				]),
 
-				// Card B: Speedtest Nodes
+				// Card B: Better-Speedtest Engine & Small-Screen Defaults
 				E('div', { 'class': 'ut-card', 'style': 'display:flex;flex-direction:column;gap:16px;' }, [
-					E('div', {}, [
-						E('h3', { 'class': 'ut-card-title' }, [ '机身小屏测速源配置' ]),
-						E('p', { 'class': 'ut-card-desc' }, [ '配置最多 3 组 HTTP/HTTPS 大文件测速地址，实时同步至机身触控屏「网络测速」页面。' ])
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;' }, [
+						E('div', { 'style': 'flex:1;min-width:200px;' }, [
+							E('h3', { 'class': 'ut-card-title' }, [ '网络测速引擎 (Better-Speedtest)' ]),
+							E('p', { 'class': 'ut-card-desc' }, [ '机身小屏与网页后台共用 Better-Speedtest 核心（支持全球网测、Ookla、多源 CDN 上下行、延迟与抖动测试）。' ])
+						]),
+						E('a', {
+							'href': L.url('admin', 'network', 'speedtest'),
+							'class': 'ut-btn ut-btn-primary',
+							'style': 'text-decoration:none;white-space:nowrap;'
+						}, [ '打开网页测速面板' ])
 					]),
-					E('div', { 'style': 'display:flex;flex-direction:column;gap:10px;' },
-						[ 0, 1, 2 ].map(function(idx) {
-							var nd = curNodes[idx] || defNodes[idx];
-							return E('div', {
-								'style': 'padding:12px 14px;border-radius:12px;background:var(--ut-card-sub);border:1px solid var(--ut-border);display:flex;flex-direction:column;gap:8px;'
-							}, [
-								E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:10px;' }, [
-									E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:700;cursor:pointer;' }, [
-										E('input', {
-											'type': 'radio',
-											'name': 'u60-st-sel',
-											'value': String(idx),
-											'checked': curSel === idx ? '' : null
-										}),
-										'默认选中 · 节点 ' + (idx + 1)
-									]),
-									E('div', { 'style': 'width:150px;' }, [
-										E('input', {
-											'id': 'u60-st-name-' + idx,
-											'type': 'text',
-											'class': 'ut-input',
-											'style': 'height:32px !important;font-size:12.5px !important;',
-											'placeholder': '节点名称',
-											'value': nd.name || ''
-										})
-									])
-								]),
-								E('input', {
-									'id': 'u60-st-url-' + idx,
-									'type': 'text',
-									'class': 'ut-input ut-mono',
-									'style': 'height:36px !important;font-size:12px !important;',
-									'placeholder': 'https://...',
-									'value': nd.url || ''
-								})
-							]);
-						})
-					),
+					E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(150px, 1fr));gap:12px;' }, [
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '小屏默认测速源' ]),
+							E('select', { 'id': 'u60-st-src', 'class': 'ut-input' }, [
+								E('option', { 'value': 'cnspeed', 'selected': curSrc === 'cnspeed' ? '' : null }, [ '全球网测 (推荐)' ]),
+								E('option', { 'value': 'auto', 'selected': curSrc === 'auto' ? '' : null }, [ '自动择优' ]),
+								E('option', { 'value': 'ookla', 'selected': curSrc === 'ookla' ? '' : null }, [ 'Speedtest (Ookla)' ]),
+								E('option', { 'value': 'cdn', 'selected': curSrc === 'cdn' ? '' : null }, [ '国内 / 全球 CDN' ])
+							])
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '小屏测速方向' ]),
+							E('select', { 'id': 'u60-st-mode', 'class': 'ut-input' }, [
+								E('option', { 'value': 'both', 'selected': curMode === 'both' ? '' : null }, [ '下载 + 上传 (上下行)' ]),
+								E('option', { 'value': 'down', 'selected': curMode === 'down' ? '' : null }, [ '仅测下载' ]),
+								E('option', { 'value': 'up', 'selected': curMode === 'up' ? '' : null }, [ '仅测上传' ])
+							])
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '单向测速时长' ]),
+							E('select', { 'id': 'u60-st-dur', 'class': 'ut-input' }, [
+								E('option', { 'value': '5', 'selected': curDur === 5 ? '' : null }, [ '5 秒 (快速)' ]),
+								E('option', { 'value': '10', 'selected': curDur === 10 ? '' : null }, [ '10 秒 (标准)' ]),
+								E('option', { 'value': '15', 'selected': curDur === 15 ? '' : null }, [ '15 秒' ]),
+								E('option', { 'value': '30', 'selected': curDur === 30 ? '' : null }, [ '30 秒' ])
+							])
+						])
+					]),
 					E('div', { 'style': 'display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;' }, [
 						E('button', {
 							'type': 'button',
 							'class': 'ut-btn',
 							'click': function() {
-								[ 0, 1, 2 ].forEach(function(idx) {
-									document.getElementById('u60-st-name-' + idx).value = defNodes[idx].name;
-									document.getElementById('u60-st-url-' + idx).value = defNodes[idx].url;
-								});
-								var firstRadio = document.querySelector('input[name="u60-st-sel"][value="0"]');
-								if (firstRadio) firstRadio.checked = true;
-								return fs.exec('/usr/bin/u60-ctl', [ 'speedtest-set', JSON.stringify({ selected: 0, nodes: defNodes }) ]).then(function() {
-									toastInfo('已恢复默认测速源');
+								document.getElementById('u60-st-src').value = 'cnspeed';
+								document.getElementById('u60-st-mode').value = 'both';
+								document.getElementById('u60-st-dur').value = '10';
+								return fs.exec('/usr/bin/u60-ctl', [ 'speedtest-set', JSON.stringify({ source: 'cnspeed', mode: 'both', duration: 10 }) ]).then(function() {
+									toastInfo('已恢复默认测速参数（全球网测 · 上下行 · 10 秒）');
 								});
 							}
 						}, [ '恢复默认' ]),
@@ -2018,16 +2008,13 @@ return view.extend({
 							'type': 'button',
 							'class': 'ut-btn ut-btn-primary',
 							'click': function() {
-								var selEl = document.querySelector('input[name="u60-st-sel"]:checked');
-								var sel = selEl ? Number(selEl.value) : 0;
-								var nextNodes = [ 0, 1, 2 ].map(function(idx) {
-									return {
-										name: (document.getElementById('u60-st-name-' + idx).value || '').trim(),
-										url: (document.getElementById('u60-st-url-' + idx).value || '').trim()
-									};
-								});
-								return fs.exec('/usr/bin/u60-ctl', [ 'speedtest-set', JSON.stringify({ selected: sel, nodes: nextNodes }) ]).then(function() {
-									toastInfo('测速源已保存并同步至机身屏幕');
+								var payload = {
+									source: document.getElementById('u60-st-src').value || 'cnspeed',
+									mode: document.getElementById('u60-st-mode').value || 'both',
+									duration: Number(document.getElementById('u60-st-dur').value || 10)
+								};
+								return fs.exec('/usr/bin/u60-ctl', [ 'speedtest-set', JSON.stringify(payload) ]).then(function() {
+									toastInfo('测速参数已保存并同步至机身小屏');
 								});
 							}
 						}, [ '保存同步至小屏' ])

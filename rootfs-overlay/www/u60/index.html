@@ -14,7 +14,7 @@
   <link rel="manifest" href="/u60/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/u60/icon.svg">
   <link rel="apple-touch-icon" href="/u60/icon.svg">
-  <link rel="stylesheet" href="/u60/app.css?v=20261206v5">
+  <link rel="stylesheet" href="/u60/app.css?v=20261209v1">
   <script>
     (function () {
       var root = document.documentElement;
@@ -91,6 +91,10 @@
       <form id="login-form">
         <input type="text" id="login-user" class="ios-input" value="admin" autocomplete="username" placeholder="用户名">
         <input type="password" id="login-pass" class="ios-input" autocomplete="current-password" placeholder="管理员密码">
+        <label class="login-remember" for="login-remember">
+          <input type="checkbox" id="login-remember">
+          <span>记住登录</span>
+        </label>
         <button type="submit" class="btn-primary full">登录</button>
       </form>
       <div id="login-err" class="err-txt"></div>
@@ -107,6 +111,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/u60/app.js?v=20261206v5"></script>
+  <script src="/u60/app.js?v=20261209v1"></script>
 </body>
 </html>

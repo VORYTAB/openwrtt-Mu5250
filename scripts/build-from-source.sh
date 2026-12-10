@@ -294,6 +294,22 @@ done
         fi
     fi
 
+    BS_VER="${BS_VER:-v0.0.3}"
+    BS_SHA256="5b0c00a642e60226348706f6d0cc4948c268909cbd7dab983518eb730806ed0e"
+    BS_BIN="$DL_DIR/better-speedtest-linux-arm64-$BS_VER"
+    if [ ! -f "$BS_BIN" ]; then
+        curl --fail --location --silent --show-error --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            -o "$BS_BIN" "https://github.com/Gaimoydev/better-speedtest/releases/download/$BS_VER/better-speedtest-linux-arm64"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$BS_SHA256" "$BS_BIN" | sha256sum -c -
+    else
+        printf '%s  %s\n' "$BS_SHA256" "$BS_BIN" | shasum -a 256 -c -
+    fi
+    cp -f "$BS_BIN" "$OUT_BIN_DIR/better-speedtest"
+    chmod 0755 "$OUT_BIN_DIR/better-speedtest"
+
 OPENWRT_DIR="$OPENWRT_DIR" FT_DIR="$FT_DIR" bash "$REPO_ROOT/native-screen/build.sh" \
     "$REPO_ROOT/native-screen" \
     "$OUT_BIN_DIR/u60-screen-ui" \

@@ -30,6 +30,8 @@ has_live_usb_l3_peer() {
 }
 
 ncm_boot_heal_worker() {
+	[ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" != "host" ] || return 0
+	case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in *"[host]"*) return 0 ;; esac
 	g="/sys/kernel/config/usb_gadget/g1"
 	case "$(readlink "$g/configs/c.1/f1" 2>/dev/null || :)" in */ncm.0) ;; *) return 0 ;; esac
 	dev="$(cat "$g/UDC" 2>/dev/null || :)"

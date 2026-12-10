@@ -5,8 +5,10 @@
 
 import * as fs from 'fs';
 import * as ubus from 'ubus';
+import { REMEMBER_MAX_AGE, remember_register, remember_restore, remember_revoke } from 'luci.u60_remember';
 
 const MY_PID = fs.readlink('/proc/self') || ('' + time());
+let extra_auth_hdr = '';
 
 const STATUS_MAP = {
 	'200': '200 OK',
@@ -26,6 +28,7 @@ function respond(code, obj, extra_headers) {
 	print(`Status: ${status_txt}\r\n`);
 	print(`Content-Type: application/json; charset=utf-8\r\n`);
 	print(`Cache-Control: no-store, no-cache, must-revalidate\r\n`);
+	if (extra_auth_hdr) print(extra_auth_hdr);
 	if (extra_headers) print(extra_headers);
 	print(`\r\n`);
 	print(sprintf('%J\n', obj));
@@ -126,11 +129,17 @@ if (action == 'login') {
 
 	let user = body.username || 'admin';
 	let pass = body.password || '';
-	let res = conn.call('session', 'login', { username: user, password: pass, timeout: 86400 });
+	let remember = (body.remember === true || body.remember == 1 || body.remember == '1');
+	let ttl = remember ? 0 : 86400;
+	let actual_user = user;
+	let res = conn.call('session', 'login', { username: user, password: pass, timeout: ttl });
 	if (!res || !res.ubus_rpc_session) {
 		// Also check root alias if admin typed
-		if (user == 'admin')
-			res = conn.call('session', 'login', { username: 'root', password: pass, timeout: 86400 });
+		if (user == 'admin') {
+			res = conn.call('session', 'login', { username: 'root', password: pass, timeout: ttl });
+			if (res && res.ubus_rpc_session)
+				actual_user = 'root';
+		}
 	}
 	if (!res || !res.ubus_rpc_session) {
 		rl[peer_ip] = { cnt: int(cur_rl.cnt || 0, 10) + 1, ts: (int(cur_rl.cnt || 0, 10) == 0) ? now_s : int(cur_rl.ts || now_s, 10) };
@@ -145,9 +154,23 @@ if (action == 'login') {
 	}
 
 	let sid = res.ubus_rpc_session;
-	conn.call('session', 'set', { ubus_rpc_session: sid, values: { username: user } });
-	let cookie = `Set-Cookie: sysauth_u60=${sid}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict\r\n`;
-	respond(200, { ok: true, token: sid, username: user }, cookie);
+	let csrf_tok = '';
+	let ur = fs.open('/dev/urandom', 'r');
+	if (ur) {
+		let rb = ur.read(16);
+		ur.close();
+		for (let i = 0; i < length(rb); i++) csrf_tok += sprintf('%02x', ord(rb, i));
+	} else {
+		csrf_tok = sprintf('%08x%08x%08x%08x', now_s, +MY_PID || 1, 0x9e3779b9, 0x7f4a7c15);
+	}
+	conn.call('session', 'set', { ubus_rpc_session: sid, values: { username: actual_user, token: csrf_tok } });
+	let cookie_age = '';
+	if (remember) {
+		remember_register(actual_user, sid, csrf_tok);
+		cookie_age = ` Max-Age=${REMEMBER_MAX_AGE};`;
+	}
+	let cookie = `Set-Cookie: sysauth_u60=${sid}; Path=/;${cookie_age} HttpOnly; SameSite=Strict\r\n`;
+	respond(200, { ok: true, token: sid, username: actual_user, remember }, cookie);
 }
 
 // Verify session via Authorization: Bearer, X-U60-Token header, sysauth_u60 cookie, OR active LuCI sysauth_http / sysauth_https cookie!
@@ -174,14 +197,14 @@ function enforce_csrf_post() {
 
 if (action == 'logout') {
 	enforce_csrf_post();
-	let seen_sids = {};
-	for (let sid in [ auth_hdr, getenv('HTTP_X_U60_TOKEN'), body.token, q.token, cookies.sysauth_u60 ]) {
-		if (sid && match(sid, /^[0-9a-f]{32}$/) && !seen_sids[sid]) {
-			seen_sids[sid] = true;
-			conn.call('session', 'destroy', { ubus_rpc_session: sid });
-		}
-	}
-	let cookie = `Set-Cookie: sysauth_u60=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n`;
+	remember_revoke(conn, [
+		auth_hdr,
+		getenv('HTTP_X_U60_TOKEN'),
+		body.token,
+		q.token,
+		cookies.sysauth_u60
+	]);
+	let cookie = `Set-Cookie: sysauth_u60=; Path=/; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict\r\n`;
 	respond(200, { ok: true }, cookie);
 }
 
@@ -207,6 +230,19 @@ for (let sid in candidates) {
 	}
 }
 if (!authed) {
+	for (let sid in candidates) {
+		if (!sid || !match(sid, /^[0-9a-f]{32}$/)) continue;
+		let restored = remember_restore(conn, sid);
+		if (restored?.sid) {
+			authed = true;
+			authed_sid = restored.sid;
+			extra_auth_hdr = `Set-Cookie: sysauth_u60=${restored.sid}; Path=/; Max-Age=${REMEMBER_MAX_AGE}; HttpOnly; SameSite=Strict\r\n` +
+			                 `X-U60-Refresh-Token: ${restored.sid}\r\n`;
+			break;
+		}
+	}
+}
+if (!authed) {
 	respond(401, { ok: false, auth_required: true, error: '请先登录管理后台' });
 }
 fs.writefile('/tmp/u60-web.active', '' + time());
@@ -226,7 +262,9 @@ if (!READ_ONLY_ACTIONS[action] || (action == 'neighbors' && body.stop)) {
 if (action == 'status') {
 	let raw = fs.readfile('/tmp/u60-state.json');
 	if (raw && length(raw) > 20) {
-		print("Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n");
+		print("Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n");
+		if (extra_auth_hdr) print(extra_auth_hdr);
+		print("\r\n");
 		print(raw);
 		exit(0);
 	}
@@ -263,7 +301,9 @@ if (action == 'status') {
 	print("Content-Type: application/x-ndjson; charset=utf-8\r\n");
 	print("Content-Disposition: attachment; filename=\"u60-signaling.jsonl\"\r\n");
 	print(`Content-Length: ${total}\r\n`);
-	print("Cache-Control: no-store\r\n\r\n");
+	print("Cache-Control: no-store\r\n");
+	if (extra_auth_hdr) print(extra_auth_hdr);
+	print("\r\n");
 	if (f) {
 		let rem = total;
 		while (rem > 0) {
@@ -463,6 +503,7 @@ if (action == 'status') {
 	print(`Cache-Control: private, max-age=3600\r\n`);
 	if (q.dl == '1')
 		print(`Content-Disposition: attachment; filename="${id}.wav"\r\n`);
+	if (extra_auth_hdr) print(extra_auth_hdr);
 	print(`\r\n`);
 	if (start > 0) f.seek(start);
 	let rem = send_len;

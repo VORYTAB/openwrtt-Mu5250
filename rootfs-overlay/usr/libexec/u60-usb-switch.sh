@@ -23,10 +23,18 @@ for pm in /sys/devices/platform/soc/a600000.ssusb/power/control \
           /sys/devices/platform/soc/ff4000.hsphy/power/control; do
 	[ -f "$pm" ] && echo auto > "$pm" 2>/dev/null || :
 done
-if [ -w /sys/devices/platform/soc/a600000.ssusb/speed ] && \
+if [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "peripheral" ] && \
+   [ -w /sys/devices/platform/soc/a600000.ssusb/speed ] && \
    [ "$(cat /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :)" != "super-speed-plus" ]; then
 	echo super-speed-plus > /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :
 fi
+
+is_host_role() {
+	[ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "host" ] && return 0
+	[ "$(cat /sys/class/usb_role/a600000.ssusb-role-switch/role 2>/dev/null || :)" = "host" ] && return 0
+	case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in *"[host]"*) return 0 ;; esac
+	return 1
+}
 
 quiesce_usb_netdevs() {
 	_dyn_ifs=""
@@ -40,13 +48,16 @@ quiesce_usb_netdevs() {
 	done
 	_quiesced=0
 	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 $_dyn_ifs; do
-		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
-		case "$uif" in
-			usb*)
-				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
-				case "$devp" in *xhci*) continue ;; esac
-				;;
-		esac
+		if [ -d "/sys/class/net/$uif" ]; then
+			case "$uif" in
+				usb*)
+					devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
+					case "$devp" in *xhci*) continue ;; esac
+					;;
+			esac
+		elif ! grep -q "^[[:space:]]*${uif}:" /proc/net/dev 2>/dev/null; then
+			continue
+		fi
 		ip link set dev "$uif" down 2>/dev/null || :
 		ip link set dev "$uif" nomaster 2>/dev/null || :
 		_quiesced=1
@@ -55,6 +66,30 @@ quiesce_usb_netdevs() {
 		ucode -e 'sleep(150)' 2>/dev/null || sleep 1
 	fi
 }
+
+has_zombie_gadget_netdev() {
+	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
+		if [ ! -d "/sys/class/net/$uif" ] && grep -q "^[[:space:]]*${uif}:" /proc/net/dev 2>/dev/null; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# NEVER bind or reconfigure USB Gadget while DWC3 / Type-C is in xHCI HOST mode
+# (e.g. PD Pass-Through USB 2.5G NIC dock, bus-powered Type-C NIC, or OTG storage attached)!
+if is_host_role; then
+	exec 9>"$USB_FLOCK"
+	flock -n 9 || exit 0
+	if [ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ] || has_zombie_gadget_netdev; then
+		echo "$$" > "$USB_LOCK"
+		trap 'rm -f "$USB_LOCK"' EXIT INT TERM
+		quiesce_usb_netdevs
+		[ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ] && echo "" > "$G1/UDC" 2>/dev/null || :
+		rm -f "$USB_LOCK"
+	fi
+	exit 0
+fi
 
 # During quiet off-mode USB battery charging OR Mode 2 (18W Fast-Charge PowerBank mode),
 # keep USB Gadget UDC unbound so VBUS power delivery runs cleanly with USB network paused.
@@ -105,6 +140,8 @@ USB_HOST_UAA_PFX="${_hm1_uaa}:${_hm_rest}"
 
 enslave_usb_netdevs() {
 	[ -d /sys/class/net/br-lan ] || return 0
+	is_host_role && return 0
+	[ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ] || return 0
 	[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && return 0
 	ip link set dev br-lan up 2>/dev/null || :
 	_act_if="$(cat "$G1/configs/c.1/f1/ifname" 2>/dev/null || :)"
@@ -113,7 +150,7 @@ enslave_usb_netdevs() {
 		*)              _cand_ifs="$_act_if" ;;
 	esac
 	for uif in $_cand_ifs; do
-		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
+		[ -d "/sys/class/net/$uif" ] || continue
 		case "$uif" in
 			usb*)
 				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
@@ -193,20 +230,27 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 				# shellcheck disable=SC2046
 				set -- $(preferred_lan_comp) "$USB_SERIAL"
 			else
-				udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
-				udc_setting="$(cat "$G1/UDC" 2>/dev/null || :)"
-				if [ -z "$udc_setting" ] && [ -n "$udcname" ]; then
-					exec 9>"$USB_FLOCK"
-					flock -n 9 || exit 0
-					echo "$$" > "$USB_LOCK"
-					trap 'rm -f "$USB_LOCK"' EXIT INT TERM
-					echo super-speed-plus > "$G1/max_speed" 2>/dev/null || :
-					echo 0x0210 > "$G1/bcdUSB" 2>/dev/null || :
-					echo "$udcname" > "$G1/UDC" 2>/dev/null || :
-					rm -f "$USB_LOCK"
+				_cur_if="$(cat "$SYMLINK_F1/ifname" 2>/dev/null || :)"
+				if [ -n "$_cur_if" ] && [ ! -d "/sys/class/net/$_cur_if" ]; then
+					# Stale zombie netdev after xHCI host-mode excursion -> force clean function recreation
+					# shellcheck disable=SC2046
+					set -- $(preferred_lan_comp) "$USB_SERIAL"
+				else
+					udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
+					udc_setting="$(cat "$G1/UDC" 2>/dev/null || :)"
+					if [ -z "$udc_setting" ] && [ -n "$udcname" ] && ! is_host_role; then
+						exec 9>"$USB_FLOCK"
+						flock -n 9 || exit 0
+						echo "$$" > "$USB_LOCK"
+						trap 'rm -f "$USB_LOCK"' EXIT INT TERM
+						echo super-speed-plus > "$G1/max_speed" 2>/dev/null || :
+						echo 0x0210 > "$G1/bcdUSB" 2>/dev/null || :
+						echo "$udcname" > "$G1/UDC" 2>/dev/null || :
+						rm -f "$USB_LOCK"
+					fi
+					enslave_usb_netdevs
+					exit 0
 				fi
-				enslave_usb_netdevs
-				exit 0
 			fi
 		else
 			udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
@@ -277,20 +321,21 @@ if [ -n "$in_progress" ] && [ "$in_progress" != "$$" ]; then
 fi
 
 udc_setting="$(cat "$G1/UDC" 2>/dev/null || :)"
-usb_role="$(cat /sys/bus/platform/devices/a600000.ssusb/mode 2>/dev/null || :)"
-if [ "$udc_setting" = "a600000.dwc3" ] && [ "$usb_role" = "host" ]; then
+if is_host_role; then
 	exit 0
 fi
 
-# Skip redundant UDC detach/re-attach if the exact requested function, PID & SuperSpeedPlus caps are already bound
+# Skip redundant UDC detach/re-attach if the exact requested function, PID, live sysfs netdev & SuperSpeedPlus caps are already bound
 if [ "${FORCE_REBIND:-0}" != "1" ] && [ -n "$udc_setting" ] && [ -L "$SYMLINK_F1" ]; then
 	cur_f1="$(readlink "$SYMLINK_F1" 2>/dev/null || :)"
+	cur_if="$(cat "$SYMLINK_F1/ifname" 2>/dev/null || :)"
 	cur_pid="$(tr 'A-F' 'a-f' < "$G1/idProduct" 2>/dev/null || :)"
 	cur_bcd="$(tr 'A-F' 'a-f' < "$G1/bcdDevice" 2>/dev/null || :)"
 	cur_spd="$(cat "$G1/max_speed" 2>/dev/null || :)"
 	cur_usb="$(tr 'A-F' 'a-f' < "$G1/bcdUSB" 2>/dev/null || :)"
 	want_pid_lc="$(printf '%s' "$pid" | tr 'A-F' 'a-f')"
-	if [ "$cur_pid" = "$want_pid_lc" ] && [ "$cur_bcd" = "0x0519" ] && \
+	if [ -n "$cur_if" ] && [ -d "/sys/class/net/$cur_if" ] && \
+	   [ "$cur_pid" = "$want_pid_lc" ] && [ "$cur_bcd" = "0x0519" ] && \
 	   [ "$cur_spd" = "super-speed-plus" ] && [ "$cur_usb" = "0x0210" ]; then
 		case "$fuctions" in
 			rndis) case "$cur_f1" in *rndis.rndis*) enslave_usb_netdevs; exit 0 ;; esac ;;
@@ -451,18 +496,28 @@ if [ "$link_os_desc" = "1" ]; then
 fi
 
 tries=0
-while [ "$tries" -lt 10 ]; do
+udcname=""
+max_udc_tries=10
+if [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "none" ]; then
+	max_udc_tries=1
+fi
+while [ "$tries" -lt "$max_udc_tries" ]; do
+	is_host_role && break
 	udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
 	if [ -n "$udcname" ]; then
-		echo "$udcname" > UDC 2>/dev/null || :
+		if ! is_host_role; then
+			echo "$udcname" > UDC 2>/dev/null || :
+		fi
 		break
 	fi
 	tries=$((tries + 1))
-	sleep 1
+	[ "$tries" -lt "$max_udc_tries" ] && sleep 1
 done
 
-ucode -e 'sleep(180)' 2>/dev/null || sleep 1
-enslave_usb_netdevs
+if [ -n "$udcname" ] && ! is_host_role; then
+	ucode -e 'sleep(180)' 2>/dev/null || sleep 1
+	enslave_usb_netdevs
+fi
 rm -f "$USB_LOCK" /tmp/usb_bind_in_progress
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] bound $vid:$pid ($fuctions) -> ${udcname:-none}" >> "$LOG_FILE" 2>/dev/null || :

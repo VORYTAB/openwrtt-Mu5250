@@ -38,6 +38,10 @@
 #define PREFS_PATH   "/data/openwrt-custom/state/screen.conf"
 #define TRAFFIC_PATH "/data/openwrt-custom/state/traffic.dat"
 #define BARK_CFG_PATH "/data/openwrt-custom/state/bark.json"
+#define BS_PID_PATH   "/var/run/luci-speedtest/worker.pid"
+#define BS_RUN_PATH   "/var/run/luci-speedtest/running.json"
+#define BS_EVT_PATH   "/var/run/luci-speedtest/events.ndjson"
+#define BS_RUNNER     "/usr/libexec/luci-speedtest/runner"
 #define GESTURE_SYSFS "/sys/devices/platform/soc/9c0000.qcom,qupv3_0_geni_se/994000.i2c/i2c-1/1-0055/sitronix_ts_i2c.0/gesture"
 
 static void sync_hw_dt2w(int dt2w)
@@ -67,8 +71,15 @@ static uint32_t g_last_nbr_poll_ms = 0;
 static uint32_t g_last_nbr_lease_ms = 0;
 static uint32_t g_nbr_left_ms = 0;
 static int      g_nbr_requested = 0;
-static uint32_t g_st_sample_ms = 0;
-static uint64_t g_st_prev_rx = 0;
+static uint32_t g_bs_launch_until = 0;
+static uint32_t g_bs_stop_until = 0;
+static int      g_bs_user_stopped = 0;
+static ino_t    g_bs_ino = 0;
+static off_t    g_bs_off = 0;
+static int      g_bs_dl_cnt = 0;
+static double   g_bs_dl_sum = 0.0;
+static int      g_bs_ul_cnt = 0;
+static double   g_bs_ul_sum = 0.0;
 static ino_t    g_ip_ino = 0;
 static time_t   g_ip_sec = 0;
 static long     g_ip_nsec = -1;
@@ -317,16 +328,10 @@ void state_init(u60_state_t *s)
     s->data_enabled = (access("/data/openwrt-custom/state/mobile-data.disabled", F_OK) != 0);
     s->voice_enabled = 1;
     snprintf(s->voice_state, sizeof(s->voice_state), "idle");
-    s->st_sel = 0;
-    snprintf(s->st_names[0], sizeof(s->st_names[0]), "米哈游 CDN");
-    snprintf(s->st_urls[0], sizeof(s->st_urls[0]),
-             "https://autopatchcn.yuanshen.com/client_app/download/pc_zip/20211117173857_8JkfDHNPmqKi67qR/YuanShen_2.3.0.zip");
-    snprintf(s->st_names[1], sizeof(s->st_names[1]), "腾讯云 CDN");
-    snprintf(s->st_urls[1], sizeof(s->st_urls[1]),
-             "https://dldir1.qq.com/qqfile/qq/PCQQ9.7.17/QQ9.7.17.29230.exe");
-    snprintf(s->st_names[2], sizeof(s->st_names[2]), "Cloudflare");
-    snprintf(s->st_urls[2], sizeof(s->st_urls[2]),
-             "https://speed.cloudflare.com/__down?bytes=200000000");
+    s->st_src = 0;   /* cnspeed (全球网测) */
+    s->st_mode = 0;  /* both (上下行) */
+    s->st_dur = 10;  /* 10s */
+    s->st_phase = 0;
     s->rsrp = -80;
     s->rsrq = -11;
     s->rssi = -65;
@@ -381,7 +386,8 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->rev_chg_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_mode_pend_until)) return 1;
-    if (ms_before(now_ms, s->st_sel_pend_until)) return 1;
+    if (ms_before(now_ms, s->st_cfg_pend_until)) return 1;
+    if (s->st_running && s->st_phase <= 1) return 1;
     if (ms_before(now_ms, s->traf_pend_until)) return 1;
     if (ms_before(now_ms, s->cell_lock_pend_until)) return 1;
     if (ms_before(now_ms, s->sim_pend_until)) return 1;
@@ -655,31 +661,309 @@ static void parse_oc_cache(u60_state_t *s)
     }
 }
 
-int state_poll(u60_state_t *s, uint32_t now_ms)
+static const char *bs_src_code(int idx)
 {
-    int changed = 0;
+    static const char *const codes[4] = { "cnspeed", "auto", "ookla", "cdn" };
+    return (idx >= 0 && idx < 4) ? codes[idx] : "cnspeed";
+}
 
-    /* Live 250ms speedtest sampler when running */
-    if (s->st_running) {
-        if (now_ms - s->st_start_ms > 10000 || access("/tmp/u60-st-done", F_OK) == 0) {
-            s->st_running = 0;
-            unlink("/tmp/u60-st-done");
-            changed = 1;
-        } else if (now_ms - g_st_sample_ms >= 250) {
-            uint64_t rx_now = (uint64_t)read_sysfs_long("/sys/class/net/rmnet_data0/statistics/rx_bytes", 0);
-            uint32_t dt_sample = now_ms - g_st_sample_ms;
-            if (g_st_prev_rx > 0 && rx_now >= g_st_prev_rx && dt_sample > 0 && dt_sample < 10000) {
-                double bps = ((double)(rx_now - g_st_prev_rx) * 8000.0) / (double)dt_sample;
-                double mbps = bps / 1e6;
-                s->st_cur_mbps = s->st_cur_mbps * 0.45 + mbps * 0.55;
-                if (s->st_cur_mbps > s->st_peak_dl_mbps) s->st_peak_dl_mbps = s->st_cur_mbps;
-                push_hist(s->st_hist, 32, (int)(s->st_cur_mbps * 10.0));
-                changed = 1;
+static const char *bs_src_label(const char *code)
+{
+    if (!code || !code[0]) return "";
+    if (!strcmp(code, "cnspeed")) return "全球网测";
+    if (!strcmp(code, "auto"))    return "自动择优";
+    if (!strcmp(code, "ookla"))   return "Ookla";
+    if (!strcmp(code, "cdn"))     return "CDN";
+    return code;
+}
+
+static int bs_src_to_idx(const char *code)
+{
+    if (!code) return 0;
+    if (!strcmp(code, "cnspeed")) return 0;
+    if (!strcmp(code, "auto"))    return 1;
+    if (!strcmp(code, "ookla"))   return 2;
+    if (!strcmp(code, "cdn"))     return 3;
+    return 0;
+}
+
+static const char *bs_mode_code(int idx)
+{
+    static const char *const codes[3] = { "both", "down", "up" };
+    return (idx >= 0 && idx < 3) ? codes[idx] : "both";
+}
+
+static int is_bs_worker_alive(void)
+{
+    char pbuf[32], ep[64], lnk[192];
+    if (read_file_buf(BS_PID_PATH, pbuf, sizeof(pbuf)) <= 0)
+        return 0;
+    int pid = atoi(pbuf);
+    if (pid <= 1)
+        return 0;
+    snprintf(ep, sizeof(ep), "/proc/%d/exe", pid);
+    ssize_t r = readlink(ep, lnk, sizeof(lnk) - 1);
+    if (r <= 0)
+        return 0;
+    lnk[r] = '\0';
+    return (strstr(lnk, "better-speedtest") != NULL);
+}
+
+static void extract_bs_node_title(const char *msg, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!msg || !msg[0]) return;
+    const char *cut = strstr(msg, " ping=");
+    const char *c2  = strstr(msg, " 下载中");
+    const char *c3  = strstr(msg, " 上传中");
+    if (c2 && (!cut || c2 < cut)) cut = c2;
+    if (c3 && (!cut || c3 < cut)) cut = c3;
+    /* Also trim trailing " IP:port" token if present */
+    for (const char *p = msg; p && *p && (!cut || p < cut); p++) {
+        if (*p == ' ' && p[1] >= '0' && p[1] <= '9') {
+            const char *q = p + 1;
+            int dots = 0, colons = 0;
+            while (*q && *q != ' ') {
+                if (*q == '.') dots++;
+                else if (*q == ':') colons++;
+                q++;
             }
-            g_st_prev_rx = rx_now;
-            g_st_sample_ms = now_ms;
+            if ((dots >= 3 && colons == 1) || colons >= 2) {
+                cut = p;
+                break;
+            }
         }
     }
+    size_t len = cut ? (size_t)(cut - msg) : strlen(msg);
+    while (len > 0 && msg[len - 1] == ' ') len--;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, msg, len);
+    out[len] = '\0';
+}
+
+static void parse_bs_event_line(u60_state_t *s, const char *line)
+{
+    char ph[24] = "", msg[160] = "", v[48] = "";
+    if (!json_get(line, "phase", ph, sizeof(ph)))
+        return;
+
+    if (!strcmp(ph, "start") || !strcmp(ph, "geo")) {
+        if (s->st_phase < 2) s->st_phase = 1;
+        if (json_get(line, "msg", msg, sizeof(msg)) && msg[0]) {
+            if (!strncmp(msg, "iface=", 6))
+                snprintf(s->st_meta, sizeof(s->st_meta), "正在定位运营商与就近节点…");
+            else
+                snprintf(s->st_meta, sizeof(s->st_meta), "%s", msg);
+        }
+        return;
+    }
+
+    if (!strcmp(ph, "node")) {
+        if (json_get(line, "msg", msg, sizeof(msg)) && msg[0]) {
+            const char *pp = strstr(msg, "ping=");
+            if (pp) {
+                double pms = atof(pp + 5);
+                if (pms > 0.0) s->st_ping_ms = pms;
+            }
+            char nd[64];
+            extract_bs_node_title(msg, nd, sizeof(nd));
+            if (nd[0]) snprintf(s->st_node, sizeof(s->st_node), "%s", nd);
+            if (strstr(msg, "下载中") && s->st_phase < 2) {
+                s->st_phase = 2;
+                s->st_cur_mbps = 0.0;
+                s->st_peak_mbps = 0.0;
+                memset(s->st_hist, 0, sizeof(s->st_hist));
+            } else if (strstr(msg, "上传中") && s->st_phase < 3) {
+                s->st_phase = 3;
+                s->st_cur_mbps = 0.0;
+                s->st_peak_mbps = 0.0;
+                memset(s->st_hist, 0, sizeof(s->st_hist));
+            }
+        }
+        return;
+    }
+
+    if (!strcmp(ph, "download")) {
+        if (s->st_phase != 2) {
+            s->st_phase = 2;
+            s->st_peak_mbps = 0.0;
+            memset(s->st_hist, 0, sizeof(s->st_hist));
+        }
+        double mbps = json_get(line, "mbps", v, sizeof(v)) ? atof(v) : 0.0;
+        double pk   = json_get(line, "peak", v, sizeof(v)) ? atof(v) : 0.0;
+        if (mbps < 0.0) mbps = 0.0;
+        if (pk < mbps) pk = mbps;
+        s->st_cur_mbps = mbps;
+        g_bs_dl_sum += mbps;
+        g_bs_dl_cnt++;
+        s->st_dl_mbps = g_bs_dl_sum / (double)g_bs_dl_cnt;
+        if (pk > s->st_dl_peak) s->st_dl_peak = pk;
+        s->st_peak_mbps = s->st_dl_peak;
+        push_hist(s->st_hist, 32, (int)(mbps * 10.0 + 0.5));
+        return;
+    }
+
+    if (!strcmp(ph, "upload")) {
+        if (s->st_phase != 3) {
+            s->st_phase = 3;
+            s->st_peak_mbps = 0.0;
+            memset(s->st_hist, 0, sizeof(s->st_hist));
+        }
+        double mbps = json_get(line, "mbps", v, sizeof(v)) ? atof(v) : 0.0;
+        double pk   = json_get(line, "peak", v, sizeof(v)) ? atof(v) : 0.0;
+        if (mbps < 0.0) mbps = 0.0;
+        if (pk < mbps) pk = mbps;
+        s->st_cur_mbps = mbps;
+        g_bs_ul_sum += mbps;
+        g_bs_ul_cnt++;
+        s->st_ul_mbps = g_bs_ul_sum / (double)g_bs_ul_cnt;
+        if (pk > s->st_ul_peak) s->st_ul_peak = pk;
+        s->st_peak_mbps = s->st_ul_peak;
+        push_hist(s->st_hist, 32, (int)(mbps * 10.0 + 0.5));
+        return;
+    }
+
+    if (!strcmp(ph, "result")) {
+        s->st_phase = 4;
+        if (json_get(line, "dl_avg", v, sizeof(v)))  s->st_dl_mbps   = atof(v);
+        if (json_get(line, "dl_peak", v, sizeof(v))) s->st_dl_peak   = atof(v);
+        if (json_get(line, "ul_avg", v, sizeof(v)))  s->st_ul_mbps   = atof(v);
+        if (json_get(line, "ul_peak", v, sizeof(v))) s->st_ul_peak   = atof(v);
+        if (json_get(line, "ping", v, sizeof(v)))    s->st_ping_ms   = atof(v);
+        if (json_get(line, "jitter", v, sizeof(v)))  s->st_jitter_ms = atof(v);
+        if (json_get(line, "node", msg, sizeof(msg)) && msg[0])
+            snprintf(s->st_node, sizeof(s->st_node), "%s", msg);
+        char ulm[64] = "";
+        s->st_ul_na = (json_get(line, "ul_msg", ulm, sizeof(ulm)) && ulm[0] != '\0');
+        char src_s[24] = "", car_s[32] = "", city_s[32] = "";
+        json_get(line, "source", src_s, sizeof(src_s));
+        json_get(line, "carrier", car_s, sizeof(car_s));
+        json_get(line, "city", city_s, sizeof(city_s));
+        const char *sl = bs_src_label(src_s);
+        if (sl[0] && car_s[0] && city_s[0])
+            snprintf(s->st_meta, sizeof(s->st_meta), "%s · %s · %s", sl, car_s, city_s);
+        else if (sl[0] && car_s[0])
+            snprintf(s->st_meta, sizeof(s->st_meta), "%s · %s", sl, car_s);
+        else if (sl[0])
+            snprintf(s->st_meta, sizeof(s->st_meta), "%s", sl);
+        if (s->st_dl_mbps > 0.0) {
+            s->st_cur_mbps  = s->st_dl_mbps;
+            s->st_peak_mbps = s->st_dl_peak;
+        } else {
+            s->st_cur_mbps  = s->st_ul_mbps;
+            s->st_peak_mbps = s->st_ul_peak;
+        }
+        return;
+    }
+
+    if (!strcmp(ph, "error")) {
+        s->st_phase = 5;
+        if (json_get(line, "msg", msg, sizeof(msg)) && msg[0])
+            snprintf(s->st_meta, sizeof(s->st_meta), "%s", msg);
+        return;
+    }
+}
+
+static int poll_better_speedtest(u60_state_t *s, uint32_t now_ms)
+{
+    int changed = 0;
+    int alive = is_bs_worker_alive();
+    if (alive) {
+        g_bs_launch_until = 0;
+        if (!ms_before(now_ms, g_bs_stop_until) && !s->st_running) {
+            s->st_running = 1;
+            s->st_start_ms = now_ms;
+            if (s->st_phase == 0 || s->st_phase >= 4) s->st_phase = 1;
+            changed = 1;
+        }
+    } else if (!ms_before(now_ms, g_bs_launch_until)) {
+        g_bs_stop_until = 0;
+    }
+
+    struct stat est;
+    if (stat(BS_EVT_PATH, &est) == 0) {
+        if (est.st_ino != g_bs_ino || est.st_size < g_bs_off) {
+            g_bs_ino = est.st_ino;
+            g_bs_off = 0;
+            g_bs_dl_cnt = 0;
+            g_bs_dl_sum = 0.0;
+            g_bs_ul_cnt = 0;
+            g_bs_ul_sum = 0.0;
+            if (alive || ms_before(now_ms, g_bs_launch_until)) {
+                s->st_cur_mbps = 0.0;
+                s->st_peak_mbps = 0.0;
+                s->st_dl_mbps = 0.0;
+                s->st_dl_peak = 0.0;
+                s->st_ul_mbps = 0.0;
+                s->st_ul_peak = 0.0;
+                s->st_ping_ms = 0.0;
+                s->st_jitter_ms = 0.0;
+                s->st_ul_na = 0;
+                s->st_node[0] = '\0';
+                s->st_meta[0] = '\0';
+                memset(s->st_hist, 0, sizeof(s->st_hist));
+                s->st_phase = 1;
+                char rbuf[256], rv[32];
+                if (read_file_buf(BS_RUN_PATH, rbuf, sizeof(rbuf)) > 4) {
+                    if (json_get(rbuf, "src", rv, sizeof(rv)) && !ms_before(now_ms, s->st_cfg_pend_until))
+                        s->st_src = bs_src_to_idx(rv);
+                    int rdur = (int)json_get_int(rbuf, "dur", 0);
+                    if ((rdur == 5 || rdur == 10 || rdur == 15 || rdur == 30) && !ms_before(now_ms, s->st_cfg_pend_until))
+                        s->st_dur = rdur;
+                }
+            }
+            changed = 1;
+        }
+        if (est.st_size > g_bs_off) {
+            FILE *fp = fopen(BS_EVT_PATH, "r");
+            if (fp) {
+                if (fseek(fp, (long)g_bs_off, SEEK_SET) == 0) {
+                    static char ebuf[16384];
+                    size_t n = fread(ebuf, 1, sizeof(ebuf) - 1, fp);
+                    ebuf[n] = '\0';
+                    char *last_nl = strrchr(ebuf, '\n');
+                    if (last_nl) {
+                        size_t consumed = (size_t)(last_nl - ebuf + 1);
+                        ebuf[consumed] = '\0';
+                        g_bs_off += (off_t)consumed;
+                        char *cur = ebuf;
+                        while (cur && *cur) {
+                            char *nl = strchr(cur, '\n');
+                            if (nl) *nl = '\0';
+                            if (*cur == '{')
+                                parse_bs_event_line(s, cur);
+                            cur = nl ? (nl + 1) : NULL;
+                        }
+                        changed = 1;
+                    }
+                }
+                fclose(fp);
+            }
+        }
+    }
+
+    if (!alive && !ms_before(now_ms, g_bs_launch_until) && s->st_running) {
+        s->st_running = 0;
+        if (g_bs_user_stopped) {
+            g_bs_user_stopped = 0;
+            if (s->st_phase < 4) {
+                s->st_phase = 0;
+                snprintf(s->st_meta, sizeof(s->st_meta), "已停止测速");
+            }
+        } else if (s->st_phase < 4) {
+            s->st_phase = 5;
+            if (!s->st_meta[0])
+                snprintf(s->st_meta, sizeof(s->st_meta), "测速核心未返回结果");
+        }
+        changed = 1;
+    }
+    return changed;
+}
+
+int state_poll(u60_state_t *s, uint32_t now_ms)
+{
+    int changed = poll_better_speedtest(s, now_ms);
 
     static time_t g_sms_sec = 0;
     static long   g_sms_nsec = -1;
@@ -1330,26 +1614,30 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         if (s->bark_test_pend_until && !ms_before(now_ms, s->bark_test_pend_until))
             s->bark_test_pend_until = 0;
         {
-            int live_st = (int)json_get_int(js, "st_sel", s->st_sel);
-            if (live_st < 0 || live_st > 2) live_st = 0;
-            if (ms_before(now_ms, s->st_sel_pend_until)) {
-                if ((now_ms - s->st_sel_cmd_ms) >= 1200 && live_st == s->st_sel_pend_val) {
-                    s->st_sel_pend_until = 0;
-                    s->st_sel = live_st;
+            int live_src  = (int)json_get_int(js, "st_src", s->st_src);
+            int live_mode = (int)json_get_int(js, "st_mode", s->st_mode);
+            int live_dur  = (int)json_get_int(js, "st_dur", s->st_dur);
+            if (live_src < 0 || live_src > 3) live_src = 0;
+            if (live_mode < 0 || live_mode > 2) live_mode = 0;
+            if (live_dur != 5 && live_dur != 10 && live_dur != 15 && live_dur != 30) live_dur = 10;
+            if (ms_before(now_ms, s->st_cfg_pend_until)) {
+                if ((now_ms - s->st_cfg_cmd_ms) >= 1200 &&
+                    live_src == s->st_src_pend_val &&
+                    live_mode == s->st_mode_pend_val &&
+                    live_dur == s->st_dur_pend_val) {
+                    s->st_cfg_pend_until = 0;
                 } else {
-                    s->st_sel = s->st_sel_pend_val;
+                    s->st_src  = s->st_src_pend_val;
+                    s->st_mode = s->st_mode_pend_val;
+                    s->st_dur  = s->st_dur_pend_val;
                 }
-            } else {
-                s->st_sel_pend_until = 0;
-                s->st_sel = live_st;
+            } else if (!s->st_running) {
+                s->st_cfg_pend_until = 0;
+                s->st_src  = live_src;
+                s->st_mode = live_mode;
+                s->st_dur  = live_dur;
             }
         }
-        json_get(js, "st_name_0", s->st_names[0], sizeof(s->st_names[0]));
-        json_get(js, "st_url_0",  s->st_urls[0],  sizeof(s->st_urls[0]));
-        json_get(js, "st_name_1", s->st_names[1], sizeof(s->st_names[1]));
-        json_get(js, "st_url_1",  s->st_urls[1],  sizeof(s->st_urls[1]));
-        json_get(js, "st_name_2", s->st_names[2], sizeof(s->st_names[2]));
-        json_get(js, "st_url_2",  s->st_urls[2],  sizeof(s->st_urls[2]));
 
         if (json_get(js, "modem", sec, sizeof(sec))) {
             if (json_get(sec, "registered", v, sizeof(v))) s->registered = !strcmp(v, "true");
@@ -2250,22 +2538,50 @@ void state_act_traffic_cfg(u60_state_t *s, int quota_gb, int reset_day, int warn
     run_bg(cmd);
 }
 
+static void sync_speedtest_cfg_bg(u60_state_t *s, uint32_t now_ms)
+{
+    s->st_src_pend_val  = s->st_src;
+    s->st_mode_pend_val = s->st_mode;
+    s->st_dur_pend_val  = s->st_dur;
+    s->st_cfg_cmd_ms    = now_ms;
+    s->st_cfg_pend_until = ms_deadline(now_ms, 5000);
+    char cmd[220];
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/u60-ctl speedtest-set '{\"source\":\"%s\",\"mode\":\"%s\",\"duration\":%d}'",
+             bs_src_code(s->st_src), bs_mode_code(s->st_mode), s->st_dur);
+    run_bg(cmd);
+}
+
 int state_act_speedtest_select(u60_state_t *s, int idx, uint32_t now_ms)
 {
-    if (!s || idx < 0 || idx > 2) return 0;
-    if (s->st_sel == idx && !ms_before(now_ms, s->st_sel_pend_until))
+    if (!s || idx < 0 || idx > 3 || s->st_running) return 0;
+    if (s->st_src == idx && !ms_before(now_ms, s->st_cfg_pend_until))
         return 0;
-    if (s->st_running) {
-        s->st_running = 0;
-        run_bg("pkill -f '[u]60-speedtest-curl'");
-    }
-    s->st_sel = idx;
-    s->st_sel_pend_val = idx;
-    s->st_sel_cmd_ms = now_ms;
-    s->st_sel_pend_until = ms_deadline(now_ms, 5000);
-    char cmd[160];
-    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl speedtest-set '{\"selected\":%d}'", idx);
-    run_bg(cmd);
+    s->st_src = idx;
+    sync_speedtest_cfg_bg(s, now_ms);
+    return 1;
+}
+
+int state_act_speedtest_mode(u60_state_t *s, int mode_idx, uint32_t now_ms)
+{
+    if (!s || mode_idx < 0 || mode_idx > 2 || s->st_running) return 0;
+    if (s->st_mode == mode_idx && !ms_before(now_ms, s->st_cfg_pend_until))
+        return 0;
+    s->st_mode = mode_idx;
+    sync_speedtest_cfg_bg(s, now_ms);
+    return 1;
+}
+
+int state_act_speedtest_dur_cycle(u60_state_t *s, uint32_t now_ms)
+{
+    if (!s || s->st_running) return 0;
+    int next = 10;
+    if (s->st_dur == 5) next = 10;
+    else if (s->st_dur == 10) next = 15;
+    else if (s->st_dur == 15) next = 30;
+    else next = 5;
+    s->st_dur = next;
+    sync_speedtest_cfg_bg(s, now_ms);
     return 1;
 }
 
@@ -2452,40 +2768,46 @@ void state_act_sim_switch(u60_state_t *s, const char *slot, uint32_t now_ms)
 
 void state_act_speedtest_toggle(u60_state_t *s, uint32_t now_ms)
 {
-    if (s->st_running) {
+    if (!s) return;
+    if (s->st_running || is_bs_worker_alive()) {
         s->st_running = 0;
-        run_bg("pkill -f '[u]60-speedtest-curl'");
+        g_bs_launch_until = 0;
+        g_bs_stop_until = ms_deadline(now_ms, 2000);
+        g_bs_user_stopped = 1;
+        if (s->st_phase < 4) {
+            s->st_phase = 0;
+            snprintf(s->st_meta, sizeof(s->st_meta), "已停止测速");
+        }
+        run_bg(BS_RUNNER " stop >/dev/null 2>&1");
         return;
     }
+
+    int dur = (s->st_dur == 5 || s->st_dur == 10 || s->st_dur == 15 || s->st_dur == 30) ? s->st_dur : 10;
+    const char *src  = bs_src_code(s->st_src);
+    const char *mode = bs_mode_code(s->st_mode);
+
+    g_bs_user_stopped = 0;
+    g_bs_stop_until = 0;
+    g_bs_launch_until = ms_deadline(now_ms, 2500);
     s->st_running = 1;
+    s->st_phase = 1;
     s->st_start_ms = now_ms;
     s->st_cur_mbps = 0.0;
-    s->st_peak_dl_mbps = 0.0;
+    s->st_peak_mbps = 0.0;
+    s->st_dl_mbps = 0.0;
+    s->st_dl_peak = 0.0;
+    s->st_ul_mbps = 0.0;
+    s->st_ul_peak = 0.0;
+    s->st_ping_ms = 0.0;
+    s->st_jitter_ms = 0.0;
+    s->st_ul_na = 0;
+    s->st_node[0] = '\0';
+    snprintf(s->st_meta, sizeof(s->st_meta), "正在连接测速服务…");
     memset(s->st_hist, 0, sizeof(s->st_hist));
-    g_st_prev_rx = (uint64_t)read_sysfs_long("/sys/class/net/rmnet_data0/statistics/rx_bytes", 0);
-    g_st_sample_ms = now_ms;
-    unlink("/tmp/u60-st-done");
 
-    int sel = (s->st_sel >= 0 && s->st_sel <= 2) ? s->st_sel : 0;
-    const char *raw_u = s->st_urls[sel][0] ? s->st_urls[sel] :
-        "https://autopatchcn.yuanshen.com/client_app/download/pc_zip/20211117173857_8JkfDHNPmqKi67qR/YuanShen_2.3.0.zip";
-    /* Sanitize URL against shell metacharacters */
-    char clean_u[220];
-    size_t j = 0;
-    for (size_t i = 0; raw_u[i] && j + 1 < sizeof(clean_u); i++) {
-        unsigned char c = (unsigned char)raw_u[i];
-        if (c > 0x20 && c != '\'' && c != '"' && c != '`' && c != '$' && c != ';')
-            clean_u[j++] = (char)c;
-    }
-    clean_u[j] = 0;
-
-    /* 2 parallel HTTP streams to the user-selected speedtest URL for 8s */
-    char cmd[768];
-    snprintf(cmd, sizeof(cmd),
-             "sh -c \"curl -L -A u60-speedtest-curl -s -m 8 -o /dev/null '%s' & "
-             "curl -L -A u60-speedtest-curl -s -m 8 -o /dev/null '%s' & "
-             "wait; touch /tmp/u60-st-done\"",
-             clean_u, clean_u);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "%s start '%s' '%s' '%d' '1' '' >/dev/null 2>&1",
+             BS_RUNNER, src, mode, dur);
     run_bg(cmd);
 }
 

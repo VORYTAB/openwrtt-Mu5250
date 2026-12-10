@@ -6,20 +6,37 @@
 case "$INTERFACE" in
 	ecm0|rndis0|ncm0|usb[0-9]*)
 		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			case "$INTERFACE" in
+				usb*)
+					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
+					case "$devpath" in
+						*xhci*)
+							if [ -d /sys/class/net/br-lan ] && [ ! -L "/sys/class/net/$INTERFACE/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$INTERFACE" ]; then
+								ip link set dev "$INTERFACE" master br-lan 2>/dev/null || :
+							fi
+							ip link set dev "$INTERFACE" txqueuelen 2000 2>/dev/null || :
+							ip link set dev "$INTERFACE" up 2>/dev/null || :
+							for rxq in /sys/class/net/$INTERFACE/queues/rx-*; do
+								[ -d "$rxq" ] || continue
+								echo d > "$rxq/rps_cpus" 2>/dev/null || :
+								echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || :
+							done
+							exit 0
+							;;
+					esac
+					;;
+			esac
 			[ -f /dev/.u60-usb-bind.lock ] && exit 0
 			[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && exit 0
+			[ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "host" ] && exit 0
+			case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in *"[host]"*) exit 0 ;; esac
+			[ -n "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)" ] || exit 0
 			_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
 			case "$_act_uif" in
 				""|*"("*|*" "*) ;;
 				*) [ "$INTERFACE" = "$_act_uif" ] || exit 0 ;;
 			esac
-			case "$INTERFACE" in
-				usb*)
-					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
-					case "$devpath" in *xhci*) exit 0 ;; esac
-					;;
-			esac
-			if [ -d "/sys/class/net/$INTERFACE" ] || [ -L "/sys/class/net/$INTERFACE" ]; then
+			if [ -d "/sys/class/net/$INTERFACE" ]; then
 				USB_DEV_PFX=""
 				[ -f /tmp/.u60-usb-ids ] && . /tmp/.u60-usb-ids 2>/dev/null || :
 				bmac="$(tr 'A-F' 'a-f' < /sys/class/net/br-lan/address 2>/dev/null || echo "02:52:50:00:01:fe")"
@@ -94,12 +111,31 @@ case "$INTERFACE" in
 		;;
 	br-lan)
 		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
-			for eif in /sys/class/net/eth[0-9]*; do
-				[ -e "$eif" ] || continue
+			if [ ! -f /dev/.u60-usb-bind.lock ] && \
+			   [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" != "1" ] && \
+			   [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" != "host" ] && \
+			   [ -n "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)" ]; then
+				case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in
+					*"[host]"*) ;;
+					*)
+						_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+						case "$_act_uif" in
+							""|*"("*|*" "*) ;;
+							*)
+								if [ -d "/sys/class/net/$_act_uif" ] && [ ! -d "/sys/class/net/$_act_uif/brport" ]; then
+									ip link set dev "$_act_uif" master br-lan txqueuelen 2000 up 2>/dev/null || :
+								fi
+								;;
+						esac
+						;;
+				esac
+			fi
+			for eif in /sys/class/net/eth[0-9]* /sys/class/net/usb[0-9]*; do
+				[ -d "$eif" ] || continue
 				ename="${eif##*/}"
 				epath="$(readlink "$eif" 2>/dev/null || :)"
-				case "$epath" in
-					*xhci*|*usb*)
+				case "$ename:$epath" in
+					eth*:*xhci*|eth*:*usb*|usb*:*xhci*)
 						if [ ! -L "/sys/class/net/$ename/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$ename" ]; then
 							ip link set dev "$ename" master br-lan 2>/dev/null || :
 						fi

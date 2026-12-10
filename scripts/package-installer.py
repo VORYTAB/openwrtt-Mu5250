@@ -105,13 +105,6 @@ config device
 \toption type 'bridge'
 \toption bridge_empty '1'
 \toption macaddr '02:52:50:00:01:fe'
-\tlist ports 'ecm0'
-\tlist ports 'rndis0'
-\tlist ports 'usb0'
-\tlist ports 'usb1'
-\tlist ports 'usb2'
-\tlist ports 'usb3'
-\tlist ports 'ncm0'
 
 config interface 'lan'
 \toption device 'br-lan'
@@ -167,6 +160,7 @@ REQUIRED_BINS = {
     "usr/libexec/u60-qmi-diag": BIN_DIR / "u60-qmi-diag",
     "usr/libexec/u60-voiced": BIN_DIR / "u60-voiced",
     "usr/libexec/u60-lpac": BIN_DIR / "u60-lpac",
+    "usr/libexec/luci-speedtest/better-speedtest": BIN_DIR / "better-speedtest",
     "usr/bin/unshare": BIN_DIR / "unshare",
 }
 

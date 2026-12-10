@@ -1266,7 +1266,9 @@ static int dci_send_sync(diag_send_dci_async_req_fn fn_send, int client_id,
         usleep(50000);
     return g_dci_rsp_ready ? g_dci_rsp_len : -1;
 }
-
+static int silence_stdout_begin(void);
+static void silence_stdout_end(int saved);
+static void efs_close_leaked_fds(diag_send_dci_async_req_fn pSend, int client_id);
 static int cmd_set_imei(const char *imei) {
     if (!validate_imei_luhn(imei)) {
         printf("{\"ok\":false,\"error\":\"IMEI 必须为 15 位数字且通过 Luhn 校验位检查\"}\n");
@@ -1283,16 +1285,18 @@ static int cmd_set_imei(const char *imei) {
 
     char ini_content[256];
     int ini_len = snprintf(ini_content, sizeof(ini_content),
-                           "[NV_SYS0]\r\nset=1\r\ntype=2\r\nnvcode=550\r\nlen=9\r\npar=%s\r\n",
+                           "[NV_SYS0]\nset=1\ntype=2\nnvcode=550\nlen=9\npar=%s\n",
                            par);
 
     bool started_dr = false;
     pid_t dr_pid = ensure_diag_router(&started_dr);
 
+    int saved_out = silence_stdout_begin();
     void *dh = dlopen("libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!dh) dh = dlopen("/proc/1/root/usr/lib/libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!dh) {
         stop_diag_router_if_ours(started_dr, dr_pid);
+        silence_stdout_end(saved_out);
         printf("{\"ok\":false,\"error\":\"dlopen libdiag.so.1 failed\"}\n");
         return 1;
     }
@@ -1306,6 +1310,7 @@ static int cmd_set_imei(const char *imei) {
 
     if (!pInit || !pDeInit || !pReg || !pList || !pSend || !pRel || pInit(NULL) == 0) {
         stop_diag_router_if_ours(started_dr, dr_pid);
+        silence_stdout_end(saved_out);
         printf("{\"ok\":false,\"error\":\"Diag_LSM_Init failed\"}\n");
         return 1;
     }
@@ -1315,11 +1320,12 @@ static int cmd_set_imei(const char *imei) {
     if (pReg(&client_id, reg_buf, 0, sig_buf, (void *)dci_noop_cb) != DIAG_DCI_NO_ERROR ||
         pList(reg_buf) != DIAG_DCI_NO_ERROR) {
         pDeInit();
+        silence_stdout_end(saved_out);
         stop_diag_router_if_ours(started_dr, dr_pid);
         printf("{\"ok\":false,\"error\":\"DCI register failed\"}\n");
         return 1;
     }
-
+    efs_close_leaked_fds(pSend, client_id);
     /* EFS Open /nvefs/nvconfig.ini (0x0002134b, O_WRONLY|O_CREAT|O_TRUNC = 0x241, 0100666) */
     const char *efs_path = "/nvefs/nvconfig.ini";
     uint8_t req[1024];
@@ -1334,6 +1340,7 @@ static int cmd_set_imei(const char *imei) {
     int roff = (n >= 4 && (get_le32(g_dci_rsp_buf) & 0xffffU) == 0x134bU) ? 4 : 0;
     if (n - roff < 8) {
         pRel(&client_id); pDeInit();
+        silence_stdout_end(saved_out);
         stop_diag_router_if_ours(started_dr, dr_pid);
         printf("{\"ok\":false,\"error\":\"EFS open short response\"}\n");
         return 1;
@@ -1342,6 +1349,7 @@ static int cmd_set_imei(const char *imei) {
     int efs_err = (int)get_le32(g_dci_rsp_buf + roff + 4);
     if (efs_err != 0 || efs_fd < 0) {
         pRel(&client_id); pDeInit();
+        silence_stdout_end(saved_out);
         stop_diag_router_if_ours(started_dr, dr_pid);
         printf("{\"ok\":false,\"error\":\"EFS open errno=%d\"}\n", efs_err);
         return 1;
@@ -1364,9 +1372,18 @@ static int cmd_set_imei(const char *imei) {
     put_le32(req, &off, 0x0003134bU);
     put_le32(req, &off, (uint32_t)efs_fd);
     dci_send_sync(pSend, client_id, req, off);
-
+    if (werr == 0 && written == ini_len) {
+        uint8_t sreq[32];
+        int soff = 0;
+        put_le32(sreq, &soff, 0x0030134bU);
+        sreq[soff++] = 1; sreq[soff++] = 0;
+        sreq[soff++] = '/'; sreq[soff++] = '\0';
+        dci_send_sync(pSend, client_id, sreq, soff);
+        usleep(600000);
+    }
     pRel(&client_id);
     pDeInit();
+    silence_stdout_end(saved_out);
     stop_diag_router_if_ours(started_dr, dr_pid);
 
     if (werr != 0 || written != ini_len) {

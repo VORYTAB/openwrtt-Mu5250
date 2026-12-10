@@ -2300,58 +2300,66 @@ if (cmd == 'signaling') {
 	fs.writefile('/tmp/.u60-traf-reload', '1');
 	print(sprintf('%J\n', { ok: true, ...cfg_next }));
 } else if (cmd == 'speedtest-get') {
-	let def_nodes = [
-		{ name: '米哈游 CDN', url: 'https://autopatchcn.yuanshen.com/client_app/download/pc_zip/20211117173857_8JkfDHNPmqKi67qR/YuanShen_2.3.0.zip' },
-		{ name: '腾讯云 CDN', url: 'https://dldir1.qq.com/qqfile/qq/PCQQ9.7.17/QQ9.7.17.29230.exe' },
-		{ name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down?bytes=200000000' }
-	];
 	let j = safe_json(fs.readfile('/data/openwrt-custom/state/speedtest.json'), {});
-	let raw_n = (type(j.nodes) == 'array') ? j.nodes : [];
-	let nodes = [];
-	for (let i = 0; i < 3; i++) {
-		let it = raw_n[i] || {};
-		let nm = trim('' + (it.name ?? ''));
-		let url = trim('' + (it.url ?? ''));
-		if (!url) { url = def_nodes[i].url; if (!nm) nm = def_nodes[i].name; }
-		else if (!nm) nm = `测速源 ${i + 1}`;
-		push(nodes, { name: nm, url });
-	}
-	let sel = int(j.selected || 0, 10);
-	if (sel < 0 || sel > 2) sel = 0;
-	print(sprintf('%J\n', { ok: true, selected: sel, nodes }));
+	let valid_src = { cnspeed: 0, auto: 1, ookla: 2, cdn: 3 };
+	let valid_mode = { both: 0, down: 1, up: 2 };
+	let source = ('' + (j.source ?? 'cnspeed'));
+	if (!(source in valid_src)) source = 'cnspeed';
+	let mode = ('' + (j.mode ?? 'both'));
+	if (!(mode in valid_mode)) mode = 'both';
+	let duration = int(j.duration || 10, 10);
+	if (duration != 5 && duration != 10 && duration != 15 && duration != 30) duration = 10;
+	let multi = int(j.multi || 1, 10);
+	if (multi != 1 && multi != 2 && multi != 4 && multi != 8) multi = 1;
+	let pid = int(trim(fs.readfile('/var/run/luci-speedtest/worker.pid') || '0'), 10) || 0;
+	let running = (pid > 1 && fs.readlink(`/proc/${pid}/exe`) == '/usr/libexec/luci-speedtest/better-speedtest');
+	print(sprintf('%J\n', {
+		ok: true,
+		source,
+		src_idx: valid_src[source],
+		mode,
+		mode_idx: valid_mode[mode],
+		duration,
+		multi,
+		running
+	}));
 } else if (cmd == 'speedtest-set') {
 	let raw = ARGV[1] || fs.stdin.read('all') || '{}';
 	let p = safe_json(raw, {});
 	if (type(p) != 'object') p = {};
 	let cur = safe_json(fs.readfile('/data/openwrt-custom/state/speedtest.json'), {});
-	let def_nodes = [
-		{ name: '米哈游 CDN', url: 'https://autopatchcn.yuanshen.com/client_app/download/pc_zip/20211117173857_8JkfDHNPmqKi67qR/YuanShen_2.3.0.zip' },
-		{ name: '腾讯云 CDN', url: 'https://dldir1.qq.com/qqfile/qq/PCQQ9.7.17/QQ9.7.17.29230.exe' },
-		{ name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down?bytes=200000000' }
-	];
-	let src_nodes = (type(p.nodes) == 'array') ? p.nodes : ((type(cur.nodes) == 'array') ? cur.nodes : []);
-	let nodes = [];
-	for (let i = 0; i < 3; i++) {
-		let it = src_nodes[i] || {};
-		let nm = trim('' + (it.name ?? ''));
-		let url = trim('' + (it.url ?? ''));
-		if (!url) {
-			url = def_nodes[i].url;
-			if (!nm) nm = def_nodes[i].name;
-		} else if (!match(url, /^https?:\/\//i)) {
-			url = 'https://' + url;
-		}
-		if (!nm) nm = `测速源 ${i + 1}`;
-		push(nodes, { name: substr(nm, 0, 28), url });
-	}
-	let sel = (p.selected != null) ? int(p.selected, 10) : int(cur.selected || 0, 10);
-	if (sel < 0 || sel > 2) sel = 0;
+	let src_by_idx = [ 'cnspeed', 'auto', 'ookla', 'cdn' ];
+	let mode_by_idx = [ 'both', 'down', 'up' ];
+	let valid_src = { cnspeed: 0, auto: 1, ookla: 2, cdn: 3 };
+	let valid_mode = { both: 0, down: 1, up: 2 };
+
+	let source = cur.source || 'cnspeed';
+	if (p.source != null && ('' + p.source) in valid_src) source = '' + p.source;
+	else if (p.src_idx != null && int(p.src_idx, 10) >= 0 && int(p.src_idx, 10) <= 3) source = src_by_idx[int(p.src_idx, 10)];
+	if (!(source in valid_src)) source = 'cnspeed';
+
+	let mode = cur.mode || 'both';
+	if (p.mode != null && ('' + p.mode) in valid_mode) mode = '' + p.mode;
+	else if (p.mode_idx != null && int(p.mode_idx, 10) >= 0 && int(p.mode_idx, 10) <= 2) mode = mode_by_idx[int(p.mode_idx, 10)];
+	if (!(mode in valid_mode)) mode = 'both';
+
+	let duration = (p.duration != null) ? int(p.duration, 10) : int(cur.duration || 10, 10);
+	if (duration != 5 && duration != 10 && duration != 15 && duration != 30) duration = 10;
+
+	let multi = (p.multi != null) ? int(p.multi, 10) : int(cur.multi || 1, 10);
+	if (multi != 1 && multi != 2 && multi != 4 && multi != 8) multi = 1;
+
 	fs.mkdir('/data/openwrt-custom/state');
-	let out_obj = { selected: sel, nodes };
+	let out_obj = { source, mode, duration, multi };
 	fs.writefile('/data/openwrt-custom/state/speedtest.json.tmp', sprintf('%J\n', out_obj));
 	fs.rename('/data/openwrt-custom/state/speedtest.json.tmp', '/data/openwrt-custom/state/speedtest.json');
 	trigger_slow_refresh();
-	print(sprintf('%J\n', { ok: true, ...out_obj }));
+	print(sprintf('%J\n', {
+		ok: true,
+		...out_obj,
+		src_idx: valid_src[source],
+		mode_idx: valid_mode[mode]
+	}));
 } else if (cmd == 'ip-check') {
 	let ctx = uci.cursor();
 	ctx.load('openclash');

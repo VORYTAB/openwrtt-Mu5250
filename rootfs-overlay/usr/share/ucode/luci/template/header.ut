@@ -29,4 +29,34 @@
 		apply_display  : max(+config.apply.display  || 1.5,  1),
 		rollback_token : rollback_token
 	} }`, '/', '\\/') }});
+	(function() {
+		if (window.L && typeof window.L.notifySessionExpiry === 'function') {
+			var origNotify = window.L.notifySessionExpiry;
+			var restoring = false;
+			window.L.notifySessionExpiry = function() {
+				if (restoring)
+					LuCI.prototype.raise('SessionError', 'Login session is expired');
+				restoring = true;
+				if (window.L.Poll && typeof window.L.Poll.stop === 'function')
+					window.L.Poll.stop();
+				var self = this;
+				fetch(window.location.pathname + window.location.search, {
+					method: 'GET',
+					credentials: 'same-origin',
+					cache: 'no-store'
+				}).then(function(res) {
+					if (res && res.ok && res.headers.get('X-LuCI-Login-Required') !== 'yes') {
+						window.location.reload();
+					} else {
+						restoring = false;
+						try { origNotify.call(self); } catch (e) {}
+					}
+				}).catch(function() {
+					restoring = false;
+					try { origNotify.call(self); } catch (e) {}
+				});
+				LuCI.prototype.raise('SessionError', 'Login session is expired');
+			};
+		}
+	})();
 </script>

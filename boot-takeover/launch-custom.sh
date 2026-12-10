@@ -245,7 +245,18 @@ if [ -f /sys/class/android_usb/android0/usb_op ] && [ ! -f /tmp/u60-allow-diag-u
 		echo 2 > /sys/class/android_usb/android0/usb_op 2>/dev/null || :
 fi
 
+is_boot_usb_host_role() {
+	[ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "host" ] && return 0
+	[ "$(cat /sys/class/usb_role/a600000.ssusb-role-switch/role 2>/dev/null || :)" = "host" ] && return 0
+	case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in *"[host]"*) return 0 ;; esac
+	return 1
+}
+
 ensure_openwrt_usb_gadget() {
+	if is_boot_usb_host_role; then
+		echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :
+		return 0
+	fi
 	[ -d /sys/kernel/config/usb_gadget/g1/functions ] && mkdir -p /sys/kernel/config/usb_gadget/g1/functions/ncm.0 2>/dev/null || :
 	_f1_tgt="$(readlink /sys/kernel/config/usb_gadget/g1/configs/c.1/f1 2>/dev/null || :)"
 	_udc_cur="$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)"
@@ -261,20 +272,21 @@ ensure_openwrt_usb_gadget() {
 		_want_vid="0x19d2"; _want_pid="0x1408"; _want_fn="ncm"
 	fi
 
-	if [ "$_need_usb" = "1" ] && [ ! -f /tmp/u60-allow-diag-usb ]; then
+	if [ "$_need_usb" = "1" ] && [ ! -f /tmp/u60-allow-diag-usb ] && ! is_boot_usb_host_role; then
 		udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1 || :)"
 		if [ -n "$udcname" ] && [ -x /sbin/usb/compositions/usb_switch ]; then
 			klog "Configuring USB Gadget composition ${_want_vid}:${_want_pid} (${_want_fn})"
 			from_adb="y" /sbin/usb/compositions/usb_switch "$_want_vid" "$_want_pid" "$_want_fn" "$_usb_ser" >/dev/null 2>&1 || :
 			for _u in 1 2 3 4 5; do
-				([ -d /sys/class/net/usb0 ] || [ -L /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ] || [ -L /sys/class/net/usb1 ] || [ -d /sys/class/net/usb2 ] || [ -L /sys/class/net/usb2 ] || [ -d /sys/class/net/usb3 ] || [ -L /sys/class/net/usb3 ] || [ -d /sys/class/net/ncm0 ] || [ -L /sys/class/net/ncm0 ] || [ -d /sys/class/net/ecm0 ] || [ -L /sys/class/net/ecm0 ] || [ -d /sys/class/net/rndis0 ] || [ -L /sys/class/net/rndis0 ]) && break
+				is_boot_usb_host_role && break
+				([ -d /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ] || [ -d /sys/class/net/usb2 ] || [ -d /sys/class/net/usb3 ] || [ -d /sys/class/net/ncm0 ] || [ -d /sys/class/net/ecm0 ] || [ -d /sys/class/net/rndis0 ]) && break
 				sleep 1
 			done
 		fi
 	fi
 
 	for _uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
-		if [ -d "/sys/class/net/$_uif" ] || [ -L "/sys/class/net/$_uif" ]; then
+		if [ -d "/sys/class/net/$_uif" ]; then
 			case "$_uif" in
 				usb*)
 					case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
@@ -301,6 +313,13 @@ for _u in 1 2 3 4 5; do
 	sleep 1
 done
 ensure_openwrt_usb_gadget
+
+# Strip legacy static USB gadget / eth0 ports from br-lan in /etc/config/network so netifd
+# never calls br_add_if on a half-unregistered usb0 kobject during xHCI host role flips.
+if [ -f "$ROOTFS/etc/config/network" ] && grep -qE "list[[:space:]]+ports[[:space:]]+'(usb[0-9]|ncm0|ecm0|rndis0|eth0)'" "$ROOTFS/etc/config/network" 2>/dev/null; then
+	grep -vE "^[[:space:]]*list[[:space:]]+ports[[:space:]]+'(usb[0-9]|ncm0|ecm0|rndis0|eth0)'[[:space:]]*$" "$ROOTFS/etc/config/network" > "$ROOTFS/etc/config/network.u60tmp" 2>/dev/null && \
+		mv -f "$ROOTFS/etc/config/network.u60tmp" "$ROOTFS/etc/config/network" 2>/dev/null || rm -f "$ROOTFS/etc/config/network.u60tmp" 2>/dev/null || :
+fi
 
 # 3. Tune WCN7851 Wi-Fi 7 INI (6GHz 320MHz + TSO/FISA + dp_max_clients=64 + dp_reo_dst_ring=3584 + gIPAConfig=0)
 #    in RAM via bind-mount STRICTLY BEFORE loading wlan.ko!
@@ -717,17 +736,27 @@ if [ "$healthy" != "1" ]; then
 	fallback_to_stock "health_watchdog_timeout_90s_lan${has_lan}_ssh${has_ssh}_http${has_http}"
 fi
 
-# Ensure USB Ethernet interfaces are enslaved to br-lan if plugged in
-for _uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
-	if [ -d "/sys/class/net/$_uif" ] || [ -L "/sys/class/net/$_uif" ]; then
-		case "$_uif" in
-			usb*)
-				case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
-				;;
-		esac
-		ip link set dev "$_uif" master br-lan 2>/dev/null || :
-		ip link set dev "$_uif" up 2>/dev/null || :
-	fi
+# Ensure live USB Ethernet interfaces (peripheral Gadget or xHCI Host NIC) are enslaved to br-lan
+if ! is_boot_usb_host_role && [ -n "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)" ]; then
+	for _uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
+		if [ -d "/sys/class/net/$_uif" ]; then
+			case "$_uif" in
+				usb*)
+					case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
+					;;
+			esac
+			ip link set dev "$_uif" master br-lan 2>/dev/null || :
+			ip link set dev "$_uif" up 2>/dev/null || :
+		fi
+	done
+fi
+for _eif in /sys/class/net/eth[0-9]*; do
+	[ -d "$_eif" ] || continue
+	case "$(readlink "$_eif" 2>/dev/null || :)" in
+		*xhci*|*usb*)
+			ip link set dev "${_eif##*/}" master br-lan txqueuelen 2000 up 2>/dev/null || :
+			;;
+	esac
 done
 
 # Confirm A/B boot slot healthy in GPT attributes (replaces skipped S97ab-updater.init)

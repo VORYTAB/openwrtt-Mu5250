@@ -55,8 +55,17 @@ function qciDesc(qci) {
 	return '网络动态分配';
 }
 
+var lastWebBeatMs = 0;
+function touchWebActive() {
+	var now = Date.now();
+	if (now - lastWebBeatMs < 6000) return;
+	lastWebBeatMs = now;
+	fs.write('/tmp/u60-web.active', String(Math.floor(now / 1000)) + '\n').catch(function() {});
+}
+
 return view.extend({
 	load: function() {
+		touchWebActive();
 		return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 			try { return JSON.parse(raw || '{}'); }
 			catch (e) { return {}; }
@@ -382,6 +391,7 @@ return view.extend({
 
 		var self = this;
 		poll.add(function() {
+			touchWebActive();
 			return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
 				var st = {};
 				try { st = JSON.parse(raw || '{}'); } catch (e) {}

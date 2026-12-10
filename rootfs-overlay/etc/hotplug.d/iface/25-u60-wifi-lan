@@ -27,19 +27,39 @@ case "$ACTION" in
 			fi
 		fi
 
-		# 3. Ensure active ConfigFS USB gadget netdev stays enslaved when not in 18W fast reverse charge
+		# 3. Ensure active ConfigFS USB gadget netdev stays enslaved ONLY in peripheral mode with live UDC
 		if [ ! -f /dev/.u60-usb-bind.lock ] && \
-		   [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" != "1" ]; then
-			_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
-			case "$_act_uif" in
-				""|*"("*|*" "*) ;;
+		   [ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" != "1" ] && \
+		   [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" != "host" ] && \
+		   [ -n "$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)" ]; then
+			case "$(cat /sys/class/typec/port0/data_role 2>/dev/null || :)" in
+				*"[host]"*) ;;
 				*)
-					if [ -d "/sys/class/net/$_act_uif" ] && [ ! -d "/sys/class/net/$_act_uif/brport" ]; then
-						ip link set dev "$_act_uif" master br-lan 2>/dev/null || :
-						ip link set dev "$_act_uif" up 2>/dev/null || :
-					fi
+					_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+					case "$_act_uif" in
+						""|*"("*|*" "*) ;;
+						*)
+							if [ -d "/sys/class/net/$_act_uif" ] && [ ! -d "/sys/class/net/$_act_uif/brport" ]; then
+								ip link set dev "$_act_uif" master br-lan 2>/dev/null || :
+								ip link set dev "$_act_uif" up 2>/dev/null || :
+							fi
+							;;
+					esac
 					;;
 			esac
 		fi
+
+		# 4. Ensure external xHCI USB Ethernet NICs (e.g. RTL8156 2.5G -> eth0) stay enslaved across reloads
+		for _eif in /sys/class/net/eth[0-9]*; do
+			[ -d "$_eif" ] || continue
+			case "$(readlink "$_eif" 2>/dev/null || :)" in
+				*xhci*|*usb*)
+					_ename="${_eif##*/}"
+					if [ ! -d "/sys/class/net/$_ename/brport" ]; then
+						ip link set dev "$_ename" master br-lan txqueuelen 2000 up 2>/dev/null || :
+					fi
+					;;
+			esac
+		done
 		;;
 esac
