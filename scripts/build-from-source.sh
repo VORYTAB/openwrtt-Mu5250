@@ -120,7 +120,10 @@ if [ "$BINS_ONLY" = "0" ]; then
 
     # Inject PR_SET_CHILD_SUBREAPER patch into procd for single-userspace namespace takeover
     mkdir -p package/system/procd/patches
-    cp -f "$REPO_ROOT/patches/900-u60-subreaper-init.patch" package/system/procd/patches/
+    if ! cmp -s "$REPO_ROOT/patches/900-u60-subreaper-init.patch" package/system/procd/patches/900-u60-subreaper-init.patch; then
+        cp -f "$REPO_ROOT/patches/900-u60-subreaper-init.patch" package/system/procd/patches/
+        rm -rf build_dir/target-*/procd-*
+    fi
 
     cp -f "$REPO_ROOT/configs/u60-b31-stage5.config" .config
     make defconfig

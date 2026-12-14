@@ -67,15 +67,26 @@ index 7cbbe1a..b05292c 100644
  		return;
  	sigaction(SIGTERM, &sa_shutdown, NULL);
 diff --git a/state.c b/state.c
-index 8464ba9..4303d3c 100644
+index 8464ba9..03b8490 100644
 --- a/state.c
 +++ b/state.c
-@@ -40,6 +40,37 @@ enum {
+@@ -19,9 +19,12 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <sys/types.h>
++#include <sys/stat.h>
++#include <dirent.h>
+ #include <signal.h>
+ 
+ #include "container.h"
++#include "libc-compat.h"
+ #include "procd.h"
+ #include "syslog.h"
+ #include "plug/hotplug.h"
+@@ -40,6 +43,35 @@ enum {
  	__STATE_MAX,
  };
  
-+#include <dirent.h>
-+#include <sys/stat.h>
 +static void terminate_subreaper_children(int sig)
 +{
 +	DIR *dir = opendir("/proc");
@@ -108,7 +119,7 @@ index 8464ba9..4303d3c 100644
  static int state = STATE_NONE;
  static int reboot_event;
  
-@@ -132,15 +163,27 @@ static void state_enter(void)
+@@ -132,15 +164,27 @@ static void state_enter(void)
  	switch (state) {
  	case STATE_EARLY:
  		LOG("- early -\n");
@@ -142,7 +153,7 @@ index 8464ba9..4303d3c 100644
  		p = getpwnam("ubus");
  		if (p) {
  			int ret;
-@@ -184,6 +227,14 @@ static void state_enter(void)
+@@ -184,6 +228,14 @@ static void state_enter(void)
  		break;
  
  	case STATE_HALT:
