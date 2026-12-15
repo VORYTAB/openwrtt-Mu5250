@@ -903,7 +903,9 @@ return view.extend({
 					}
 					var pdpTxt = pdpLabelZh(j.pdp_type);
 					var apnTxt = (j.mode === 'manual' && j.apn) ? j.apn : '自动默认';
-					if (j.apply === 'unchanged') {
+					if (j.profile_sync === 'session_only' && j.mode === 'manual' && j.pdp_type !== 'Ethernet') {
+						toastInfo('已保存拨号 APN；未确认可安全写入的默认数据配置，未修改基带 CID。');
+					} else if (j.apply === 'unchanged') {
 						toastInfo('APN 与承载配置未变更，保持当前连接无需重拨');
 					} else if (j.apply === 'deferred') {
 						toastInfo('APN [' + apnTxt + '] 已保存，将在恢复移动数据后自动应用');

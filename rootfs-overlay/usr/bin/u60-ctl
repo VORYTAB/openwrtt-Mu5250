@@ -297,6 +297,63 @@ function simToken(slot) {
 	return match(iccid, /^[0-9a-fA-F]{18,24}$/) && sh('/usr/sbin/u60-sim current') == slot ? iccid : '';
 }
 
+/* Persist only a positively identified primary data profile. Secondary SIM
+ * WDS sessions and Ethernet use different routing and must not touch CID 1. */
+function apnProfilePlan(cfg, previous) {
+	let ethernet = cfg.pdp_type == 'Ethernet';
+	let saved = previous.profile_restore;
+	if (sh('/usr/sbin/u60-sim current') != 'external') {
+		if (saved) cfg.profile_restore = saved;
+		return { status: 'session_only' };
+	}
+	let token = simToken('external');
+	if (!token) {
+		if (saved) cfg.profile_restore = saved;
+		return { status: 'session_only' };
+	}
+	let sim_changed = !!(saved && saved.token != token);
+	if (sim_changed) saved = null;
+	if (ethernet && !saved) return { status: 'session_only', config_changed: sim_changed };
+	let list = sh('qmicli -d qrtr://3 --wds-get-lte-attach-pdn-list');
+	let profiles = sh('qmicli -d qrtr://3 --wds-get-profile-list=3gpp');
+	let profile = '';
+	for (let line in split(profiles, '\n')) {
+		if (match(trim(line), /^\[[0-9]+\]/)) {
+			if (profile) break;
+			if (match(trim(line), /^\[1\] 3gpp( |$)/)) profile = line + '\n';
+		} else if (profile) profile += line + '\n';
+	}
+	if (!match(list, /Current list: '1'/) || !match(profile, /APN type: 'default'/) ||
+	    !match(profile, /PDP context number: '1'/) || !match(profile, /APN disabled: 'no'/))
+		return { status: 'session_only', config_changed: sim_changed };
+	let row = match(plmnAT('AT+CGDCONT?'), /\+CGDCONT:[ \t]*1,"(IP|IPV6|IPV4V6)","([a-zA-Z0-9._-]{0,100})"/);
+	let apn = match(profile, /APN: '([^']*)'/);
+	if (!row || !apn || lc(row[2]) != lc(apn[1]) || match(row[2], /^(ims|sos|emergency)(\.|$)/i))
+		return { status: 'session_only', config_changed: sim_changed };
+	let before = { apn: row[2], pdp_type: row[1], token };
+	let expected = saved && (saved.applied || (previous.mode == 'manual' ? previous : null));
+	let stale_saved = !!(saved && (!expected || lc(before.apn) != lc(expected.apn) || before.pdp_type != expected.pdp_type));
+	if (stale_saved) saved = null;
+	if (ethernet && !saved) return { status: 'session_only', config_changed: sim_changed || stale_saved };
+	let original = saved || before;
+	let target = ethernet ? original : { apn: cfg.mode == 'manual' ? cfg.apn : original.apn, pdp_type: cfg.pdp_type };
+	if (!match(target.apn, /^[A-Za-z0-9._-]{0,100}$/) || !match(target.pdp_type, /^(IP|IPV6|IPV4V6)$/) ||
+	    match(target.apn, /^(ims|sos|emergency)(\.|$)/i)) return { error: 'apn_profile_protected' };
+	let changed = lc(before.apn) != lc(target.apn) || before.pdp_type != target.pdp_type;
+	if (lc(original.apn) != lc(target.apn) || original.pdp_type != target.pdp_type)
+		cfg.profile_restore = { ...original, applied: target };
+	return { status: ethernet ? 'session_only' : 'cid1', changed, config_changed: sim_changed || stale_saved, before, target, token };
+}
+
+function writeApnProfile(profile, token) {
+	if (!token || simToken('external') != token) return false;
+	let arg = `--wds-modify-profile=3gpp,1,apn=${profile.apn},pdp-type=${profile.pdp_type}`;
+	let result = sh(`qmicli -d qrtr://3 ${sq(arg)} && echo APN_WRITE_OK`);
+	let row = match(plmnAT('AT+CGDCONT?'), /\+CGDCONT:[ \t]*1,"([^"]+)","([^"]*)"/);
+	return !!(match(result, /APN_WRITE_OK$/) && row && row[1] == profile.pdp_type &&
+	          lc(row[2]) == lc(profile.apn) && simToken('external') == token);
+}
+
 function readNasMode() {
 	return safe_json_obj(sh('/usr/sbin/u60-nas-ctl get-mode-mask'));
 }
@@ -1719,21 +1776,52 @@ if (cmd == 'signaling') {
 		if (next_cfg[key] !== (cur[key] ?? '')) unchanged = false;
 	}
 
+	let at_lock = fs.open('/tmp/u60-at.lock', 'a');
+	if (!at_lock || !at_lock.lock('xn')) {
+		lock.close();
+		print('{"ok":false,"error":"busy"}\n');
+		exit(1);
+	}
+	let plan = apnProfilePlan(next_cfg, cur);
+	if (plan.error) {
+		at_lock.close();
+		lock.close();
+		print(sprintf('%J\n', { ok: false, error: plan.error }));
+		exit(1);
+	}
 	let apply = 'unchanged';
-	if (!unchanged) {
+	if (!unchanged || plan.changed || plan.config_changed) {
 		let tmp = `${APN_CFG}.tmp.${MY_PID}`;
 		let contents = sprintf('%J\n', next_cfg);
 		let file = fs.open(tmp, 'w', 0600);
 		let wrote = file?.write(contents);
 		let closed = file?.close();
-		if (wrote != length(contents) || !closed || !fs.rename(tmp, APN_CFG)) {
+		if (wrote != length(contents) || !closed) {
 			fs.unlink(tmp);
+			at_lock.close();
 			lock.close();
 			print('{"ok":false,"error":"config_write_failed"}\n');
 			exit(1);
 		}
 
-		/* u60-5g applies APN settings strictly on the WDS session without overwriting modem IMS profiles */
+		if (plan.changed && !writeApnProfile(plan.target, plan.token)) {
+			let restored = writeApnProfile(plan.before, plan.token);
+			fs.unlink(tmp);
+			at_lock.close();
+			lock.close();
+			print(sprintf('%J\n', { ok: false, error: 'apn_readback_failed', restored }));
+			exit(1);
+		}
+		if (!fs.rename(tmp, APN_CFG)) {
+			let restored = !plan.changed || writeApnProfile(plan.before, plan.token);
+			fs.unlink(tmp);
+			at_lock.close();
+			lock.close();
+			print(sprintf('%J\n', { ok: false, error: 'config_write_failed', restored }));
+			exit(1);
+		}
+		at_lock.close();
+		/* The WDS session still carries the explicit APN and authentication. */
 		let mobile_enabled = !fs.stat('/data/openwrt-custom/state/mobile-data.disabled') &&
 		                     !fs.stat('/data/openwrt-custom/state/airplane-mode.enabled');
 		apply = mobile_enabled ? 'pending' : 'deferred';
@@ -1751,9 +1839,11 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		trigger_slow_refresh();
+	} else {
+		at_lock.close();
 	}
 	lock.close();
-	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply }));
+	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply, profile_sync: plan.status }));
 } else if (cmd == 'set-bands') {
 	let lte = replace(ARGV[1] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let sa  = replace(ARGV[2] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
