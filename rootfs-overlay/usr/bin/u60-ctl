@@ -22,6 +22,8 @@ const RAT_USER_SET   = '/data/openwrt-custom/state/nas-mode-user-set';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
 const SIG_JSONL         = '/tmp/u60-signaling.jsonl';
 const SIG_STATUS        = '/tmp/u60-signaling-status.json';
+const SIG_LOCK          = '/tmp/u60-signaling.lock';
+const DIAG_LOCK         = '/tmp/u60-diag-callback.lock';
 const SIG_ACTIVE        = '/tmp/u60-signaling.active';
 const SIG_LOG           = '/tmp/u60-signaling.log';
 const SIG_DECODER       = '/usr/libexec/u60-signaling-decode.py';
@@ -1123,6 +1125,20 @@ function sig_write_state(st) {
 	fs.rename(tmp, SIG_STATUS);
 }
 
+// Advisory only. The capture, neighbor and sweep workers acquire their own locks.
+function worker_locked(path) {
+	let fd = fs.open(path, 'r');
+	if (!fd) return false;
+	let busy = !fd.lock('sn');
+	fd.close();
+	return busy;
+}
+
+function sweep_running() {
+	let pid = int(fs.readfile('/tmp/u60-nbr-sweep.pid') || '0', 10);
+	return pid > 1 && index(fs.readfile(`/proc/${pid}/cmdline`) || '', 'u60-nbr-sweep.sh') >= 0;
+}
+
 function sig_process_running(pid) {
 	pid = int(pid || 0, 10);
 	if (pid <= 1) return false;
@@ -1268,6 +1284,10 @@ if (cmd == 'signaling') {
 		st.ok = true;
 		print(sprintf('%J\n', st));
 	} else if (action == 'start') {
+		if (sweep_running() && worker_locked(SIG_LOCK)) {
+			print('{"ok":false,"error":"neighbor_sweep_active"}\n');
+			exit(1);
+		}
 		let st = sig_state();
 		if (st.running) {
 			st.already_running = true;
@@ -1277,6 +1297,13 @@ if (cmd == 'signaling') {
 		let duration_raw = '' + (ARGV[2] ?? '60');
 		let limit_raw = '' + (ARGV[3] ?? '2000');
 		let mode_raw = lc(trim('' + (ARGV[4] ?? 'all')));
+		let profile = lc(trim('' + (ARGV[5] ?? 'eco')));
+		let idle = '' + (ARGV[6] ?? '');
+		if (!(profile in ['eco', 'balanced', 'performance']) ||
+		    (idle != '' && (!match(idle, /^[0-9]{1,4}$/) || int(idle, 10) > 5000))) {
+			print('{"ok":false,"error":"invalid_poll_parameters"}\n');
+			exit(1);
+		}
 		if (!match(duration_raw, /^[0-9]+$/) || !match(limit_raw, /^[0-9]+$/)) {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
 			exit(1);
@@ -1292,7 +1319,7 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		sig_worker_start();
-		spawn_detached(`U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		spawn_detached(`U60_SIGNALING_DIAG_AUX=1 U60_SIGNALING_MODE=${mode_raw} U60_SIGNALING_PROFILE=${sq(profile)} U60_SIGNALING_IDLE_US=${sq(idle)} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
 		for (let i = 0; i < 80; i++) {
 			sleep(100);
@@ -1347,8 +1374,10 @@ if (cmd == 'signaling') {
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
 					length: int(r.length || 0, 10),
 					truncated: r.truncated, declared_payload_len: r.declared_payload_len,
+					incomplete_segments: r.incomplete_segments, seg_mask: r.seg_mask, missing_mask: r.missing_mask,
 					source: r.source, nas_encrypted: r.nas_encrypted, nas_decrypted: r.nas_decrypted,
-					diag_observed: r.diag_observed, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
+					diag_observed: r.diag_observed, dropped_in_zlog: r.dropped_in_zlog,
+					diag_matched: r.diag_matched, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
 		}
@@ -1389,7 +1418,7 @@ if (cmd == 'signaling') {
 				ok: true, record: rec,
 				detail: {
 					decoded: false, reason: rec.diag_observed ? 'diag_metadata_only' : 'decoder_unavailable',
-					message: rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用。' : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
+					message: rec.diag_observed ? (rec.dropped_in_zlog ? 'DIAG 观测到该信令，但 ZLOG 单槽在轮询前已被覆盖（载荷不可用）。' : '仅采集到 DIAG 日志头，消息载荷不可用。') : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
 				}
 			}));
 			exit(0);
@@ -1492,8 +1521,12 @@ if (cmd == 'signaling') {
 		print('{"ok":true,"streaming":false}\n');
 		exit(0);
 	}
-	fs.writefile(NBR_ACTIVE, '' + time());
 	let running = length(sh('pgrep -f "[u]60-qmi-diag stream-neighbors"')) > 0;
+	if (!running && worker_locked(DIAG_LOCK)) {
+		print('{"ok":true,"busy":true,"reason":"signaling_diag_active","streaming":false,"sweep_blocked":true,"cells":[]}\n');
+		exit(0);
+	}
+	fs.writefile(NBR_ACTIVE, '' + time());
 	if (!running) {
 		spawn_detached(`${QMI_DIAG} stream-neighbors ${NBR_JSON} ${NBR_ACTIVE} 45`, '/tmp/u60-nbr.log');
 		// Wait up to 1.2s on cold start so the very first call already returns live QSH cells!
@@ -1506,18 +1539,22 @@ if (cmd == 'signaling') {
 			}
 		}
 	}
-	let out = fs.readfile(NBR_JSON);
-	print((out && length(out) > 10) ? out : '{"ok":true,"streaming":true,"cells":[]}\n');
+	let out = safe_json_obj(fs.readfile(NBR_JSON));
+	if (!out.ok) out = { ok: true, streaming: false, cells: [] };
+	out.sweep_blocked = worker_locked(SIG_LOCK) && !sweep_running();
+	print(sprintf('%J\n', out));
 } else if (cmd == 'neighbors-sweep') {
-	fs.writefile(NBR_ACTIVE, '' + time());
-	let running = length(sh('pgrep -f "[u]60-qmi-diag stream-neighbors"')) > 0;
-	if (!running) {
-		spawn_detached(`${QMI_DIAG} stream-neighbors ${NBR_JSON} ${NBR_ACTIVE} 45`, '/tmp/u60-nbr.log');
+	if (worker_locked(SIG_LOCK) && !sweep_running()) {
+		print('{"ok":false,"busy":true,"error":"signaling_active"}\n');
+		exit(0);
 	}
-	let sweeping = length(sh('pgrep -f "[u]60-nbr-sweep.sh"')) > 0;
-	if (!sweeping) {
-		fs.writefile('/tmp/u60-nbr-sweep', '正在执行全频段扫描（约 12 秒）...\n');
+	if (!sweep_running()) {
 		spawn_detached('/usr/libexec/u60-nbr-sweep.sh', '/tmp/u60-nbr-sweep.log');
+		for (let i = 0; i < 10 && !sweep_running(); i++) sleep(50);
+		if (!sweep_running()) {
+			print('{"ok":false,"error":"sweep_start_failed"}\n');
+			exit(0);
+		}
 	}
 	print('{"ok":true,"sweeping":true}\n');
 } else if (cmd == 'set-sim') {

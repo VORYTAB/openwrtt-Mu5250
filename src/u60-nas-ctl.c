@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef AF_QIPCRTR
@@ -1618,6 +1619,17 @@ static int run_at_command(const char *cmd) {
     return 0;
 }
 
+/* Best-effort hint before radio registration. Never create, truncate or
+ * acquire the collector's lock, and never block a modem operation on it. */
+static void hint_signaling_prewarm(void) {
+    int fd = open("/tmp/u60-signaling.lock", O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1)
+        (void)futimens(fd, NULL);
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         printf("{\"ok\":false,\"error\":\"missing subcommand\"}\n");
@@ -1626,6 +1638,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "uim-read-ef") == 0)
         return argc == 4 ? read_uim_ef(argv[2], argv[3]) : 1;
     if (strcmp(argv[1], "at") == 0 && argc >= 3) {
+        if (!g_ascii_strcasecmp(argv[2], "AT+CFUN=1")) hint_signaling_prewarm();
         return run_at_command(argv[2]);
     }
     if (strcmp(argv[1], "plmn-name") == 0 || strcmp(argv[1], "op-name") == 0) {
@@ -1636,6 +1649,10 @@ int main(int argc, char **argv) {
     if (strncmp(argv[1], "sms-", 4) == 0) {
         return run_wms_command(argc, argv);
     }
+    if (!strcmp(argv[1], "reset-all") || (argc >= 3 &&
+        (!strcmp(argv[1], "set-mode") || !strcmp(argv[1], "set-mode-mask") ||
+         !strcmp(argv[1], "set-plmn") || !strcmp(argv[1], "set-bands"))))
+        hint_signaling_prewarm();
     NasCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.argc = argc;

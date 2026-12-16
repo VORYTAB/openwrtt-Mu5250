@@ -20,22 +20,41 @@ for _fd in 3 4 5 6 7 8 9; do
 	eval "exec ${_fd}>&-" 2>/dev/null || :
 done
 
-if [ -f "$SWEEP_PID" ]; then
-	old_pid="$(cat "$SWEEP_PID" 2>/dev/null)"
-	if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-		exit 0
-	fi
-fi
+# Serialize with stream-signaling from before the first probe through restore.
+# Do not truncate the lock file or pass this descriptor to the neighbor daemon.
+umask 077
+exec 9>>/tmp/u60-signaling.lock || exit 1
+flock -n 9 || exit 1
+trap 'rm -f "$SWEEP_FLAG" "$SWEEP_PID"' EXIT
+trap 'exit 1' INT TERM
 
 echo "$$" > "$SWEEP_PID"
 printf '%s\n' "正在初始化全频段扫描..." > "$SWEEP_FLAG"
 date +%s > "$NBR_ACTIVE"
+
+# Never use a cached streaming=true from a dead worker as permission to retune.
+neighbor_ready() {
+	pid="$(jsonfilter -i "$NBR_JSON" -e '@.pid' 2>/dev/null)"
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	pgrep -f '[u]60-qmi-diag stream-neighbors' | grep -qx "$pid" &&
+		[ "$(jsonfilter -i "$NBR_JSON" -e '@.streaming' 2>/dev/null)" = true ]
+}
+if ! pgrep -f '[u]60-qmi-diag stream-neighbors' >/dev/null 2>&1; then
+	$QMI_DIAG stream-neighbors "$NBR_JSON" "$NBR_ACTIVE" 35 9>&- </dev/null >/tmp/u60-nbr.log 2>&1 &
+fi
+attempt=0
+until neighbor_ready; do
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 5 ] || { echo 'neighbor stream unavailable' >&2; exit 1; }
+	sleep 1
+done
 
 # 1. Snapshot exact live QMI NAS mode & band preferences BEFORE touching anything
 PREF="$(qmicli -d qrtr://3 --nas-get-system-selection-preference 2>/dev/null)"
 
 ORIG_MODE="5g_4g"
 mp_line="$(printf '%s\n' "$PREF" | grep "Mode preference:" | head -n 1)"
+[ -n "$mp_line" ] || { echo 'cannot snapshot network mode' >&2; exit 1; }
 case "$mp_line" in
 	*5gnr*)
 		case "$mp_line" in
@@ -86,6 +105,7 @@ print('LTE_EARFCN=' + int(lk.lte_earfcn || 0) + '\n');
 RESTORED=0
 restore_all() {
 	[ "$RESTORED" = "1" ] && return
+	trap '' INT TERM
 	RESTORED=1
 	printf '%s\n' "正在恢复原网络制式与频段配置..." > "$SWEEP_FLAG"
 	date +%s > "$NBR_ACTIVE"
@@ -99,14 +119,14 @@ restore_all() {
 		sleep 1
 		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 || :
 		sleep 2
-		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1 || :
+		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart 9>&- >/dev/null 2>&1 || :
 	elif [ "${LTE_LOCKED:-0}" = "1" ] && [ "${LTE_EARFCN:-0}" -gt 0 ]; then
 		$QMI_DIAG lock-lte "$LTE_PCI" "$LTE_EARFCN" >/dev/null 2>&1 || :
 		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' >/dev/null 2>&1 || :
 		sleep 1
 		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 || :
 		sleep 2
-		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1 || :
+		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart 9>&- >/dev/null 2>&1 || :
 	fi
 
 	hold_until=$(( $(date +%s) + 600 ))
@@ -116,13 +136,8 @@ restore_all() {
 	echo 1 > /tmp/.u60-force-slow
 }
 
-trap restore_all EXIT INT TERM
-
-# Ensure stream-neighbors daemon is running before switching bands
-if ! pgrep -f "[u]60-qmi-diag stream-neighbors" >/dev/null 2>&1; then
-	(trap '' HUP PIPE; $QMI_DIAG stream-neighbors "$NBR_JSON" "$NBR_ACTIVE" 35 </dev/null >/tmp/u60-nbr.log 2>&1) &
-	sleep 1
-fi
+neighbor_ready || exit 1
+trap restore_all EXIT
 
 # Temporarily release hard PCI cell lock if active so RF synthesizer can tune to other bands
 if [ "${NR_LOCKED:-0}" = "1" ]; then

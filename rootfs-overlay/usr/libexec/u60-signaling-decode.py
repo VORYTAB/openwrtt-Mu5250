@@ -398,7 +398,7 @@ def _nas_marker_from_bytes(rat, payload):
 
 def nas_context_marker(record, cached_name=None):
     rat = record.get("rat")
-    if rat not in ("NR", "LTE") or record.get("diag_observed") or record.get("truncated"):
+    if rat not in ("NR", "LTE") or record.get("diag_observed") or record.get("truncated") or record.get("incomplete_segments"):
         return None
     if record.get("layer") == "RRC":
         # A previous UL-DCCH may already contain the response. Treat it as
@@ -434,12 +434,21 @@ def nas_context_marker(record, cached_name=None):
 
 
 def diag_metadata_detail(record):
-    return {
+    dropped = bool(record.get("dropped_in_zlog"))
+    msg = (
+        "DIAG 观测到该信令，但 ZLOG 单槽在轮询前已被覆盖（具体载荷与类型不可用）。"
+        if dropped
+        else "仅采集到 DIAG 日志头。消息载荷和具体类型不可用。"
+    )
+    detail = {
         "decoded": False,
         "reason": "diag_metadata_only",
         "name": record.get("name") or "DIAG 观测（内容未知）",
-        "message": "仅采集到 DIAG 日志头。消息载荷和具体类型不可用。",
+        "message": msg,
     }
+    if dropped:
+        detail["dropped_in_zlog"] = True
+    return detail
 
 
 def rrc_nas_security_types(value, in_nas=False, rat="NR"):
@@ -653,6 +662,17 @@ def _decode_partial_nr_ue_cap(payload, declared_payload_len=None):
 
 
 def decode_rrc(record):
+    if record.get("incomplete_segments"):
+        missing = int(record.get("missing_mask") or 0)
+        return {
+            "decoded": False,
+            "reason": "incomplete_segments",
+            "name": "RRC OTA (incomplete segments)",
+            "incomplete_segments": True,
+            "seg_mask": record.get("seg_mask"),
+            "missing_mask": missing,
+            "message": "分段 RRC 信令缺少分片（missing_mask=0x%x），已阻止畸形拼接。" % missing,
+        }
     if record.get("truncated"):
         result = {"decoded": False, "reason": "truncated_rrc", "name": "RRC OTA (truncated)",
                   "message": "基带日志只返回了部分 RRC 载荷。"}
@@ -2001,6 +2021,10 @@ def _format_pcapng_comment(record, detail):
     if det.get('cause_code') is not None:
         ctext = det.get('cause_text') or ''
         parts.append(('cause=#%s %s' % (det['cause_code'], ctext)).strip())
+    if record.get('incomplete_segments'):
+        parts.append('缺片 mask=0x%x' % int(record.get('missing_mask') or 0))
+    if record.get('dropped_in_zlog'):
+        parts.append('ZLOG覆写漏采 diag_seq=%s' % record.get('diag_seq'))
     if record.get('truncated') and record.get('declared_payload_len'):
         plen = len(record.get('payload_hex') or '') // 2
         parts.append('截断 %d/%s B' % (plen, record['declared_payload_len']))
