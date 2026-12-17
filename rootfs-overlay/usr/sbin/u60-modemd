@@ -1361,10 +1361,14 @@ let prev_sms_time = '';
 
 function push_cfg_channels(c) {
 	let chs = [];
-	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
+	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled && !c.email_enabled));
 	if (bark_en && length(trim('' + (c.device_key || ''))) > 0) push(chs, 'bark');
 	if (c.wecom_enabled && length(trim('' + (c.wecom_webhook || ''))) > 0) push(chs, 'wecom');
 	if (c.tg_enabled && length(trim('' + (c.tg_bot_token || ''))) > 0 && length(trim('' + (c.tg_chat_id || ''))) > 0) push(chs, 'tg');
+	if (c.email_enabled && length(trim('' + (c.email_smtp_host || ''))) > 0 && length(trim('' + (c.email_to || ''))) > 0 &&
+	    (length(trim('' + (c.email_user || ''))) > 0 || length(trim('' + (c.email_from || ''))) > 0) &&
+	    (c.email_security == 'none' || length(trim('' + (c.email_pass || ''))) > 0))
+		push(chs, 'email');
 	if (c.webhook_enabled && length(trim('' + (c.webhook_url || ''))) > 0) push(chs, 'webhook');
 	return chs;
 }
@@ -1379,6 +1383,7 @@ function format_push_channels(chs) {
 		if (chs[0] == 'bark') return 'Bark';
 		if (chs[0] == 'wecom') return '企业微信';
 		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'email') return '邮件';
 		if (chs[0] == 'webhook') return 'Webhook';
 	}
 	let sn = [];
@@ -1386,6 +1391,7 @@ function format_push_channels(chs) {
 		if (x == 'bark') push(sn, 'Bark');
 		else if (x == 'wecom') push(sn, '企微');
 		else if (x == 'tg') push(sn, 'TG');
+		else if (x == 'email') push(sn, '邮件');
 		else if (x == 'webhook') push(sn, 'Webhook');
 	}
 	return join('+', sn);
@@ -2727,6 +2733,117 @@ let g_cached_bat_soh = 100;
 let g_cached_bat_cycles = -1;
 let g_last_bat_meta_s = 0;
 let g_live_wan_bps = 0;
+let g_ipa_hw_rx = 0;
+let g_ipa_hw_tx = 0;
+let g_ipa_hw_rx_pkts = 0;
+let g_ipa_hw_tx_pkts = 0;
+let g_last_ipa_hw_s = 0;
+let g_cached_ipacm_pid = 0;
+let g_last_ipacm_scan_s = 0;
+
+function check_ipacm_running(mono_s) {
+	for (let pf in [ '/var/run/data/ipa/u60-ipacm.pid', '/var/run/data/ipa/ipacm.pid' ]) {
+		let pid_txt = read_first(pf, '');
+		if (pid_txt != '' && match(pid_txt, /^[0-9]+$/)) {
+			let cmd = fs.readfile(`/proc/${pid_txt}/cmdline`) || '';
+			if (index(cmd, 'ipacm') >= 0) {
+				g_cached_ipacm_pid = int(pid_txt);
+				return true;
+			}
+		}
+	}
+	if (g_cached_ipacm_pid > 0 && fs.access(`/proc/${g_cached_ipacm_pid}/cmdline`)) {
+		let cmd = fs.readfile(`/proc/${g_cached_ipacm_pid}/cmdline`) || '';
+		if (index(cmd, 'ipacm') >= 0)
+			return true;
+	}
+	g_cached_ipacm_pid = 0;
+	if (g_last_ipacm_scan_s == 0 || (mono_s - g_last_ipacm_scan_s) >= 8 || mono_s < g_last_ipacm_scan_s) {
+		g_last_ipacm_scan_s = mono_s;
+		let pout = trim(sh("pidof ipacm 2>/dev/null || pgrep -f '/usr/bin/ipacm' 2>/dev/null"));
+		let tok = split(pout, /\s+/)[0] || '';
+		if (tok != '' && match(tok, /^[0-9]+$/)) {
+			g_cached_ipacm_pid = int(tok);
+			return true;
+		}
+	}
+	return false;
+}
+
+function read_ipa_tether_hwstats() {
+	let raw = fs.readfile('/sys/kernel/debug/ipa/hw_stats/tethering');
+	if (!raw)
+		return null;
+	let rx_b = 0, tx_b = 0, rx_p = 0, tx_p = 0;
+	let dir = 0; // 1 = DL (Q6 -> LAN), 2 = UL (LAN -> Q6)
+	for (let ln in split(raw, '\n')) {
+		let pos = index(ln, '->');
+		if (pos > 0) {
+			let prod = substr(ln, 0, pos);
+			let cons = substr(ln, pos + 2);
+			let p_q6 = (substr(prod, 0, 14) == 'IPA_CLIENT_Q6_');
+			let c_q6 = (substr(cons, 0, 14) == 'IPA_CLIENT_Q6_');
+			dir = (p_q6 && !c_q6) ? 1 : ((!p_q6 && c_q6) ? 2 : 0);
+			continue;
+		}
+		if (dir == 0)
+			continue;
+		let m;
+		if ((m = match(ln, /^num_ipv[46]_bytes=([0-9]+)/))) {
+			if (dir == 1) rx_b += +m[1];
+			else tx_b += +m[1];
+		} else if ((m = match(ln, /^num_ipv[46]_pkts=([0-9]+)/))) {
+			if (dir == 1) rx_p += +m[1];
+			else tx_p += +m[1];
+		}
+	}
+	return { rx_b, tx_b, rx_p, tx_p };
+}
+
+function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
+	let dev_st = fs.stat('/dev/ipa');
+	let nat_st = fs.stat('/dev/ipaNatTable');
+	let supported = !!(dev_st && dev_st.type == 'char' && nat_st && nat_st.type == 'char' &&
+	                   fs.access('/proc/1/root/usr/bin/ipacm'));
+	let enabled = !fs.access('/data/openwrt-custom/state/ipa-accel.disabled');
+	let wcfg = read_first('/dev/.u60-wlan-gipaconfig', '');
+	if (wcfg == '') {
+		let ini_raw = fs.readfile('/data/openwrt-custom/state/WCNSS_qcom_cfg.ini') || '';
+		let im = match(ini_raw, /(?:^|\n)gIPAConfig=([^\r\n]+)/);
+		wcfg = im ? trim(im[1]) : '0';
+	}
+	let wdi3_active = !!(fs.access('/sys/module/wlan') && wcfg != '' && wcfg != '0' && wcfg != '0x0');
+	let ipacm_running = (supported && enabled) ? check_ipacm_running(mono_s) : false;
+	let active = !!(supported && ipacm_running && wdi3_active);
+
+	if (active) {
+		let iv = ui_active ? 2 : 30;
+		if (g_last_ipa_hw_s == 0 || (mono_s - g_last_ipa_hw_s) >= iv || mono_s < g_last_ipa_hw_s) {
+			g_last_ipa_hw_s = mono_s;
+			let st = read_ipa_tether_hwstats();
+			if (st) {
+				if (st.rx_b >= g_ipa_hw_rx) g_ipa_hw_rx = st.rx_b;
+				if (st.tx_b >= g_ipa_hw_tx) g_ipa_hw_tx = st.tx_b;
+				if (st.rx_p >= g_ipa_hw_rx_pkts) g_ipa_hw_rx_pkts = st.rx_p;
+				if (st.tx_p >= g_ipa_hw_tx_pkts) g_ipa_hw_tx_pkts = st.tx_p;
+			}
+		}
+	}
+
+	return {
+		supported,
+		enabled,
+		active,
+		ipacm_running,
+		ipacm_pid: g_cached_ipacm_pid,
+		wdi3_active,
+		wdi3_config: wcfg,
+		hw_rx_bytes: g_ipa_hw_rx,
+		hw_tx_bytes: g_ipa_hw_tx,
+		hw_rx_pkts: g_ipa_hw_rx_pkts,
+		hw_tx_pkts: g_ipa_hw_tx_pkts
+	};
+}
 
 function build_full_state(ui_active) {
 	if (ui_active == null) ui_active = true;
@@ -2734,11 +2851,14 @@ function build_full_state(ui_active) {
 	let mono_s = int(t_ms / 1000);
 	let now_s = time();
 
-	// WAN interface stats & live bps
+	// WAN interface stats & live bps (software RMNET + IPAv5.5 WDI3 hardware offload bytes)
 	let env5g = read_live_5g_env();
 	let wan_if = (env5g.iface == 'rmnet_eth0') ? 'rmnet_eth0' : 'rmnet_data0';
-	let rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, 0);
-	let tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, 0);
+	let ipa_st = poll_ipa_accel_state(wan_if, ui_active, mono_s);
+	let sw_rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, 0);
+	let sw_tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, 0);
+	let rx_b = sw_rx_b + ipa_st.hw_rx_bytes;
+	let tx_b = sw_tx_b + ipa_st.hw_tx_bytes;
 	let rx_bps = 0, tx_bps = 0;
 	if (prev_rx != null && t_ms > prev_net_ms && rx_b >= prev_rx && tx_b >= prev_tx) {
 		let dt_s = (t_ms - prev_net_ms) / 1000.0;
@@ -3321,6 +3441,7 @@ function build_full_state(ui_active) {
 		airplane_mode: air_mode,
 		oc_running,
 		oc_mode,
+		ipa_accel_active: ipa_st.active,
 		mem_avail_mb: mem_avl,
 		cpu_pct,
 		sms_unread,
@@ -3453,6 +3574,7 @@ function build_full_state(ui_active) {
 			mem_avail_mb: mem_avl,
 			cpu_pct,
 			boot_mode: bmode,
+			ipa_accel: ipa_st,
 			screen: {
 				brightness: scr_br,
 				timeout_sec: scr_to,

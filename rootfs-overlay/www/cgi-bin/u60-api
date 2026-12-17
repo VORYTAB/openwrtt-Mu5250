@@ -252,7 +252,7 @@ const READ_ONLY_ACTIONS = {
 	wifi_status: 1, wifi_qr: 1, wifi_scan: 1, oc_proxies: 1,
 	theme_list: 1, traffic_get: 1, speedtest_get: 1, ip_check: 1,
 	voice_status: 1, voicemail_wav: 1, plmn_scan_status: 1, apn_get: 1,
-	sig_status: 1, sig_list: 1, sig_detail: 1, sig_export: 1
+	sig_status: 1, sig_list: 1, sig_detail: 1, sig_export: 1, ipa_accel_status: 1
 };
 
 if (!READ_ONLY_ACTIONS[action] || (action == 'neighbors' && body.stop)) {
@@ -280,7 +280,8 @@ if (action == 'status') {
 	respond(200, sh_json('/usr/bin/u60-ctl signaling warm'));
 } else if (action == 'sig_start') {
 	let mode = lc(trim('' + (body.mode ?? q.mode ?? 'all')));
-	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'lte'])) mode = 'all';
+	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'nr_nas', 'nr_rrc', 'lte']))
+		respond(400, { ok: false, error: 'invalid_capture_mode' });
 	let profile = lc(trim('' + (body.profile ?? q.profile ?? 'eco')));
 	let idle = '' + (body.idle_us ?? q.idle_us ?? '');
 	if (!(profile in ['eco', 'balanced', 'performance']) ||
@@ -535,6 +536,11 @@ if (action == 'status') {
 	}
 	f.close();
 	exit(0);
+} else if (action == 'ipa_accel_status') {
+	respond(200, sh_json('/usr/bin/u60-ctl ipa-accel status'));
+} else if (action == 'ipa_accel_set') {
+	let en = (body.enabled == true || body.enabled == 1 || body.enabled == '1' || body.enabled == 'true');
+	respond(200, sh_json(`/usr/bin/u60-ctl ipa-accel ${en ? 'enable' : 'disable'}`));
 } else if (action == 'reboot') {
 	system('(/sbin/reboot -d 2) >/dev/null 2>&1 &');
 	respond(200, { ok: true, rebooting: true });

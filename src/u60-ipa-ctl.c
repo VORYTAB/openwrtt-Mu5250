@@ -12,6 +12,8 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <linux/ethtool.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -557,10 +559,12 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     (void)cmd_offload(fd);
 
     /*
-     * 2. Native RTNetlink rmnet VND creation + QMAPv5 UL aggregation (0x80000071, 8KB/20pkts/3ms/page-recycle)
-     *    Eliminates Stock /usr/bin/rmnetcli + librmnetctl.so dependency completely.
+     * 2. Native RTNetlink rmnet VND creation + QMAPv5 UL aggregation (0x80000071).
+     *    Keep link DOWN (set_up=false) until AFTER RMNET_IOCTL_ADD_MUX_CHANNEL registers the VND
+     *    in ipa-wan, so an early S19 ipacm daemon never sees RTM_NEWLINK(IFF_UP) before IPA knows
+     *    about rmnet_data0.
      */
-    int nl_rc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
+    int nl_rc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, false);
     if (nl_rc < 0 && nl_rc != -EEXIST && nl_rc != -EBUSY) {
         fprintf(stderr, "ensure_rmnet_vnd_rtnl(%s -> %s): %s\n", ifname, vchan, strerror(-nl_rc));
     }
@@ -664,8 +668,9 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     ext.u.data = 1;
     (void)do_ext_ioctl(fd, ifname, &ext);
 
-    /* Apply netdev features onto newly created rmnet_data0 as well */
+    /* Apply netdev features onto newly created rmnet_data0 and bring link UP after IPA mux registration */
     (void)cmd_offload(fd);
+    (void)ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
 
     printf("ipa_init_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
     return cmd_query(fd, ifname);
@@ -680,7 +685,7 @@ out_sleep:
 
 static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vchan)
 {
-    int nrc = ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", true);
+    int nrc = ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", false);
     if (nrc < 0 && nrc != -EEXIST && nrc != -EBUSY) {
         fprintf(stderr, "ensure_rmnet_vnd_rtnl_kind(%s -> %s rmnet_eth): %s\n",
                 ifname, vchan, strerror(-nrc));
@@ -700,6 +705,7 @@ static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vcha
     static const char *const eth_dis[] = { "rx-udp-gro-forwarding", "rx-gro-list", NULL };
     if (if_nametoindex(vchan) != 0)
         (void)set_netdev_features(fd, vchan, eth_en, eth_dis);
+    (void)ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", true);
 
     printf("ipa_eth_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
     return 0;
@@ -739,11 +745,138 @@ static int cmd_country(int fd, const char *ifname, const char *cc)
     return 0;
 }
 
+/* Qualcomm SDX75 /dev/wwan_ioctl ABI (from uapi/linux/rmnet_ipa_fd_ioctl.h) */
+#define U60_WAN_IOC_MAGIC                   0x69
+#define U60_WAN_IOCTL_POLL_TETHERING_STATS  3
+
+struct u60_wan_ioctl_poll_tethering_stats {
+    uint64_t polling_interval_secs;
+    uint8_t  reset_stats;
+};
+
+#define U60_WAN_IOC_POLL_TETHERING_STATS \
+    _IOWR(U60_WAN_IOC_MAGIC, U60_WAN_IOCTL_POLL_TETHERING_STATS, \
+          struct u60_wan_ioctl_poll_tethering_stats *)
+
+static int cmd_hwstats_poll(uint64_t interval_secs)
+{
+    int wfd = open("/dev/wwan_ioctl", O_RDWR | O_CLOEXEC);
+    if (wfd < 0)
+        return 0; /* Non-IPA / mainline kernel: succeed quietly */
+
+    struct u60_wan_ioctl_poll_tethering_stats req;
+    memset(&req, 0, sizeof(req));
+    req.polling_interval_secs = interval_secs;
+    req.reset_stats = 0;
+    (void)ioctl(wfd, U60_WAN_IOC_POLL_TETHERING_STATS, &req);
+    close(wfd);
+    return 0;
+}
+
+static int parse_debugfs_tether_hwstats(const char *path,
+                                        uint64_t *rx_bytes, uint64_t *tx_bytes,
+                                        uint64_t *rx_pkts, uint64_t *tx_pkts)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp)
+        return 0;
+
+    char line[256];
+    int dir = 0; /* 1 = DL (Q6 -> LAN), 2 = UL (LAN -> Q6) */
+    while (fgets(line, sizeof(line), fp)) {
+        char *arrow = strstr(line, "->");
+        if (arrow) {
+            *arrow = '\0';
+            const char *prod = line;
+            const char *cons = arrow + 2;
+            bool prod_q6 = (strncmp(prod, "IPA_CLIENT_Q6_", 14) == 0);
+            bool cons_q6 = (strncmp(cons, "IPA_CLIENT_Q6_", 14) == 0);
+            if (prod_q6 && !cons_q6)
+                dir = 1;
+            else if (!prod_q6 && cons_q6)
+                dir = 2;
+            else
+                dir = 0;
+            continue;
+        }
+        if (dir == 0)
+            continue;
+
+        unsigned long long v = 0;
+        if (sscanf(line, "num_ipv4_bytes=%llu", &v) == 1 ||
+            sscanf(line, "num_ipv6_bytes=%llu", &v) == 1) {
+            if (dir == 1)
+                *rx_bytes += (uint64_t)v;
+            else
+                *tx_bytes += (uint64_t)v;
+        } else if (sscanf(line, "num_ipv4_pkts=%llu", &v) == 1 ||
+                   sscanf(line, "num_ipv6_pkts=%llu", &v) == 1) {
+            if (dir == 1)
+                *rx_pkts += (uint64_t)v;
+            else
+                *tx_pkts += (uint64_t)v;
+        }
+    }
+
+    fclose(fp);
+    return 1;
+}
+
+static int cmd_hwstats(const char *upstream_if)
+{
+    if (!upstream_if || !*upstream_if)
+        upstream_if = "rmnet_data0";
+
+    uint64_t hw_rx = 0, hw_tx = 0, hw_rx_pkts = 0, hw_tx_pkts = 0;
+    int stats_ok = 0;
+
+    /* Primary zero-wake, zero-dmesg hardware byte & packet counters straight from IPAv5.5 SRAM */
+    const char *dbg_path = getenv("U60_IPA_TETHER_STATS_PATH");
+    if (!dbg_path || !*dbg_path)
+        dbg_path = "/sys/kernel/debug/ipa/hw_stats/tethering";
+    stats_ok = parse_debugfs_tether_hwstats(dbg_path, &hw_rx, &hw_tx, &hw_rx_pkts, &hw_tx_pkts);
+
+    /* Fallback / cross-check ipacm's /tmp/tether_stats if higher */
+    const char *tmp_path = getenv("U60_IPA_TMP_TETHER_STATS_PATH");
+    if (!tmp_path || !*tmp_path)
+        tmp_path = "/tmp/tether_stats";
+    FILE *tf = fopen(tmp_path, "r");
+    if (tf) {
+        char line[256], dev[32], wan[32];
+        unsigned long long tp = 0, tb = 0, rp = 0, rb = 0;
+        uint64_t sum_rx = 0, sum_tx = 0, sum_rp = 0, sum_tp = 0;
+        while (fgets(line, sizeof(line), tf)) {
+            if (sscanf(line, "%31s %31s %llu %llu %llu %llu", dev, wan, &tp, &tb, &rp, &rb) == 6) {
+                if (strcmp(wan, upstream_if) == 0) {
+                    sum_tx += (uint64_t)tb;
+                    sum_rx += (uint64_t)rb;
+                    sum_tp += (uint64_t)tp;
+                    sum_rp += (uint64_t)rp;
+                }
+            }
+        }
+        fclose(tf);
+        if (sum_rx > hw_rx)
+            hw_rx = sum_rx;
+        if (sum_tx > hw_tx)
+            hw_tx = sum_tx;
+        if (sum_rp > hw_rx_pkts)
+            hw_rx_pkts = sum_rp;
+        if (sum_tp > hw_tx_pkts)
+            hw_tx_pkts = sum_tp;
+        stats_ok = 1;
+    }
+
+    printf("upstream=%s\nioctl_ok=%d\nhw_rx_bytes=%" PRIu64 "\nhw_tx_bytes=%" PRIu64 "\nhw_rx_pkts=%" PRIu64 "\nhw_tx_pkts=%" PRIu64 "\n",
+           upstream_if, stats_ok, hw_rx, hw_tx, hw_rx_pkts, hw_tx_pkts);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n  %s country <ifname> <CC>\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n  %s country <ifname> <CC>\n  %s hwstats [upstream_ifname]\n  %s hwstats-poll <interval_sec>\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -779,6 +912,12 @@ int main(int argc, char **argv)
         const char *cc = (argc >= 4) ? argv[3] : ((argc >= 3) ? argv[2] : "");
         const char *wif = (argc >= 4) ? argv[2] : "wlan0";
         rc = cmd_country(fd, wif, cc);
+    } else if (strcmp(sub, "hwstats") == 0) {
+        const char *up_if = (argc >= 3) ? argv[2] : "rmnet_data0";
+        rc = cmd_hwstats(up_if);
+    } else if (strcmp(sub, "hwstats-poll") == 0) {
+        uint64_t iv = (argc >= 3) ? (uint64_t)strtoull(argv[2], NULL, 0) : 0;
+        rc = cmd_hwstats_poll(iv);
     } else {
         fprintf(stderr, "Unknown subcommand: %s\n", sub);
         rc = 2;

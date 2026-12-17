@@ -706,8 +706,131 @@ static void test_profile_and_prewarm(void) {
     fclose(f);
 }
 
+static void test_poll_plan(void) {
+    SigQuery q[7];
+    SigPollPlan p = sig_poll_plan(true, true, true, true);
+    SigPollPlan control = p;
+    control.sequential = true;
+    assert(sig_poll_queries(&control, q, 0, true, false) == 7);
+    assert(sig_poll_queries(&control, q, 100, false, true) == 3);
+    assert(q[0].type == 0 && q[1].type == 1 && q[2].type == 2);
+    assert(sig_poll_queries(&control, q, 110, false, false) == 2 && q[1].type == 1);
+    assert(sig_poll_queries(&p, q, 0, true, false) == 7);
+    for (size_t i = 0; i < 7; i += 2) assert(q[i].type == 0 && q[i].id == 0xB80B);
+    assert(q[1].type == 1 && q[3].type == 2 && q[5].type == 5);
+    assert(sig_poll_queries(&p, q, 100, false, true) == 5);
+    assert(!q[0].type && q[1].type == 1 && !q[2].type && q[3].type == 2 && !q[4].type);
+    assert(sig_poll_queries(&p, q, 101, false, false) == 1);
+    for (size_t i = 1; i <= 3; i++) {
+        assert(sig_poll_queries(&p, q, 100 + 10*i, false, false) == 3);
+        assert(!q[0].type && q[1].type == (i == 3 ? 5 : i) && !q[2].type);
+    }
+    p = sig_poll_plan(true, false, false, true);
+    assert(sig_poll_queries(&p, q, 100, false, true) == 1 && q[0].id == 0xB821);
+    p = sig_poll_plan(false, true, true, false);
+    assert(sig_poll_queries(&p, q, 100, false, true) == 3 && q[1].type == 5);
+    SigDiagAuxCtx *aux = calloc(1, sizeof(*aux));
+    assert(aux);
+    aux->filter_mode = aux->want_nr = aux->want_nas = true;
+    for (size_t k = 0; k < SIG_METRIC_IDS; k++) {
+        uint16_t id = sig_metric_ids[k];
+        assert(sig_diag_aux_id_valid(aux, id) == ((id >> 8) == 0xb8 && id != 0xb821));
+    }
+    aux->want_nas = false; aux->want_rrc = true;
+    for (size_t k = 0; k < SIG_METRIC_IDS; k++)
+        assert(sig_diag_aux_id_valid(aux, sig_metric_ids[k]) == (sig_metric_ids[k] == 0xb821));
+    free(aux);
+}
+
+static void test_ordered_match(void) {
+    SigMatcher *m = calloc(1, sizeof(*m));
+    SigDiagAuxCtx *a = calloc(1, sizeof(*a));
+    assert(m && a && pthread_mutex_init(&a->lock, NULL) == 0);
+    SigCapture cap = { .diag_enabled = true, .max_records = 30, .id = "ordered" };
+    SigConsumerCtx c = { .cap = &cap, .aux_ctx = a, .out = tmpfile() };
+    assert(c.out);
+    const char *reason = "completed";
+    uint64_t t = monotonic_ms() + 1000;
+    SigRawSlot z[3] = {
+        { .log_id = 0xB821, .len = 40, .recv_mono_ms = t },
+        { .log_id = 0xB80A, .len = 40, .recv_mono_ms = t + 10 },
+        { .log_id = 0xB821, .len = 40, .recv_mono_ms = t + 100 }
+    };
+    /* A greedy 200 ms preference consumes the later record first and
+     * strands the second observation. The unrelated NAS ID is independent. */
+    a->queued[0] = (SigDiagObservation){0xB821, 40, UINT32_MAX, t + 300, 1};
+    a->queued[1] = (SigDiagObservation){0xB821, 40, 0, t + 650, 1};
+    a->queued[2] = (SigDiagObservation){0xB80A, 40, 1, t + 200, 1};
+    a->count = 3;
+    sig_align_batch(m, &c, NULL, 0);
+    sig_expire_pending(m, &c, false, &reason);
+    assert(m->np == 3 && cap.diag_pending == 3);
+    sig_align_batch(m, &c, z, 3);
+    assert(m->pairs[0].matched && m->pairs[0].seq == UINT32_MAX && m->pairs[0].ambiguous);
+    assert(m->pairs[2].matched && !m->pairs[2].seq && m->pairs[2].ambiguous);
+    assert(m->pairs[1].matched && m->pairs[1].seq == 1 && !m->pairs[1].ambiguous);
+    for (size_t i = 0; i < 3; i++) sig_commit_pair(&cap, z[i].log_id, z[i].recv_mono_ms, m->pairs[i]);
+    sig_expire_pending(m, &c, true, &reason);
+    assert(!m->np && !m->nz && cap.zlog_matched == 3 && cap.diag_ambiguous == 2);
+    /* Earlier zlog may not cross an already committed later match. */
+    z[2].len = 41;
+    sig_align_batch(m, &c, z, 3);
+    a->head = 0; a->count = 1;
+    a->queued[0] = (SigDiagObservation){0xB821, 41, 2, t + 300, 1};
+    sig_align_batch(m, &c, NULL, 0);
+    sig_expire_pending(m, &c, false, &reason);
+    a->head = 0; a->count = 1;
+    a->queued[0] = (SigDiagObservation){0xB821, 40, 3, t + 320, 1};
+    sig_align_batch(m, &c, NULL, 0);
+    sig_expire_pending(m, &c, true, &reason);
+    assert(cap.zlog_matched == 4 && cap.zlog_missed == 1 && cap.count == 1);
+    SigZlogRecent raw = {.log_id=0xB821, .rlen=1016, .decl_len=4252, .mono_ms=t};
+    SigDiagObservation obs = {0xB821, 4252, 4, t - 100, 1};
+    assert(sig_pair_cost(&obs, &raw) == 0);
+    obs.mono_ms--; assert(sig_pair_cost(&obs, &raw) < 0);
+    obs.mono_ms = t+600; obs.item_len = 1016; assert(sig_pair_cost(&obs, &raw) == 1);
+    obs.item_len = 1600; assert(sig_pair_cost(&obs, &raw) < 0);
+    obs.item_len = 4252; obs.mono_ms++; assert(sig_pair_cost(&obs, &raw) < 0);
+    /* Exercise maximum traceback dimensions, stale-row reuse and many ties. */
+    memset(m, 0, sizeof(*m));
+    m->np = SIG_DIAG_PEND_CAP; m->nz = SIG_ZLOG_RECENT_CAP;
+    assert(sig_metric_ids[0] == 0xB821);
+    for (size_t i = 0; i < m->np; i++) m->pending[i] = (SigDiagObservation){0xB821, 40, i, t+200, 1};
+    for (size_t j = 0; j < m->nz; j++) m->recent[j] = (SigZlogRecent){0xB821, 40, 40, t, NULL};
+    sig_align_id(m, &cap, 0);
+    assert(cap.zlog_matched == 4 + SIG_ZLOG_RECENT_CAP);
+    assert(!m->pending[255].log_id && m->pending[256].log_id);
+    fclose(c.out);
+    pthread_mutex_destroy(&a->lock);
+    free(a); free(m);
+}
+
+static void test_slow_chain(void) {
+    SigTrace *tr = calloc(1, sizeof(*tr));
+    assert(tr);
+    sig_trace_read(tr, 0xb80b, 0, 0, 0, 400, false);
+    sig_trace_read(tr, 0xb800, 1, 12, 410, 20410, false);
+    sig_trace_read(tr, 0xb80b, 0, -1, 20420, 20520, true);
+    tr->current.wait_us = 250;
+    sig_trace_read(tr, 0xb80b, 0, 0, 20780, 40780, true);
+    assert(tr->used == 1 && tr->slow == 1);
+    const SigTraceGap *g = &tr->gaps[0];
+    assert(g->from == 400 && g->gap == 40380 && g->query_us == 40100);
+    assert(g->count == 3 && g->steps[0].type == 1 && g->steps[1].result == -1);
+    assert(g->warm && g->wait_us == 250 && tr->current.wait_us == 0);
+    for (unsigned i = 0; i < SIG_TRACE_CAP + 4; i++) {
+        uint64_t start = tr->current.from;
+        sig_trace_read(tr, 0xb80b, 0, 0, start, start + SIG_SLOW_GAP_US, false);
+    }
+    assert(tr->used == SIG_TRACE_CAP && tr->slow == SIG_TRACE_CAP + 5 && g->gap == 40380);
+    free(tr);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    test_slow_chain();
+    test_poll_plan();
+    test_ordered_match();
     test_profile_and_prewarm();
     test_p0_metrics();
     test_arm();

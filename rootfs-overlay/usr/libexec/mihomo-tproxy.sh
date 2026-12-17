@@ -126,6 +126,25 @@ EOF
 		iifname "$LAN_IF" meta l4proto { tcp, udp } th dport 53 redirect to :$DNS_PORT
 	}
 
+	chain raw_prerouting_notrack {
+		type filter hook prerouting priority raw; policy accept;
+		meta mark $ROUTING_MARK return
+		meta l4proto != { tcp, udp } return
+		th dport 53 return
+		fib daddr type { local, broadcast, multicast, anycast } return
+		ip6 daddr @reserved6 return
+		socket transparent 1 notrack accept
+		iifname != "$LAN_IF" return
+		ip6 daddr @chnroute6 return
+		meta l4proto { tcp, udp } notrack accept
+	}
+
+	chain raw_output_notrack {
+		type filter hook output priority raw; policy accept;
+		oif "lo" return
+		meta l4proto { tcp, udp } socket transparent 1 notrack accept
+	}
+
 	chain prerouting_tproxy {
 		type filter hook prerouting priority mangle; policy accept;
 		meta mark $ROUTING_MARK return

@@ -395,9 +395,14 @@ fi
 if [ -f "$ROOTFS/usr/libexec/u60-perf-tune.sh" ]; then
 	/bin/sh "$ROOTFS/usr/libexec/u60-perf-tune.sh" ini 2>/dev/null || :
 elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
+	_fb_ipa="0"
+	if [ ! -f "$STATE_DIR/ipa-accel.disabled" ] && [ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && \
+	   [ -c /dev/wwan_ioctl ] && [ -x /usr/bin/ipacm ] && [ -x "$ROOTFS/etc/init.d/u60-ipacm" ]; then
+		_fb_ipa="0x46d"
+	fi
 	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
 	       -e 's/^BandCapability=.*/BandCapability=7/' \
-	       -e 's/^gIPAConfig=.*/gIPAConfig=0/' \
+	       -e "s/^gIPAConfig=.*/gIPAConfig=${_fb_ipa}/" \
 	       -e 's/^TSOEnable=.*/TSOEnable=0/' \
 	       -e 's/^dp_rx_fisa_enable=.*/dp_rx_fisa_enable=0/' \
 	       -e 's/^dp_reo_dst_ring=.*/dp_reo_dst_ring=3584/' \
@@ -436,10 +441,14 @@ if [ ! -d /sys/module/wlan ]; then
 			if (cc ~ /^[A-Z][A-Z]$/) print cc
 		}
 	' "$ROOTFS/etc/config/u60_wifi" 2>/dev/null || :)"
-	klog "Loading signed vendor Wi-Fi 7 driver $_wlan_ko (country=${_wlan_cc:-default})"
+	_loaded_ipa_cfg="$(awk -F= '/^gIPAConfig=/{gsub(/[ \t\r]/,"",$2); print $2; exit}' /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || echo 0)"
+	klog "Loading signed vendor Wi-Fi 7 driver $_wlan_ko (country=${_wlan_cc:-default}, gIPAConfig=${_loaded_ipa_cfg:-0})"
 	if [ -n "$_wlan_ko" ]; then
-		insmod "$_wlan_ko" ${_wlan_cc:+country_code=$_wlan_cc} 2>/dev/null || \
-			insmod "$_wlan_ko" || klog "Warning: insmod wlan.ko returned $?"
+		if insmod "$_wlan_ko" ${_wlan_cc:+country_code=$_wlan_cc} 2>/dev/null || insmod "$_wlan_ko"; then
+			printf '%s\n' "${_loaded_ipa_cfg:-0}" > /dev/.u60-wlan-gipaconfig 2>/dev/null || :
+		else
+			klog "Warning: insmod wlan.ko returned $?"
+		fi
 	fi
 fi
 
@@ -513,11 +522,20 @@ mkdir -p "$OPENCLASH_DATA/config" "$OPENCLASH_DATA/core" "$OPENCLASH_DATA/rule_p
 if [ -d "$ROOTFS/etc/openclash" ]; then
 	cp -rn "$ROOTFS/etc/openclash/." "$OPENCLASH_DATA/" 2>/dev/null || :
 	for _oc_sh in openclash_custom_firewall_rules.sh openclash_custom_overwrite.sh; do
-		if [ -f "$ROOTFS/etc/openclash/custom/$_oc_sh" ] && \
-		   ! cmp -s "$ROOTFS/etc/openclash/custom/$_oc_sh" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null; then
-			mkdir -p "$OPENCLASH_DATA/custom"
-			cp -pf "$ROOTFS/etc/openclash/custom/$_oc_sh" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
-			chmod 0755 "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
+		_oc_src="$ROOTFS/usr/share/openclash/backup/$_oc_sh"
+		[ -f "$_oc_src" ] || _oc_src="$ROOTFS/etc/openclash/custom/$_oc_sh"
+		if [ -f "$_oc_src" ]; then
+			if [ "$_oc_src" != "$ROOTFS/etc/openclash/custom/$_oc_sh" ] && \
+			   ! cmp -s "$_oc_src" "$ROOTFS/etc/openclash/custom/$_oc_sh" 2>/dev/null; then
+				mkdir -p "$ROOTFS/etc/openclash/custom"
+				cp -pf "$_oc_src" "$ROOTFS/etc/openclash/custom/$_oc_sh" 2>/dev/null || :
+				chmod 0755 "$ROOTFS/etc/openclash/custom/$_oc_sh" 2>/dev/null || :
+			fi
+			if ! cmp -s "$_oc_src" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null; then
+				mkdir -p "$OPENCLASH_DATA/custom"
+				cp -pf "$_oc_src" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
+				chmod 0755 "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
+			fi
 		fi
 	done
 	if [ -x "$ROOTFS/usr/bin/mihomo" ]; then

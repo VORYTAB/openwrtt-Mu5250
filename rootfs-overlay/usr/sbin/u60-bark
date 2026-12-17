@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: GPL-3.0-or-later
 // u60-bark: Multi-Channel Incoming SMS & Call Push Forwarder for ZTE U60 Pro (OpenWrt 25.12.6)
-// Channels: Enterprise WeChat (WeCom), Telegram Bot (TG), Custom Webhook / DingTalk / Feishu (curl), & iOS Bark
+// Channels: Enterprise WeChat (WeCom), Telegram Bot (TG), SMTP Email, Custom Webhook / DingTalk / Feishu (curl), & iOS Bark
 
 import * as fs from 'fs';
 
@@ -292,6 +292,94 @@ function normalize_webhook_inputs(url, method, ctype, headers, body) {
 	};
 }
 
+function infer_smtp_preset(addr) {
+	let m = match(lc(trim('' + (addr || ''))), /@([a-z0-9.-]+)>?$/);
+	if (!m) return null;
+	let dom = m[1];
+	const PRESETS = {
+		'qq.com':        { host: 'smtp.qq.com',        port: 465, sec: 'ssl' },
+		'foxmail.com':   { host: 'smtp.qq.com',        port: 465, sec: 'ssl' },
+		'vip.qq.com':    { host: 'smtp.qq.com',        port: 465, sec: 'ssl' },
+		'163.com':       { host: 'smtp.163.com',       port: 465, sec: 'ssl' },
+		'126.com':       { host: 'smtp.126.com',       port: 465, sec: 'ssl' },
+		'yeah.net':      { host: 'smtp.yeah.net',      port: 465, sec: 'ssl' },
+		'139.com':       { host: 'smtp.139.com',       port: 465, sec: 'ssl' },
+		'189.cn':        { host: 'smtp.189.cn',        port: 465, sec: 'ssl' },
+		'wo.cn':         { host: 'smtp.wo.cn',         port: 465, sec: 'ssl' },
+		'aliyun.com':    { host: 'smtp.aliyun.com',    port: 465, sec: 'ssl' },
+		'gmail.com':     { host: 'smtp.gmail.com',     port: 465, sec: 'ssl' },
+		'googlemail.com':{ host: 'smtp.gmail.com',     port: 465, sec: 'ssl' },
+		'outlook.com':   { host: 'smtp.office365.com', port: 587, sec: 'starttls' },
+		'hotmail.com':   { host: 'smtp.office365.com', port: 587, sec: 'starttls' },
+		'live.com':      { host: 'smtp.office365.com', port: 587, sec: 'starttls' },
+		'office365.com': { host: 'smtp.office365.com', port: 587, sec: 'starttls' },
+		'icloud.com':    { host: 'smtp.mail.me.com',   port: 587, sec: 'starttls' },
+		'me.com':        { host: 'smtp.mail.me.com',   port: 587, sec: 'starttls' },
+		'mac.com':       { host: 'smtp.mail.me.com',   port: 587, sec: 'starttls' }
+	};
+	return PRESETS[dom] || null;
+}
+
+function normalize_email_inputs(host, port, security, user, pass, from_addr, to_addr, insecure) {
+	host      = trim('' + (host || ''));
+	user      = trim('' + (user || ''));
+	pass      = trim('' + (pass ?? ''));
+	from_addr = trim('' + (from_addr || ''));
+	to_addr   = trim('' + (to_addr || ''));
+	let sec   = lc(trim('' + (security || '')));
+	let pnum  = int(port || 0);
+
+	if (match(host, /^smtps:\/\//i)) {
+		host = substr(host, 8);
+		if (!sec) sec = 'ssl';
+	} else if (match(host, /^smtp:\/\//i)) {
+		host = substr(host, 7);
+	}
+	host = replace(host, /\/+$/, '');
+	let hm = match(host, /^([A-Za-z0-9._-]+):([0-9]{1,5})$/);
+	if (hm) {
+		host = hm[1];
+		pnum = int(hm[2]);
+	}
+
+	if (!host) {
+		let pr = infer_smtp_preset(user) || infer_smtp_preset(from_addr);
+		if (pr) {
+			host = pr.host;
+			if (pnum <= 0) pnum = pr.port;
+			if (!sec) sec = pr.sec;
+		}
+	}
+
+	if (sec != 'ssl' && sec != 'starttls' && sec != 'none') {
+		if (pnum == 587) sec = 'starttls';
+		else if (pnum == 25) sec = 'none';
+		else sec = 'ssl';
+	}
+	if (pnum <= 0 || pnum > 65535) {
+		pnum = (sec == 'starttls') ? 587 : ((sec == 'none') ? 25 : 465);
+	}
+
+	return {
+		email_smtp_host: host,
+		email_smtp_port: pnum,
+		email_security: sec,
+		email_user: user,
+		email_pass: pass,
+		email_from: from_addr,
+		email_to: to_addr,
+		email_insecure: !!insecure
+	};
+}
+
+function is_email_channel_ready(cfg) {
+	if (!cfg || !cfg.email_enabled) return false;
+	if (!length(cfg.email_smtp_host || '') || !length(cfg.email_to || '')) return false;
+	if (!length(cfg.email_user || '') && !length(cfg.email_from || '')) return false;
+	if (cfg.email_security != 'none' && !length(cfg.email_pass || '')) return false;
+	return true;
+}
+
 function load_cfg() {
 	let raw = fs.readfile(CFG_FILE);
 	let j = raw ? safe_json(raw, {}) : {};
@@ -306,8 +394,19 @@ function load_cfg() {
 		j.webhook_body || ''
 	);
 
+	let em = normalize_email_inputs(
+		j.email_smtp_host || '',
+		j.email_smtp_port || 0,
+		j.email_security || '',
+		j.email_user || '',
+		j.email_pass || '',
+		j.email_from || '',
+		j.email_to || '',
+		j.email_insecure
+	);
+
 	// 100% backward compatible: if bark_enabled was not stored yet, default true when device_key exists (or when no other channel exists)
-	let bark_en = (j.bark_enabled != null) ? !!j.bark_enabled : (length(nk.device_key) > 0 || (!j.wecom_enabled && !j.tg_enabled && !j.webhook_enabled));
+	let bark_en = (j.bark_enabled != null) ? !!j.bark_enabled : (length(nk.device_key) > 0 || (!j.wecom_enabled && !j.tg_enabled && !j.webhook_enabled && !j.email_enabled));
 
 	return {
 		enabled: !!j.enabled,
@@ -325,6 +424,16 @@ function load_cfg() {
 		tg_bot_token: tg.tg_bot_token,
 		tg_chat_id: tg.tg_chat_id,
 		tg_api_base: tg.tg_api_base,
+
+		email_enabled: !!j.email_enabled,
+		email_smtp_host: em.email_smtp_host,
+		email_smtp_port: em.email_smtp_port,
+		email_security: em.email_security,
+		email_user: em.email_user,
+		email_pass: em.email_pass,
+		email_from: em.email_from,
+		email_to: em.email_to,
+		email_insecure: em.email_insecure,
 
 		webhook_enabled: !!j.webhook_enabled,
 		webhook_url: wh.webhook_url,
@@ -353,6 +462,17 @@ function merge_cfg_update(prev, p) {
 		p.webhook_body ?? prev.webhook_body
 	);
 
+	let em = normalize_email_inputs(
+		p.email_smtp_host ?? prev.email_smtp_host,
+		p.email_smtp_port ?? prev.email_smtp_port,
+		p.email_security ?? prev.email_security,
+		p.email_user ?? prev.email_user,
+		p.email_pass ?? prev.email_pass,
+		p.email_from ?? prev.email_from,
+		p.email_to ?? prev.email_to,
+		(p.email_insecure != null) ? p.email_insecure : prev.email_insecure
+	);
+
 	return {
 		enabled: (p.enabled != null) ? !!p.enabled : prev.enabled,
 		bark_enabled: (p.bark_enabled != null) ? !!p.bark_enabled : prev.bark_enabled,
@@ -369,6 +489,16 @@ function merge_cfg_update(prev, p) {
 		tg_bot_token: tg.tg_bot_token,
 		tg_chat_id: tg.tg_chat_id,
 		tg_api_base: tg.tg_api_base,
+
+		email_enabled: (p.email_enabled != null) ? !!p.email_enabled : prev.email_enabled,
+		email_smtp_host: em.email_smtp_host,
+		email_smtp_port: em.email_smtp_port,
+		email_security: em.email_security,
+		email_user: em.email_user,
+		email_pass: em.email_pass,
+		email_from: em.email_from,
+		email_to: em.email_to,
+		email_insecure: em.email_insecure,
 
 		webhook_enabled: (p.webhook_enabled != null) ? !!p.webhook_enabled : prev.webhook_enabled,
 		webhook_url: wh.webhook_url,
@@ -390,6 +520,7 @@ function active_channel_list(cfg) {
 	if (cfg.bark_enabled && length(cfg.device_key) > 0) push(list, 'bark');
 	if (cfg.wecom_enabled && length(cfg.wecom_webhook) > 0) push(list, 'wecom');
 	if (cfg.tg_enabled && length(cfg.tg_bot_token) > 0 && length(cfg.tg_chat_id) > 0) push(list, 'tg');
+	if (is_email_channel_ready(cfg)) push(list, 'email');
 	if (cfg.webhook_enabled && length(cfg.webhook_url) > 0) push(list, 'webhook');
 	return list;
 }
@@ -400,6 +531,7 @@ function channel_display_label(chs) {
 		if (chs[0] == 'bark') return 'Bark';
 		if (chs[0] == 'wecom') return '企业微信';
 		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'email') return '邮件';
 		if (chs[0] == 'webhook') return 'Webhook';
 	}
 	let short_names = [];
@@ -407,6 +539,7 @@ function channel_display_label(chs) {
 		if (c == 'bark') push(short_names, 'Bark');
 		else if (c == 'wecom') push(short_names, '企微');
 		else if (c == 'tg') push(short_names, 'TG');
+		else if (c == 'email') push(short_names, '邮件');
 		else if (c == 'webhook') push(short_names, 'Webhook');
 	}
 	return join('+', short_names);
@@ -891,6 +1024,58 @@ function send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts) {
 	return { ok, http_code: r.http_code, message: detail };
 }
 
+function send_email_push(cfg, title, subtitle, body, otp_code, extra_opts) {
+	if (!cfg.email_smtp_host)
+		return { ok: false, http_code: 0, message: '未填写 SMTP 服务器地址' };
+	if (!cfg.email_to)
+		return { ok: false, http_code: 0, message: '未填写收件人邮箱地址' };
+	if (!cfg.email_user && !cfg.email_from)
+		return { ok: false, http_code: 0, message: '未填写发件人/登录邮箱账号' };
+	if (cfg.email_security != 'none' && !cfg.email_pass)
+		return { ok: false, http_code: 0, message: '未填写 SMTP 密码或授权码' };
+
+	let opts = extra_opts || {};
+	let content = build_plain_message(title, subtitle, body, otp_code);
+	let host_lc = lc(cfg.email_smtp_host || '');
+	let prefer_prx = (index(host_lc, 'gmail.com') >= 0 || index(host_lc, 'googlemail.com') >= 0);
+	let req_obj = {
+		host: cfg.email_smtp_host,
+		port: int(cfg.email_smtp_port || 465),
+		security: cfg.email_security || 'ssl',
+		user: cfg.email_user || '',
+		pass: cfg.email_pass || '',
+		from: cfg.email_from || cfg.email_user || '',
+		from_name: opts.group || cfg.group || 'ZTE U60 Pro',
+		to: cfg.email_to,
+		subject: title || 'U60 Pro 消息通知',
+		body: content,
+		proxy: detect_local_proxy_url(),
+		prefer_proxy: prefer_prx,
+		insecure: !!cfg.email_insecure,
+		timeout_sec: 15
+	};
+
+	g_req_seq++;
+	let req_path = `/tmp/.u60-smtp-req-${time()}-${g_req_seq}.json`;
+	let fh = fs.open(req_path, 'w', 0600);
+	if (!fh)
+		return { ok: false, http_code: 0, message: '无法创建临时邮件请求文件' };
+	fh.write(sprintf('%J', req_obj));
+	fh.close();
+
+	let raw = sh(`/usr/libexec/u60-smtp-send ${sq(req_path)}`);
+	fs.unlink(req_path);
+
+	let rj = safe_json(raw, null);
+	if (type(rj) != 'object')
+		return { ok: false, http_code: 0, message: utf8_trunc(raw || '调用 u60-smtp-send 失败', 100) };
+	return {
+		ok: !!rj.ok,
+		http_code: int(rj.http_code || rj.code || (rj.ok ? 250 : 0)),
+		message: rj.message || (rj.ok ? 'pushed' : 'SMTP 发送失败')
+	};
+}
+
 function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts) {
 	let chs = active_channel_list(cfg);
 	if (length(chs) == 0) {
@@ -898,7 +1083,7 @@ function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts) {
 			ok: false,
 			http_code: 0,
 			channel: '未配置',
-			message: '未启用或未填写任何推送通道（企业微信 / Telegram / Webhook / Bark）',
+			message: '未启用或未填写任何推送通道（企业微信 / Telegram / 邮件 / Webhook / Bark）',
 			results: {}
 		};
 	}
@@ -917,6 +1102,9 @@ function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts) {
 		} else if (ch == 'tg') {
 			cname = 'TG';
 			r = send_tg_push(cfg, title, subtitle, body, otp_code);
+		} else if (ch == 'email') {
+			cname = '邮件';
+			r = send_email_push(cfg, title, subtitle, body, otp_code, extra_opts);
 		} else if (ch == 'webhook') {
 			cname = 'Webhook';
 			r = send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts);
@@ -1047,6 +1235,7 @@ if (cmd == 'status') {
 		cfg.bark_enabled    = (only_ch == 'bark');
 		cfg.wecom_enabled   = (only_ch == 'wecom');
 		cfg.tg_enabled      = (only_ch == 'tg');
+		cfg.email_enabled   = (only_ch == 'email');
 		cfg.webhook_enabled = (only_ch == 'webhook');
 	}
 	let chs = active_channel_list(cfg);

@@ -160,8 +160,16 @@ return view.extend({
 	},
 
 	load: function() {
-		return this.callCtlJson([ 'full-status' ]).catch(function(err) {
+		var kmodP = this.callCtlJson([ 'full-status' ]).catch(function(err) {
 			return { ok: false, error: err && err.message ? err.message : String(err), lsmod: [], managed_modules: [] };
+		});
+		var ipaP = fs.exec('/usr/bin/u60-ctl', [ 'ipa-accel', 'status' ]).then(function(res) {
+			try { return JSON.parse((res && res.stdout) || '{}'); } catch (e) { return {}; }
+		}).catch(function() { return {}; });
+		return Promise.all([ kmodP, ipaP ]).then(function(arr) {
+			var d = arr[0] || {};
+			d.ipa = arr[1] || {};
+			return d;
 		});
 	},
 
@@ -312,6 +320,84 @@ return view.extend({
 			btn.textContent = origTxt;
 			toastMsg('导出 SDK 失败：' + (err.message || err), 'warning');
 		});
+	},
+
+	renderIpaCard: function(d) {
+		var self = this;
+		var ipa = (d && d.ipa) || {};
+		var sup = !!ipa.supported;
+		var act = !!ipa.active;
+		var en = ipa.enabled !== false;
+		var bCls = !sup ? 'ukm-b-gray' : (act ? 'ukm-b-green' : (en ? 'ukm-b-amber' : 'ukm-b-gray'));
+		var bTxt = !sup ? '当前内核未包含 IPA 驱动' : (act ? 'IPAv5.5 + WDI3 硬件卸载运行中' : (en ? '已启用 · 待就绪' : '已停用（Linux 软件转发）'));
+
+		return E('div', { 'class': 'ukm-card' }, [
+			E('div', { 'class': 'ukm-row-between' }, [
+				E('div', {}, [
+					E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
+						E('div', { 'class': 'ukm-sec-title' }, [ 'Qualcomm SDX75 IPAv5.5 + WCN7851 WDI3 硬件转发加速' ]),
+						E('span', { 'class': 'ukm-badge ' + bCls }, [ bTxt ])
+					]),
+					E('div', { 'style': 'font-size:12.5px;opacity:0.75;margin-top:5px;' }, [
+						'国内直连 IPv4 NAT 与 IPv6 路由流量由 IPAv5.5 硬件协处理器与 Wi-Fi 7 WDI3 环形队列零拷贝卸载；海外代理流量自动经 OpenClash TPROXY (nftables raw notrack 隔离保护) 透明分流，互不抢占。'
+					])
+				]),
+				sup ? E('button', {
+					'class': 'ukm-btn ' + (en ? 'ukm-btn-warn' : 'ukm-btn-success'),
+					'click': function(ev) {
+						var btn = ev.currentTarget;
+						var want = en ? 'disable' : 'enable';
+						btn.disabled = true;
+						btn.textContent = en ? '正在切回软件转发并重载无线驱动...' : '正在启用 IPAv5.5 + WDI3 硬件加速...';
+						fs.exec('/usr/bin/u60-ctl', [ 'ipa-accel', want ]).then(function(res) {
+							var j = null;
+							try { j = JSON.parse((res && res.stdout) || ''); } catch (e) {}
+							if (!j || j.ok === false) {
+								throw new Error((j && j.error) || (res && res.stderr) || '切换失败');
+							}
+							toastMsg(want === 'enable'
+								? '已启用 Qualcomm IPAv5.5 + WDI3 硬件转发加速'
+								: '已停用 IPA 硬件加速并切换至软件网桥转发');
+							return self.refreshAll();
+						}).catch(function(err) {
+							toastMsg('切换 IPA 硬件加速失败：' + (err.message || err), 'warning');
+							return self.refreshAll();
+						});
+					}
+				}, [ en ? '停用 IPA 硬件加速' : '启用 IPA 硬件加速' ]) : ''
+			]),
+			sup ? E('div', { 'class': 'ukm-grid-3' }, [
+				E('div', { 'class': 'ukm-stat' }, [
+					E('div', { 'class': 'ukm-stat-lbl' }, [ '控制守护进程与无线管道' ]),
+					E('div', { 'class': 'ukm-stat-val ukm-mono' }, [
+						(ipa.ipacm_running ? ('ipacm (PID ' + (ipa.ipacm_pid || '--') + ')') : 'ipacm 未运行') +
+						' · WDI3 ' + (ipa.wdi3_config || '0')
+					]),
+					E('div', { 'class': 'ukm-stat-sub' }, [ '硬件流触发阈值：' + (ipa.pkt_threshold || 5) + ' 个数据包后卸载' ])
+				]),
+				E('div', { 'class': 'ukm-stat' }, [
+					E('div', { 'class': 'ukm-stat-lbl' }, [ 'OpenClash 分流协同状态' ]),
+					E('div', { 'class': 'ukm-stat-val' }, [
+						!ipa.oc_enabled
+							? '未启用代理（全流量硬件卸载）'
+							: (ipa.oc_mode === 'global'
+								? 'Global 全局隧道（全走代理）'
+								: (ipa.oc_cn_bypass ? '国内 Real-IP 硬件直通 + 海外 TPROXY' : '请开启大陆白名单绕行'))
+					]),
+					E('div', { 'class': 'ukm-stat-sub' }, [
+						'硬件直通数据包：↓ ' + Number(ipa.hw_rx_pkts || 0).toLocaleString() +
+						' / ↑ ' + Number(ipa.hw_tx_pkts || 0).toLocaleString() + ' 包'
+					])
+				]),
+				E('div', { 'class': 'ukm-stat' }, [
+					E('div', { 'class': 'ukm-stat-lbl' }, [ 'IPA 硬件直通累计流量 (' + (ipa.wan_iface || 'rmnet_data0') + ')' ]),
+					E('div', { 'class': 'ukm-stat-val ukm-mono' }, [
+						'↓ ' + fmtSize(ipa.hw_rx_bytes || 0) + ' / ↑ ' + fmtSize(ipa.hw_tx_bytes || 0)
+					]),
+					E('div', { 'class': 'ukm-stat-sub' }, [ '已自动合入首页实时网速与流量配额统计' ])
+				])
+			]) : ''
+		]);
 	},
 
 	renderHero: function(d) {
@@ -839,6 +925,7 @@ return view.extend({
 		dom.content(self.rootEl, [
 			E('style', {}, [ CSS_TEXT ]),
 			self.renderHero(d),
+			self.renderIpaCard(d),
 			E('div', { 'class': 'ukm-tabs' }, [
 				mkTab('manage', '扩展模块管理 (' + ((d.managed_modules && d.managed_modules.length) || 0) + ')'),
 				mkTab('lsmod', '已加载模块列表 (' + ((d.lsmod && d.lsmod.length) || 0) + ')'),

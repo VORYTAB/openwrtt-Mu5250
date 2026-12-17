@@ -666,6 +666,63 @@ function parseWebhookCurlInput() {
 	}
 }
 
+var EMAIL_SMTP_PRESETS = {
+	'qq.com':         { host: 'smtp.qq.com',        port: '465', sec: 'ssl' },
+	'foxmail.com':    { host: 'smtp.qq.com',        port: '465', sec: 'ssl' },
+	'vip.qq.com':     { host: 'smtp.qq.com',        port: '465', sec: 'ssl' },
+	'163.com':        { host: 'smtp.163.com',       port: '465', sec: 'ssl' },
+	'126.com':        { host: 'smtp.126.com',       port: '465', sec: 'ssl' },
+	'yeah.net':       { host: 'smtp.yeah.net',      port: '465', sec: 'ssl' },
+	'139.com':        { host: 'smtp.139.com',       port: '465', sec: 'ssl' },
+	'189.cn':         { host: 'smtp.189.cn',        port: '465', sec: 'ssl' },
+	'wo.cn':          { host: 'smtp.wo.cn',         port: '465', sec: 'ssl' },
+	'aliyun.com':     { host: 'smtp.aliyun.com',    port: '465', sec: 'ssl' },
+	'gmail.com':      { host: 'smtp.gmail.com',     port: '465', sec: 'ssl' },
+	'googlemail.com': { host: 'smtp.gmail.com',     port: '465', sec: 'ssl' },
+	'outlook.com':    { host: 'smtp.office365.com', port: '587', sec: 'starttls' },
+	'hotmail.com':    { host: 'smtp.office365.com', port: '587', sec: 'starttls' },
+	'live.com':       { host: 'smtp.office365.com', port: '587', sec: 'starttls' },
+	'office365.com':  { host: 'smtp.office365.com', port: '587', sec: 'starttls' },
+	'icloud.com':     { host: 'smtp.mail.me.com',   port: '587', sec: 'starttls' },
+	'me.com':         { host: 'smtp.mail.me.com',   port: '587', sec: 'starttls' },
+	'mac.com':        { host: 'smtp.mail.me.com',   port: '587', sec: 'starttls' }
+};
+
+function normalizeEmailInput() {
+	var userEl = document.getElementById('u60-email-user');
+	var hostEl = document.getElementById('u60-email-host');
+	var portEl = document.getElementById('u60-email-port');
+	var secEl  = document.getElementById('u60-email-sec');
+	var passEl = document.getElementById('u60-email-pass');
+	var toEl   = document.getElementById('u60-email-to');
+	if (!userEl || !hostEl) return;
+
+	var hv = (hostEl.value || '').trim();
+	var hm = hv.match(/^(?:smtps?:\/\/)?([^:\/\s]+):(\d{1,5})\/?$/i);
+	if (hm) {
+		hostEl.value = hm[1];
+		if (portEl) portEl.value = hm[2];
+		if (secEl && hm[2] === '587') secEl.value = 'starttls';
+		else if (secEl && hm[2] === '465') secEl.value = 'ssl';
+	}
+
+	if (!(hostEl.value || '').trim()) {
+		var um = (userEl.value || '').trim().toLowerCase().match(/@([a-z0-9.-]+)$/);
+		var pr = um && EMAIL_SMTP_PRESETS[um[1]];
+		if (pr) {
+			hostEl.value = pr.host;
+			if (portEl) portEl.value = pr.port;
+			if (secEl) secEl.value = pr.sec;
+		}
+	}
+
+	if ((hostEl.value || '').trim() && toEl && (toEl.value || '').trim() &&
+	    (userEl.value || '').trim() && passEl && (passEl.value || '').trim()) {
+		var chk = document.getElementById('u60-ch-email-en');
+		if (chk) chk.checked = true;
+	}
+}
+
 function makeSmsKey(id, tm) {
 	var idp = (id && String(id).length > 0) ? String(id) : '0';
 	return (tm && String(tm).length > 0) ? ('sms:' + idp + ':' + tm) : ('sms:' + idp);
@@ -776,10 +833,13 @@ return view.extend({
 
 	hasFormAnyChannel: function(form) {
 		if (!form) return false;
+		var emailReady = !!(form.email_enabled && form.email_smtp_host && form.email_to &&
+			(form.email_user || form.email_from) && (form.email_security === 'none' || form.email_pass));
 		return !!(
 			(form.bark_enabled && form.device_key) ||
 			(form.wecom_enabled && form.wecom_webhook) ||
 			(form.tg_enabled && form.tg_bot_token && form.tg_chat_id) ||
+			emailReady ||
 			(form.webhook_enabled && form.webhook_url)
 		);
 	},
@@ -809,9 +869,11 @@ return view.extend({
 
 	syncChannelDots: function() {
 		var f = this.collectBarkForm(true);
+		var emailHas = !!(f.email_smtp_host && f.email_to && (f.email_user || f.email_from) && (f.email_security === 'none' || f.email_pass));
 		var states = {
 			wecom: { on: !!(f.wecom_enabled && f.wecom_webhook), has: !!f.wecom_webhook },
 			tg: { on: !!(f.tg_enabled && f.tg_bot_token && f.tg_chat_id), has: !!(f.tg_bot_token && f.tg_chat_id) },
+			email: { on: !!(f.email_enabled && emailHas), has: emailHas },
 			webhook: { on: !!(f.webhook_enabled && f.webhook_url), has: !!f.webhook_url },
 			bark: { on: !!(f.bark_enabled && f.device_key), has: !!f.device_key }
 		};
@@ -832,6 +894,7 @@ return view.extend({
 			splitBarkUrlIfPasted();
 			splitTgUrlIfPasted();
 			normalizeWecomInput();
+			normalizeEmailInput();
 			parseWebhookCurlInput();
 		}
 		var g = function(id) { return document.getElementById(id); };
@@ -851,6 +914,16 @@ return view.extend({
 			tg_bot_token: ((g('u60-tg-token') && g('u60-tg-token').value) || '').trim(),
 			tg_chat_id: ((g('u60-tg-chatid') && g('u60-tg-chatid').value) || '').trim(),
 			tg_api_base: ((g('u60-tg-api') && g('u60-tg-api').value) || 'https://api.telegram.org').trim(),
+
+			email_enabled: !!(g('u60-ch-email-en') && g('u60-ch-email-en').checked),
+			email_smtp_host: ((g('u60-email-host') && g('u60-email-host').value) || '').trim(),
+			email_smtp_port: parseInt((g('u60-email-port') && g('u60-email-port').value) || '465', 10) || 465,
+			email_security: (g('u60-email-sec') && g('u60-email-sec').value) || 'ssl',
+			email_user: ((g('u60-email-user') && g('u60-email-user').value) || '').trim(),
+			email_pass: ((g('u60-email-pass') && g('u60-email-pass').value) || '').trim(),
+			email_from: ((g('u60-email-from') && g('u60-email-from').value) || '').trim(),
+			email_to: ((g('u60-email-to') && g('u60-email-to').value) || '').trim(),
+			email_insecure: !!(g('u60-email-insecure') && g('u60-email-insecure').checked),
 
 			webhook_enabled: !!(g('u60-ch-wh-en') && g('u60-ch-wh-en').checked),
 			webhook_url: ((g('u60-wh-url') && g('u60-wh-url').value) || '').trim(),
@@ -1307,14 +1380,17 @@ return view.extend({
 		// =====================================================================
 		// PANE 2: 消息推送 (Multi-Channel Push Notification Center)
 		// =====================================================================
+		var emailInitHas = !!(bcfg.email_smtp_host && bcfg.email_to && (bcfg.email_user || bcfg.email_from) &&
+			(bcfg.email_security === 'none' || bcfg.email_pass));
 		var initChan = 'wecom';
 		if (bcfg.wecom_enabled && bcfg.wecom_webhook) initChan = 'wecom';
 		else if (bcfg.tg_enabled && bcfg.tg_bot_token) initChan = 'tg';
+		else if (bcfg.email_enabled && emailInitHas) initChan = 'email';
 		else if (bcfg.webhook_enabled && bcfg.webhook_url) initChan = 'webhook';
 		else if (bcfg.device_key) initChan = 'bark';
 
 		var switchChanCard = function(chKey) {
-			[ 'wecom', 'tg', 'webhook', 'bark' ].forEach(function(k) {
+			[ 'wecom', 'tg', 'email', 'webhook', 'bark' ].forEach(function(k) {
 				var card = document.getElementById('u60-ch-tab-' + k);
 				var pane = document.getElementById('u60-ch-pane-' + k);
 				if (card) card.classList.toggle('is-selected', k === chKey);
@@ -1330,6 +1406,10 @@ return view.extend({
 			}
 			if (chKey === 'tg' && (!form.tg_bot_token || !form.tg_chat_id)) {
 				ui.addNotification(null, E('p', '请先填写完整的 Telegram Bot Token 与 Chat ID'), 'warning');
+				return;
+			}
+			if (chKey === 'email' && (!form.email_smtp_host || !form.email_to || (!form.email_user && !form.email_from) || (form.email_security !== 'none' && !form.email_pass))) {
+				ui.addNotification(null, E('p', '请先填写完整的发件邮箱账号、SMTP 授权码、SMTP 服务器与收件邮箱'), 'warning');
 				return;
 			}
 			if (chKey === 'webhook' && !form.webhook_url) {
@@ -1414,7 +1494,7 @@ return view.extend({
 							'class': 'ut-pill ' + (barkActive ? 'is-green' : (initChs.length > 0 ? 'is-amber' : ''))
 						}, [ barkActive ? ('已启用 · ' + initChLbl) : (initChs.length > 0 ? ('待开启总开关 (' + initChLbl + ')') : '未配置通道') ])
 					]),
-					E('p', { 'class': 'ut-page-sub' }, [ '收到新短信、来电或新语音留言时，通过 curl 自动并发转发至已启用的一个或多个通道。' ])
+					E('p', { 'class': 'ut-page-sub' }, [ '收到新短信、来电或新语音留言时，自动并发转发至已启用的一个或多个通道（支持企业微信、Telegram、SMTP 邮件、Webhook 与 Bark）。' ])
 				]),
 				E('div', { 'style': 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
 					E('div', { 'style': 'display:inline-flex;align-items:center;gap:9px;padding-right:6px;' }, [
@@ -1465,6 +1545,7 @@ return view.extend({
 				E('div', { 'class': 'ut-chan-grid' }, [
 					makeChanSelectorCard('wecom', '企业微信', '群机器人 Webhook · 兼容微信插件', !!(bcfg.wecom_enabled && bcfg.wecom_webhook), !!bcfg.wecom_webhook),
 					makeChanSelectorCard('tg', 'Telegram', 'TG Bot 推送 · 验证码一键复制', !!(bcfg.tg_enabled && bcfg.tg_bot_token && bcfg.tg_chat_id), !!(bcfg.tg_bot_token && bcfg.tg_chat_id)),
+					makeChanSelectorCard('email', '邮件 (SMTP)', 'SSL 465 / STARTTLS 587 · 多收件人', !!(bcfg.email_enabled && emailInitHas), emailInitHas),
 					makeChanSelectorCard('webhook', '自定义 Webhook', '支持 curl · 钉钉 · 飞书 · 自建接口', !!(bcfg.webhook_enabled && bcfg.webhook_url), !!bcfg.webhook_url),
 					makeChanSelectorCard('bark', 'iOS Bark', '苹果 APNs 推送 · 自动复制验证码', !!(bcfg.bark_enabled !== false && bcfg.device_key), !!bcfg.device_key)
 				]),
@@ -1543,6 +1624,115 @@ return view.extend({
 								'placeholder': 'https://api.telegram.org',
 								'value': bcfg.tg_api_base || 'https://api.telegram.org'
 							})
+						])
+					])
+				]),
+
+				// Editor 3: SMTP Email
+				E('div', {
+					'id': 'u60-ch-pane-email',
+					'style': 'display:' + (initChan === 'email' ? 'block' : 'none') + ';padding:18px;border-radius:14px;background:var(--ut-card-sub);border:1px solid var(--ut-border);'
+				}, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--ut-border);' }, [
+						E('div', { 'style': 'display:flex;align-items:center;gap:10px;' }, [
+							makeSwitch('u60-ch-email-en', bcfg.email_enabled, function() { self.syncChannelDots(); }),
+							E('div', {}, [
+								E('div', { 'style': 'font-size:14px;font-weight:700;' }, [ '启用 SMTP 电子邮件推送' ]),
+								E('div', { 'style': 'font-size:12px;color:var(--ut-muted);' }, [ '输入 QQ / 163 / 139 / Gmail / Outlook / iCloud 等邮箱可自动填充服务器参数，多收件人用逗号分隔' ])
+							])
+						]),
+						E('button', { 'type': 'button', 'class': 'ut-btn ut-btn-sm', 'click': function() { runSingleChanTest('email', '邮件 (SMTP)'); } }, [ '单独测试邮件推送' ])
+					]),
+					E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:14px;' }, [
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '发件邮箱账号（SMTP 登录用户名）' ]),
+							E('input', {
+								'id': 'u60-email-user',
+								'type': 'text',
+								'class': 'ut-input ut-mono',
+								'placeholder': 'your_name@qq.com / @163.com / @gmail.com',
+								'value': bcfg.email_user || '',
+								'blur': function() { normalizeEmailInput(); self.syncChannelDots(); }
+							})
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ 'SMTP 授权码 / 密码' ]),
+							E('input', {
+								'id': 'u60-email-pass',
+								'type': 'password',
+								'class': 'ut-input ut-mono',
+								'placeholder': 'QQ / 163 / Gmail 等请填写客户端专用授权码',
+								'value': bcfg.email_pass || '',
+								'blur': function() { normalizeEmailInput(); self.syncChannelDots(); }
+							})
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '收件人邮箱（多个以逗号分隔）' ]),
+							E('input', {
+								'id': 'u60-email-to',
+								'type': 'text',
+								'class': 'ut-input ut-mono',
+								'placeholder': 'dest@example.com（可填发件邮箱发给自己）',
+								'value': bcfg.email_to || '',
+								'blur': function() { normalizeEmailInput(); self.syncChannelDots(); }
+							})
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ 'SMTP 服务器地址' ]),
+							E('input', {
+								'id': 'u60-email-host',
+								'type': 'text',
+								'class': 'ut-input ut-mono',
+								'placeholder': 'smtp.qq.com（留空可根据邮箱后缀自动识别）',
+								'value': bcfg.email_smtp_host || '',
+								'blur': function() { normalizeEmailInput(); self.syncChannelDots(); }
+							})
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '端口与加密方式' ]),
+							E('div', { 'style': 'display:grid;grid-template-columns:92px 1fr;gap:8px;' }, [
+								E('input', {
+									'id': 'u60-email-port',
+									'type': 'number',
+									'class': 'ut-input ut-mono',
+									'placeholder': '465',
+									'value': String(bcfg.email_smtp_port || 465)
+								}),
+								E('select', {
+									'id': 'u60-email-sec',
+									'class': 'ut-select',
+									'change': function(ev) {
+										var pEl = document.getElementById('u60-email-port');
+										if (pEl) {
+											if (ev.target.value === 'ssl' && (pEl.value === '587' || pEl.value === '25')) pEl.value = '465';
+											else if (ev.target.value === 'starttls' && (pEl.value === '465' || pEl.value === '25')) pEl.value = '587';
+											else if (ev.target.value === 'none' && (pEl.value === '465' || pEl.value === '587')) pEl.value = '25';
+										}
+										self.syncChannelDots();
+									}
+								}, [
+									E('option', { 'value': 'ssl', 'selected': (!bcfg.email_security || bcfg.email_security === 'ssl') ? '' : null }, [ 'SSL / TLS (默认 465)' ]),
+									E('option', { 'value': 'starttls', 'selected': bcfg.email_security === 'starttls' ? '' : null }, [ 'STARTTLS (默认 587)' ]),
+									E('option', { 'value': 'none', 'selected': bcfg.email_security === 'none' ? '' : null }, [ '无加密明文 (内网 25)' ])
+								])
+							])
+						]),
+						E('div', {}, [
+							E('label', { 'class': 'ut-label' }, [ '发件显示邮箱（可选，留空同登录账号）' ]),
+							E('input', {
+								'id': 'u60-email-from',
+								'type': 'text',
+								'class': 'ut-input ut-mono',
+								'placeholder': '默认与登录邮箱一致（自建中继可自定义）',
+								'value': bcfg.email_from || ''
+							})
+						])
+					]),
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;' }, [
+						E('div', { 'class': 'ut-hint', 'style': 'margin:0;' }, [ '提示：国内 QQ / 163 邮箱需在网页端「设置 → 账户/POP3/SMTP」开启 SMTP 服务并生成授权码；Gmail / Outlook 支持自动复用本机代理链路。' ]),
+						E('label', { 'style': 'display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ut-muted);cursor:pointer;user-select:none;' }, [
+							E('input', { 'id': 'u60-email-insecure', 'type': 'checkbox', 'checked': bcfg.email_insecure ? '' : null }),
+							'跳过自签 TLS 证书校验'
 						])
 					])
 				]),

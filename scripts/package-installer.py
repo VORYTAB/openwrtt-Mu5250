@@ -160,6 +160,8 @@ REQUIRED_BINS = {
     "usr/libexec/u60-qmi-diag": BIN_DIR / "u60-qmi-diag",
     "usr/libexec/u60-voiced": BIN_DIR / "u60-voiced",
     "usr/libexec/u60-lpac": BIN_DIR / "u60-lpac",
+    "usr/libexec/u60-smtp-send": BIN_DIR / "u60-smtp-send",
+    "usr/lib/libu60_ipacm_shim.so": BIN_DIR / "libu60_ipacm_shim.so",
     "usr/libexec/luci-speedtest/better-speedtest": BIN_DIR / "better-speedtest",
     "usr/bin/unshare": BIN_DIR / "unshare",
 }
@@ -271,6 +273,8 @@ def main():
 
     new_symlinks = {
         "etc/rc.d/S18u60-kmods": "../init.d/u60-kmods",
+        "etc/rc.d/S19u60-ipacm": "../init.d/u60-ipacm",
+        "etc/rc.d/K85u60-ipacm": "../init.d/u60-ipacm",
         "etc/rc.d/S22u60-wifi": "../init.d/u60-wifi",
         "etc/rc.d/K20u60-wifi": "../init.d/u60-wifi",
         "etc/rc.d/S25u60-5g": "../init.d/u60-5g",

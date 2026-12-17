@@ -19,6 +19,65 @@ DECODER = runpy.run_path(str(ROOT / "libexec/u60-signaling-decode.py"))
 
 
 class SignalingDecodeTest(unittest.TestCase):
+    def test_flow_hierarchy_and_unique_byte_links(self):
+        from pycrate_asn1dir import RRCNR
+        pdu = RRCNR.NR_RRC_Definitions.UL_DCCH_Message
+        nas = bytes.fromhex('7e00670100062e0101c10000')
+        pdu.set_val({'message': ('c1', ('ulInformationTransfer', {'criticalExtensions': (
+            'ulInformationTransfer', {'dedicatedNAS-Message': nas})}))})
+        parent = dict(seq=2, capture_id='s', recv_mono_ms=100, direction='uplink', rat='NR',
+                      channel='UL_DCCH', layer='RRC', payload_hex=pdu.to_uper().hex())
+        direct = dict(parent, seq=1, layer='NAS', channel='5GMM', payload_hex=nas.hex(), recv_mono_ms=97)
+        inner = dict(direct, seq=3, channel='5GSM', payload_hex=nas[6:].hex())
+        with tempfile.TemporaryDirectory() as td:
+            def meta(*records):
+                path = Path(td, 'sample')
+                path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+                result = DECODER['decode_names'](path, 20)
+                self.assertNotIn('payload_hex', json.dumps(result))
+                self.assertNotIn('_nas_key', json.dumps(result))
+                return result['metadata']
+            m = meta(direct, parent)
+            self.assertEqual(m['2']['rrc_name'], 'ulInformationTransfer')
+            child = m['2']['embedded_nas'][0]
+            self.assertTrue(child['decoded'])
+            self.assertEqual((child['protocol'], child['psi'], child['pti']), ('5GMM', 1, 1))
+            self.assertEqual(child['direct_seq'], 1)
+            self.assertEqual(m['1']['parent_seq'], 2)
+            # No capture-specific link may escape through the shared name cache.
+            for alt in [dict(direct, capture_id='other'), dict(direct, recv_mono_ms=221),
+                        dict(direct, direction='downlink'), dict(direct, payload_hex='7e00670100062e0102c10000')]:
+                self.assertNotIn('direct_seq', meta(alt, parent)['2']['embedded_nas'][0])
+            m = meta(direct, parent, dict(direct, seq=5))
+            self.assertNotIn('direct_seq', m['2']['embedded_nas'][0])
+            m = meta(direct, inner)
+            self.assertEqual(m['1']['inner_seq'], 3)
+            self.assertEqual(m['3']['parent_seq'], 1)
+            m = meta(parent, inner)
+            self.assertEqual(m['2']['embedded_nas'][0]['inner_seq'], 3)
+            m = meta(parent, direct, inner)
+            self.assertEqual(m['2']['embedded_nas'][0]['direct_seq'], 1)
+            self.assertEqual(m['2']['embedded_nas'][0]['inner_seq'], 3)
+            self.assertEqual(m['3']['parent_seq'], 2)
+
+    def test_flow_transaction_and_cache_isolation(self):
+        record = dict(rat='NR', layer='RRC', channel='UL_DCCH', direction='uplink',
+                      payload_hex='1000065f80105e400340593c044000000000000004004b813c3c3c3c00')
+        detail = DECODER['decode_rrc'](record)
+        self.assertEqual(detail['rrc_tx'], 0)
+        self.assertEqual(detail['rrc_name'], 'rrcSetupComplete')
+        broken, _ = DECODER['decode_record_cached'](dict(record, incomplete_segments=True, missing_mask=1))
+        self.assertFalse(broken['decoded'])
+        good, _ = DECODER['decode_record_cached'](record)
+        self.assertTrue(good['decoded'])
+        self.assertNotIn('direct_seq', good['embedded_nas'][0])
+
+    def test_flow_cause_namespaces(self):
+        for rat, payload, code, label in [('NR', '7e00440b', 11, 'PLMN not allowed'),
+                                          ('LTE', '076011', 17, 'Network failure')]:
+            detail = DECODER['decode_nas'](dict(rat=rat, direction='downlink', payload_hex=payload))
+            self.assertEqual((detail['cause_code'], detail['cause_text']), (code, label))
+
     def test_n1_sm_transport(self):
         for direction, payload, inner in [
             ("uplink", "7e00670100062e0101c10000", "request"),

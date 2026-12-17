@@ -1,0 +1,75 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Qualcomm SDX75 IPAv5.5 + WCN7851 WDI3 Hardware NAT / IPv6-CT Offload Daemon (ipacm)
+# Starts at S19 (strictly before S20network br-lan, S22u60-wifi & S25u60-5g; hot-start also supported via shim).
+
+START=19
+STOP=85
+USE_PROCD=1
+
+STATE_DIR="/data/openwrt-custom/state"
+DISABLED_FLAG="$STATE_DIR/ipa-accel.disabled"
+OC_SEED_FLAG="$STATE_DIR/ipa-oc-chnroute.seeded"
+STOCK_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
+STOCK_LIBPATH="/proc/1/root/usr/lib:/proc/1/root/lib"
+STOCK_IPACM="/proc/1/root/usr/bin/ipacm"
+SHIM_SO="/usr/lib/libu60_ipacm_shim.so"
+
+ipa_hw_supported() {
+	[ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && [ -c /dev/wwan_ioctl ] && \
+		[ -x "$STOCK_IPACM" ] && [ -x "$STOCK_LOADER" ]
+}
+
+seed_openclash_cn_fastpath() {
+	[ -f "$OC_SEED_FLAG" ] && return 0
+	[ -f /etc/config/openclash ] || return 0
+	mkdir -p "$STATE_DIR" 2>/dev/null || :
+	_chg=0
+	if [ "$(uci -q get openclash.config.china_ip_route 2>/dev/null || echo 0)" = "0" ]; then
+		uci -q set openclash.config.china_ip_route='1' && _chg=1
+	fi
+	if [ "$(uci -q get openclash.config.china_ip6_route 2>/dev/null || echo 0)" = "0" ]; then
+		uci -q set openclash.config.china_ip6_route='1' && _chg=1
+	fi
+	if [ -z "$(uci -q get openclash.config.china_ip_route_domain_source 2>/dev/null || :)" ]; then
+		uci -q set openclash.config.china_ip_route_domain_source='mrs' && _chg=1
+	fi
+	[ "$_chg" = "1" ] && uci -q commit openclash 2>/dev/null || :
+	echo 1 > "$OC_SEED_FLAG" 2>/dev/null || :
+}
+
+start_service() {
+	[ -f "$DISABLED_FLAG" ] && return 0
+	ipa_hw_supported || return 0
+
+	seed_openclash_cn_fastpath
+
+	mkdir -p /var/run/data/ipa /dev/socket/data/ipa /tmp/data_ipa \
+	         /data/misc/ipa /data/data_ipa /etc/data/ipa 2>/dev/null || :
+	chmod 0755 /var/run/data/ipa /dev/socket/data/ipa /tmp/data_ipa \
+	           /data/misc/ipa /data/data_ipa /etc/data/ipa 2>/dev/null || :
+
+	for _dev in /dev/wwan_ioctl /dev/ipa /dev/ipaNatTable /dev/ipa_adpl /dev/ipa_odl_ctl /dev/ipaIpv6CTTable; do
+		[ -c "$_dev" ] && chmod 0660 "$_dev" 2>/dev/null || :
+	done
+
+	[ -w /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ] && \
+		echo 1 > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || :
+	[ -w /proc/sys/net/netfilter/nf_conntrack_acct ] && \
+		echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null || :
+	[ -w /proc/sys/net/netfilter/nf_conntrack_pkt_threshold ] && \
+		echo 5 > /proc/sys/net/netfilter/nf_conntrack_pkt_threshold 2>/dev/null || :
+
+	procd_open_instance ipacm
+	if [ -s "$SHIM_SO" ]; then
+		procd_set_param env LD_PRELOAD="$SHIM_SO"
+	fi
+	procd_set_param command "$STOCK_LOADER" --library-path "$STOCK_LIBPATH" "$STOCK_IPACM"
+	procd_set_param nice -1
+	procd_set_param respawn 3600 2 0
+	procd_close_instance
+}
+
+stop_service() {
+	rm -f /var/run/data/ipa/ipacm.pid /var/run/data/ipa/u60-ipacm.pid 2>/dev/null || :
+}

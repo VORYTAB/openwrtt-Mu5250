@@ -32,10 +32,17 @@ fakeip_range="$(uci -q get openclash.config.fakeip_range)"
 if [ -z "$fakeip_range" ] || [ "$fakeip_range" = "0" ]; then
    fakeip_range="198.18.0.1/16"
 fi
+fakeip_range6="$(uci -q get openclash.config.fakeip_range6)"
+if [ -z "$fakeip_range6" ] || [ "$fakeip_range6" = "0" ]; then
+   fakeip_range6="2001:2::1/64"
+fi
 
 proxy_mode="$(uci -q get openclash.config.proxy_mode || echo rule)"
 china_ip_route="$(uci -q get openclash.config.china_ip_route || echo 0)"
 china_ip6_route="$(uci -q get openclash.config.china_ip6_route || echo 0)"
+ipv6_enable="$(uci -q get openclash.config.ipv6_enable || echo 0)"
+ipv6_mode="$(uci -q get openclash.config.ipv6_mode || echo 0)"
+enable_v6_udp_proxy="$(uci -q get openclash.config.enable_v6_udp_proxy || echo 1)"
 enable_redirect_dns="$(uci -q get openclash.config.enable_redirect_dns || echo 1)"
 router_self_proxy="$(uci -q get openclash.config.router_self_proxy || echo 1)"
 wisp_enabled="$(uci -q get u60_wifi.repeater.enabled || echo 0)"
@@ -118,6 +125,10 @@ if [ "$en_mode" = "fake-ip" ]; then
    nft "add rule inet fw4 openclash_mangle meta l4proto { tcp, udp } ip daddr { $fakeip_range } meta mark set $PROXY_FWMARK tproxy ip to 127.0.0.1:$tproxy_port counter accept comment \"OpenClash FakeIP TCP+UDP TProxy\""
 fi
 
+if [ "$proxy_mode" = "direct" ]; then
+   nft 'add rule inet fw4 openclash_mangle counter return comment "OpenClash Direct Real-IP IPA Bypass"'
+fi
+
 nft list set inet fw4 wan_ac_black_ips >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle ip daddr @wan_ac_black_ips counter return'
 nft list set inet fw4 wan_ac_black_ports >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle th dport @wan_ac_black_ports counter return'
 nft list set inet fw4 lan_ac_black_ips >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle ip saddr @lan_ac_black_ips counter return'
@@ -168,7 +179,7 @@ if [ "$router_self_proxy" = "1" ] || { [ "$enable_redirect_dns" != "2" ] && [ "$
    if [ "$en_mode" = "fake-ip" ]; then
       nft "add rule inet fw4 openclash_mangle_output meta l4proto { tcp, udp } ip daddr { $fakeip_range } meta mark set $PROXY_FWMARK counter accept"
    fi
-   if [ "$router_self_proxy" = "1" ]; then
+   if [ "$router_self_proxy" = "1" ] && [ "$proxy_mode" != "direct" ]; then
       if [ "$proxy_mode" != "global" ]; then
          if [ "$china_ip_route" = "1" ] && nft list set inet fw4 china_ip_route >/dev/null 2>&1; then
             if [ "$enable_redirect_dns" != "2" ] && nft list set inet fw4 china_ip_route_pass >/dev/null 2>&1; then
@@ -191,7 +202,7 @@ fi
 
 # 6. Harden & accelerate IPv6 TPROXY chains (WAN ingress guard + DNS bypass + socket fastpath + mode-aware CN bypass)
 if nft list chain inet fw4 openclash_mangle_v6 >/dev/null 2>&1; then
-   for h in $(nft -a list chain inet fw4 openclash_mangle_v6 2>/dev/null | awk '/OpenClash Direct v6 DoH\/DoT Bypass/ {print $NF}'); do
+   for h in $(nft -a list chain inet fw4 openclash_mangle_v6 2>/dev/null | awk '/OpenClash Direct v6 (DoH\/DoT|Real-IP IPA) Bypass/ {print $NF}'); do
       nft delete rule inet fw4 openclash_mangle_v6 handle "$h" 2>/dev/null || true
    done
 
@@ -199,6 +210,11 @@ if nft list chain inet fw4 openclash_mangle_v6 >/dev/null 2>&1; then
       for h in $(nft -a list chain inet fw4 openclash_mangle_v6 2>/dev/null | awk '/@china_ip6_route / {print $NF}'); do
          nft delete rule inet fw4 openclash_mangle_v6 handle "$h" 2>/dev/null || true
       done
+   elif [ "$proxy_mode" = "direct" ]; then
+      h_v6_tcp="$(nft -a list chain inet fw4 openclash_mangle_v6 2>/dev/null | awk '/OpenClash TCP Tproxy/ {print $NF; exit}')"
+      if [ -n "$h_v6_tcp" ]; then
+         nft "insert rule inet fw4 openclash_mangle_v6 position $h_v6_tcp counter return comment \"OpenClash Direct v6 Real-IP IPA Bypass\"" 2>/dev/null || true
+      fi
    elif [ "$china_ip6_route" = "1" ] && nft list set inet fw4 china_ip6_route >/dev/null 2>&1; then
       if ! nft list chain inet fw4 openclash_mangle_v6 2>/dev/null | grep -q '@china_ip6_route '; then
          h_v6_tcp="$(nft -a list chain inet fw4 openclash_mangle_v6 2>/dev/null | awk '/OpenClash TCP Tproxy/ {print $NF; exit}')"
@@ -253,6 +269,83 @@ if nft list chain inet fw4 openclash_mangle_output_v6 >/dev/null 2>&1; then
    h_v6_out="$(nft -a list chain inet fw4 openclash_mangle_output_v6 2>/dev/null | awk '/ct direction reply/ {print $NF; exit}')"
    if [ -n "$h_v6_out" ] && ! echo "$v6_out_rules" | grep -q 'th dport 53'; then
       nft "add rule inet fw4 openclash_mangle_output_v6 position $h_v6_out meta l4proto { tcp, udp } th dport 53 counter return" 2>/dev/null || true
+   fi
+fi
+
+# 6b. IPAv5.5 Hardware IPv6CT Coexistence Guard (raw_prerouting / raw_output notrack for IPv6 TPROXY ONLY):
+#     Qualcomm ipacm (ProcessTCPorUDPMsg_v6) offloads any IPv6 nf_conntrack entry matching br-lan's /64 prefix
+#     because IPv6 has no IPS_SRC_NAT flag. Marking foreign TPROXY-intercepted IPv6 flows (and Mihomo's spoofed
+#     IP_TRANSPARENT replies) as `notrack` at priority raw (-300) keeps them out of nf_conntrack so ipacm never
+#     hijacks proxied foreign IPv6 streams into /dev/ipaIpv6CTTable, while domestic CN IPv6 (@china_ip6_route)
+#     and Direct-mode Real-IPv6 remain tracked and achieve full IPAv5.5 + WCN7851 WDI3 hardware acceleration.
+for h in $(nft -a list chain inet fw4 raw_prerouting 2>/dev/null | awk '/jump openclash_raw_v6 / {print $NF}'); do
+   nft delete rule inet fw4 raw_prerouting handle "$h" 2>/dev/null || true
+done
+for h in $(nft -a list chain inet fw4 raw_output 2>/dev/null | awk '/jump openclash_raw_out_v6 / {print $NF}'); do
+   nft delete rule inet fw4 raw_output handle "$h" 2>/dev/null || true
+done
+nft flush chain inet fw4 openclash_raw_v6 2>/dev/null || true
+nft flush chain inet fw4 openclash_raw_out_v6 2>/dev/null || true
+
+if [ "$ipv6_enable" = "1" ] && [ "$ipv6_mode" = "0" ] && \
+   nft list chain inet fw4 openclash_mangle_v6 >/dev/null 2>&1 && \
+   nft list chain inet fw4 raw_prerouting >/dev/null 2>&1; then
+   nft add chain inet fw4 openclash_raw_v6 2>/dev/null || true
+   nft flush chain inet fw4 openclash_raw_v6
+
+   nft 'add rule inet fw4 openclash_raw_v6 iifname "rmnet*" counter return'
+   [ "$wisp_enabled" = "1" ] && nft 'add rule inet fw4 openclash_raw_v6 iifname "wlan0" counter return'
+   nft 'add rule inet fw4 openclash_raw_v6 iif "lo" counter return'
+   nft list set inet fw4 localnetwork6 >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr @localnetwork6 counter return'
+   nft 'add rule inet fw4 openclash_raw_v6 meta l4proto { tcp, udp } th dport 53 counter return'
+   nft 'add rule inet fw4 openclash_raw_v6 meta l4proto { tcp, udp } socket transparent 1 counter notrack accept comment "OpenClash v6 Raw Socket Fastpath"'
+
+   nft list set inet fw4 lan_ac_black_ipv6s >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ip6 saddr @lan_ac_black_ipv6s counter return'
+   nft list set inet fw4 lan_ac_black_macs >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ether saddr @lan_ac_black_macs counter return'
+
+   if [ "$en_mode" = "fake-ip" ]; then
+      nft "add rule inet fw4 openclash_raw_v6 meta l4proto tcp ip6 daddr { $fakeip_range6 } counter notrack accept comment \"OpenClash v6 FakeIP TCP NoTrack\""
+      [ "$enable_v6_udp_proxy" = "1" ] && \
+         nft "add rule inet fw4 openclash_raw_v6 meta l4proto udp ip6 daddr { $fakeip_range6 } counter notrack accept comment \"OpenClash v6 FakeIP UDP NoTrack\""
+   fi
+
+   nft list set inet fw4 wan_ac_black_ipv6s >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr @wan_ac_black_ipv6s counter return'
+   nft list set inet fw4 wan_ac_black_ports >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 th dport @wan_ac_black_ports counter return'
+   if [ "$en_mode" = "redir-host" ] && nft list set inet fw4 common_ports >/dev/null 2>&1; then
+      nft 'add rule inet fw4 openclash_raw_v6 th dport != @common_ports counter return'
+   fi
+
+   if [ "$proxy_mode" = "direct" ]; then
+      nft 'add rule inet fw4 openclash_raw_v6 counter return comment "OpenClash Direct v6 Track for IPA"'
+   else
+      if [ "$proxy_mode" != "global" ]; then
+         if [ "$china_ip6_route" = "1" ] && nft list set inet fw4 china_ip6_route >/dev/null 2>&1; then
+            if [ "$enable_redirect_dns" != "2" ] && nft list set inet fw4 china_ip6_route_pass >/dev/null 2>&1; then
+               nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr @china_ip6_route ip6 daddr != @china_ip6_route_pass counter return'
+            else
+               nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr @china_ip6_route counter return'
+            fi
+         elif [ "$china_ip6_route" = "2" ] && nft list set inet fw4 china_ip6_route >/dev/null 2>&1; then
+            if [ "$enable_redirect_dns" != "2" ] && nft list set inet fw4 china_ip6_route_pass >/dev/null 2>&1; then
+               nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr != @china_ip6_route ip6 daddr != @china_ip6_route_pass counter return'
+            else
+               nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr != @china_ip6_route counter return'
+            fi
+         fi
+      fi
+      nft 'add rule inet fw4 openclash_raw_v6 meta l4proto tcp counter notrack accept comment "OpenClash v6 TCP TProxy NoTrack"'
+      [ "$enable_v6_udp_proxy" = "1" ] && \
+         nft 'add rule inet fw4 openclash_raw_v6 meta l4proto udp counter notrack accept comment "OpenClash v6 UDP TProxy NoTrack"'
+   fi
+
+   nft 'insert rule inet fw4 raw_prerouting position 0 meta nfproto ipv6 meta l4proto { tcp, udp } counter jump openclash_raw_v6 comment "OpenClash IPv6 IPA NoTrack Guard"'
+
+   if nft list chain inet fw4 raw_output >/dev/null 2>&1; then
+      nft add chain inet fw4 openclash_raw_out_v6 2>/dev/null || true
+      nft flush chain inet fw4 openclash_raw_out_v6
+      nft 'add rule inet fw4 openclash_raw_out_v6 oif "lo" counter return'
+      nft 'add rule inet fw4 openclash_raw_out_v6 meta l4proto { tcp, udp } socket transparent 1 counter notrack accept comment "OpenClash v6 TProxy Reply NoTrack"'
+      nft 'insert rule inet fw4 raw_output position 0 meta nfproto ipv6 meta l4proto { tcp, udp } counter jump openclash_raw_out_v6 comment "OpenClash IPv6 Reply IPA NoTrack Guard"'
    fi
 fi
 

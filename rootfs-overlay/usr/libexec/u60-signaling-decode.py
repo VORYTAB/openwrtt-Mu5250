@@ -436,7 +436,7 @@ def nas_context_marker(record, cached_name=None):
 def diag_metadata_detail(record):
     dropped = bool(record.get("dropped_in_zlog"))
     msg = (
-        "DIAG 观测到该信令，但 ZLOG 单槽在轮询前已被覆盖（具体载荷与类型不可用）。"
+        "仅取得 DIAG 观测头，未关联到 ZLOG 正文。可能是共享槽覆写或关联失败，无法确定具体消息。"
         if dropped
         else "仅采集到 DIAG 日志头。消息载荷和具体类型不可用。"
     )
@@ -661,6 +661,32 @@ def _decode_partial_nr_ue_cap(payload, declared_payload_len=None):
     return out
 
 
+def _rrc_tx(value):
+    """Only the outer RRC message's transaction ID; never borrow a nested one."""
+    node = value.get('message') if isinstance(value, dict) else value
+    while isinstance(node, (list, tuple)) and len(node) == 2 and isinstance(node[0], str):
+        node = node[1]
+    if isinstance(node, dict):
+        tx = node.get('rrc-TransactionIdentifier')
+        if type(tx) is int and 0 <= tx <= 3:
+            return tx
+
+
+def _nas_summary(detail, rat, payload):
+    """Compact protocol metadata. No raw octets or subscriber identities."""
+    out = {k: detail[k] for k in ('name', 'decoded', 'psi', 'pti', 'cause_code', 'cause_text',
+                                  'security_header_type', 'security_header_label', 'outer_name', 'inner_name')
+           if detail.get(k) is not None}
+    out.update(nas_encrypted=bool(detail.get('nas_encrypted')),
+               nas_decrypted=bool(detail.get('nas_decrypted')))
+    if payload:
+        if rat == 'NR':
+            out['protocol'] = {0x7e: '5GMM', 0x2e: '5GSM'}.get(payload[0], 'NAS')
+        else:
+            out['protocol'] = {7: 'EMM', 2: 'ESM'}.get(payload[0] & 15, 'NAS')
+    return out
+
+
 def decode_rrc(record):
     if record.get("incomplete_segments"):
         missing = int(record.get("missing_mask") or 0)
@@ -751,6 +777,10 @@ def decode_rrc(record):
             name = rrc_message_name(value) or (type_name.lower() if type_name.startswith("SIB") else type_name)
             if name:
                 result["name"] = name
+                result['rrc_name'] = name
+            tx = _rrc_tx(value)
+            if tx is not None:
+                result['rrc_tx'] = tx
             nas_pdus = list(extract_rrc_nas_pdus(value))
             if nas_pdus:
                 embedded = []
@@ -773,16 +803,8 @@ def decode_rrc(record):
                 emb_trees = [d["value"] for d in embedded if d.get("value") is not None]
                 if isinstance(result.get("value"), dict) and emb_trees:
                     result["value"]["_embeddedNAS"] = emb_trees[0] if len(emb_trees) == 1 else emb_trees
-                result["embedded_nas"] = [
-                    {
-                        "name": d.get("name"),
-                        "nas_encrypted": bool(d.get("nas_encrypted")),
-                        "nas_decrypted": bool(d.get("nas_decrypted")),
-                        "security_header_type": d.get("security_header_type"),
-                        "security_header_label": d.get("security_header_label"),
-                    }
-                    for d in embedded
-                ]
+                result["embedded_nas"] = [_nas_summary(d, rat, blob)
+                                          for d, blob in zip(embedded, nas_pdus)]
                 primary_sht = next(
                     (d for d in embedded if d.get("nas_encrypted") and not d.get("nas_decrypted") and d.get("security_header_type") is not None),
                     next((d for d in embedded if d.get("security_header_type") is not None), None),
@@ -916,6 +938,20 @@ def _parse_plain_nas(rat, direction, payload):
     }
     if result['decoded'] and rat == 'NR':
         result.update(gsm_metadata(msg))
+    # Only read an actual decoded cause IE in its own namespace. In
+    # particular, an optional 5GSM cause on Accept is not a Reject.
+    if result['decoded'] and 'cause_code' not in result:
+        for ie in msg:
+            if ie._name not in ('5GMMCause', 'EMMCause', 'ESMCause'):
+                continue
+            for atom in ie:
+                if atom._name == ie._name and type(atom.get_val()) is int:
+                    code = atom.get_val()
+                    result['cause_code'] = code
+                    label = (atom.get_dic() or {}).get(code)
+                    if label:
+                        result['cause_text'] = label
+                    break
     labels = []
 
     def header_names(node):
@@ -1330,7 +1366,7 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        11,
+        12,
         record.get("direction"),
         record.get("rat"),
         record.get("layer"),
@@ -1338,6 +1374,8 @@ def detail_cache_key(record):
         record.get("version"),
         record.get("pdu_id"),
         record.get("truncated", False),
+        record.get('declared_payload_len'), record.get('segment_id'),
+        record.get('incomplete_segments'), record.get('seg_mask'), record.get('missing_mask'),
         record.get("payload_hex", ""),
     ]
     if NAS_CRYPTO is not None:
@@ -1355,6 +1393,54 @@ def cached_detail(key):
         with STATE_LOCK:
             WORKER_STATE["cache_hits"] += 1
         return json.loads(encoded)
+
+
+def _embedded_blobs(node, in_nas=False):
+    if isinstance(node, dict):
+        if in_nas and set(node) == {'hex'} and isinstance(node['hex'], str):
+            yield bytes.fromhex(node['hex'])
+        else:
+            in_nas = in_nas or str(node.get('choice', '')).lower().startswith(NAS_FIELD_PREFIXES)
+            for key, child in node.items():
+                if key != '_embeddedNAS':
+                    yield from _embedded_blobs(child, in_nas or key.lower().startswith(NAS_FIELD_PREFIXES))
+    elif isinstance(node, list):
+        for child in node:
+            yield from _embedded_blobs(child, in_nas)
+
+
+def _n1_key(raw, detail):
+    # TS 24.501 plain UL/DL NAS Transport, payload container type N1 SM.
+    # Require pycrate's parsed inner message too; do not scan ciphertext.
+    if not detail.get('inner_name') or not detail.get('decoded') or detail.get('nas_encrypted'):
+        return None
+    if len(raw) < 10 or raw[:2] != b'\x7e\x00' or raw[2] not in (0x67, 0x68) or raw[3] & 15 != 1:
+        return None
+    size = int.from_bytes(raw[4:6], 'big')
+    if 4 <= size <= len(raw) - 6 and raw[6] == 0x2e:
+        return hashlib.sha256(raw[6:6+size]).digest()
+
+
+def _flow_cache(record, detail):
+    # Content-only fields: never store a capture ID, sequence or a pairing
+    # in the shared decoder cache. Fingerprints stay inside the worker.
+    fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type',
+                                     'outer_name', 'inner_name') if detail.get(k) is not None}
+    if record.get('layer') == 'RRC' and detail.get('embedded_nas'):
+        fields['embedded_nas'] = detail['embedded_nas']
+        blobs = list(_embedded_blobs(detail.get('value')))
+        if len(blobs) == len(fields['embedded_nas']):
+            fields['_embedded_keys'] = [hashlib.sha256(b).digest() for b in blobs]
+            fields['_inner_keys'] = [_n1_key(b, child) for b, child in zip(blobs, fields['embedded_nas'])]
+    elif record.get('layer') != 'RRC' and detail.get('decoded') and not detail.get('nas_encrypted'):
+        try:
+            raw = bytes.fromhex(record.get('payload_hex', ''))
+        except (TypeError, ValueError):
+            raw = b''
+        if raw:
+            fields['_nas_key'] = hashlib.sha256(raw).digest()
+            fields['_inner_key'] = _n1_key(raw, detail)
+    return fields
 
 
 def decode_record_cached(record):
@@ -1383,6 +1469,7 @@ def decode_record_cached(record):
     direction = inferred_nas_direction(record)
     if direction:
         detail["direction"] = direction
+    flow = _flow_cache(record, detail)
     encoded = json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     with CACHE_LOCK:
         if len(encoded) <= CACHE_BYTES_LIMIT:
@@ -1391,19 +1478,11 @@ def decode_record_cached(record):
                 DETAIL_CACHE_BYTES -= len(DETAIL_CACHE.pop(next(iter(DETAIL_CACHE))))
             DETAIL_CACHE[key] = encoded
             DETAIL_CACHE_BYTES += len(encoded)
-        NAME_CACHE[key] = (
-            detail.get('name'),
-            detail.get('direction'),
-            {
-                k: detail[k]
-                for k in (
-                    'psi', 'pti', 'cause_code', 'cause_text',
-                    'nas_encrypted', 'nas_decrypted', 'nas_security_types',
-                    'security_header_type', 'security_header_label',
-                )
-                if k in detail
-            },
-        )
+        fields = {k: detail[k] for k in (
+            'psi', 'pti', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_decrypted',
+            'nas_security_types', 'security_header_type', 'security_header_label') if k in detail}
+        fields['_flow'] = flow
+        NAME_CACHE[key] = (detail.get('name'), detail.get('direction'), fields)
         NAME_CACHE_GEN += 1
         if len(NAME_CACHE) > NAME_CACHE_LIMIT:
             NAME_CACHE.pop(next(iter(NAME_CACHE)))
@@ -1460,6 +1539,61 @@ class DecodeLane:
         self.thread.join()
 
 
+def _link_embedded(row_contexts, snapshot, metadata):
+    """Only collapse unique, byte-identical copies within the visible window.
+
+    This is independent of the encrypted/plain timing heuristic. Keep both
+    source sequences accessible and do not export payload fingerprints.
+    """
+    direct, children = {}, []
+    for seq, key, context in row_contexts:
+        if context is None or str(seq) not in metadata:
+            continue
+        cid, stamp, _, direction, layer, rat = context
+        if not cid:
+            continue
+        direction = snapshot.get(key, (None, None))[1] or direction
+        if direction not in ('uplink', 'downlink'):
+            continue
+        fields = (snapshot.get(key) or (None, None, {}))[2] or {}
+        flow = fields.get('_flow', {})
+        if not flow.get('decoded'):
+            continue
+        group = (cid, rat, direction)
+        if layer == 'RRC':
+            for idx, digest in enumerate(flow.get('_embedded_keys', ())):
+                child = flow['embedded_nas'][idx]
+                if child.get('decoded') and not child.get('nas_encrypted'):
+                    children.append((seq, idx, stamp, group + (digest,), 'direct_seq'))
+                    inner = flow['_inner_keys'][idx]
+                    if inner:
+                        children.append((seq, idx, stamp, group + (inner,), 'inner_seq'))
+        elif flow.get('_nas_key'):
+            direct.setdefault(group + (flow['_nas_key'],), []).append((seq, stamp))
+            if flow.get('_inner_key'):
+                children.append((seq, None, stamp, group + (flow['_inner_key'],), 'inner_seq'))
+    # Resolve outer copies first. An already linked NAS Transport must not
+    # compete against its own RRC parent for the same inner 5GSM copy.
+    for field in ('direct_seq', 'inner_seq'):
+        candidates, uses = [], {}
+        for parent, idx, stamp, key, target in children:
+            if target != field or 'parent_seq' in metadata[str(parent)]:
+                continue
+            matches = [seq for seq, ts in direct.get(key, ()) if abs(ts - stamp) <= 120]
+            for seq in matches:
+                uses[seq] = uses.get(seq, 0) + 1
+            if len(matches) == 1:
+                candidates.append((parent, idx, matches[0]))
+        for parent, idx, seq in candidates:
+            if uses[seq] != 1 or 'parent_seq' in metadata[str(seq)]:
+                continue
+            owner = metadata[str(parent)]
+            if idx is not None:
+                owner = owner['embedded_nas'][idx]
+            owner[field] = seq
+            metadata[str(seq)]['parent_seq'] = parent
+
+
 def decode_names(path, limit, lane=None):
     names, directions, metadata = {}, {}, {}
     misses = []
@@ -1499,7 +1633,7 @@ def decode_names(path, limit, lane=None):
                 contexts[seq] = (identity, hint)
     with CACHE_LOCK:
         for seq, (_, _, key, _) in rows:
-            name, direction, fields = NAME_CACHE.get(key, (None, None, None))
+            name, direction, fields = name_snap.get(key, (None, None, None))
             if name:
                 names[str(seq)] = name
             if direction:
@@ -1507,11 +1641,15 @@ def decode_names(path, limit, lane=None):
             identity, hint = contexts.get(seq, (None, None))
             if name or direction or fields:
                 item = dict(fields or {})
+                flow = item.pop('_flow', {})
                 if identity is not None:
                     item['capture_id'] = identity
+                    item.update({k: v for k, v in flow.items() if not k.startswith('_')})
+                    if 'embedded_nas' in item:
+                        item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
                 if hint and hint.get('paired_plain_nas'):
                     if item.get('nas_encrypted') and not item.get('nas_decrypted'):
-                        n_lbl = (NAME_CACHE.get(hint['nas_key']) or (None,))[0] or hint['nas_label']
+                        n_lbl = (name_snap.get(hint['nas_key']) or (None,))[0] or hint['nas_label']
                         item.update(
                             inferred_name='关联明文 NAS #%d: %s' % (hint['nas_seq'], n_lbl),
                             inference_seq=hint['inference_seq'],
@@ -1522,6 +1660,7 @@ def decode_names(path, limit, lane=None):
                     item.update({k: v for k, v in hint.items() if k != 'security_type'})
                 item.pop('nas_security_types', None)
                 metadata[str(seq)] = item
+    _link_embedded(row_contexts, name_snap, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
             'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 

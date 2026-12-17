@@ -89,7 +89,11 @@ static int send_msg(void *h, unsigned msg, void *request, unsigned req_sz,
     }
     if (is_case("prime_failure")) return -1;
     reads++;
-    if (reads <= 5) {
+    unsigned prime_reads = 1 + 4 * has_armed_id(0xB800) + 2 * has_armed_id(0xB0E2);
+    if (is_case("mode_nr_rrc")) assert(req[10] == 0 && sig_le16(req + 8) == 0xB821);
+    if (is_case("mode_nr_nas")) assert(sig_le16(req + 8) == (req[10] ? 0xB800 : 0xB80B));
+    if ((unsigned)reads <= prime_reads) {
+        assert((req[10] == 0) == (reads % 2 == 1));
         FILE *fp = fopen("status", "r"); char buf[512];
         assert(fp && fgets(buf, sizeof(buf), fp)); fclose(fp);
         assert(strstr(buf, "\"capture_ready\":false"));
@@ -129,6 +133,7 @@ static int send_msg(void *h, unsigned msg, void *request, unsigned req_sz,
         return 0;
     }
     resp[4] = 48; resp[8] = 48; resp[10] = 0x0b; resp[11] = 0xb8;
+    if (is_case("mode_nr_rrc")) resp[10] = 0x21;
     resp[12] = (uint8_t)reads;
     return 0;
 }
@@ -220,6 +225,11 @@ int main(int argc, char **argv) {
             assert(rc == 0 && has_armed_id(0xB821) && has_armed_id(0xB0C0) && !has_armed_id(0xB80B) && !has_armed_id(0xB0ED));
         } else if (is_case("mode_nr")) {
             assert(rc == 0 && has_armed_id(0xB80B) && has_armed_id(0xB821) && !has_armed_id(0xB0ED) && !has_armed_id(0xB0C0));
+        } else if (is_case("mode_nr_nas")) {
+            assert(rc == 0 && armed_first_count == 4 && has_armed_id(0xB80A) && has_armed_id(0xB80B) &&
+                   has_armed_id(0xB800) && has_armed_id(0xB801));
+        } else if (is_case("mode_nr_rrc")) {
+            assert(rc == 0 && armed_first_count == 1 && has_armed_id(0xB821));
         } else if (is_case("mode_lte")) {
             assert(rc == 0 && has_armed_id(0xB0ED) && has_armed_id(0xB0C0) && !has_armed_id(0xB80B) && !has_armed_id(0xB821));
         } else if (is_case("mode_all")) {

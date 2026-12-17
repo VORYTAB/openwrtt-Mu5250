@@ -58,10 +58,12 @@
 #define TLS_KEY_PATH      "/data/openwrt-custom/state/u60-tls.key"
 #define VOICE_ENV_SH      "/usr/libexec/u60-voice-env.sh"
 
-#define PCM_RATE          8000
-#define PCM_FRAME_SAMPLES 160   /* 20 ms @ 8000 Hz */
-#define PCM_FRAME_BYTES   320   /* 160 * sizeof(int16_t) */
-#define UL_RING_CAP       3200  /* 400 ms @ 8000 Hz */
+#define PCM_RATE              16000
+#define PCM_FRAME_SAMPLES     320   /* 20 ms @ 16000 Hz */
+#define PCM_FRAME_BYTES       640   /* 320 * sizeof(int16_t) */
+#define UL_RING_CAP           6400  /* 400 ms @ 16000 Hz */
+#define UL_MAX_QUEUE_SAMPLES  2240  /* 140 ms @ 16000 Hz */
+#define RTP_PAYLOAD_20MS      160   /* 20 ms RTP payload bytes & 8kHz RTP clock ticks (G.722 & G.711) */
 #define MAX_HIST_ITEMS    50
 #define MAX_VM_ITEMS      30
 #define MAX_WS_CLIENTS    8
@@ -356,7 +358,7 @@ static void sha1_ws_accept(const char *ws_key, char out_b64[32]) {
     out_b64[o] = '\0';
 }
 
-/* -------------------- ITU-T G.711 PCMU (PT=0) & PCMA (PT=8) Codec -------------------- */
+/* -------------------- ITU-T G.711 (PCMU/PCMA) & G.722 (16kHz Wideband) Codecs -------------------- */
 static uint8_t pcm16_to_ulaw(int16_t pcm) {
     int mask = 0xFF;
     int s = pcm;
@@ -396,6 +398,185 @@ static int16_t alaw_to_pcm16(uint8_t a) {
     else if (seg == 1) t += 0x108;
     else { t += 0x108; t <<= (seg - 1); }
     return (int16_t)((a & 0x80) ? t : -t);
+}
+
+typedef struct {
+    int16_t s_predictor;
+    int32_t s_zero;
+    int8_t  part_reconst_mem[2];
+    int16_t prev_qtzd_reconst;
+    int16_t pole_mem[2];
+    int32_t diff_mem[6];
+    int16_t zero_mem[6];
+    int16_t log_factor;
+    int16_t scale_factor;
+} G722Band;
+
+typedef struct {
+    int16_t  qmf_mem[24];
+    G722Band band[2];
+} G722State;
+
+static inline int g722_clip(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline int16_t g722_clip_i16(int v) {
+    return (int16_t)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v));
+}
+
+static void g722_state_init(G722State *st) {
+    memset(st, 0, sizeof(*st));
+    st->band[0].scale_factor = 8;
+    st->band[1].scale_factor = 2;
+}
+
+static const int16_t g722_inv_log2[32] = {
+    2048, 2093, 2139, 2186, 2233, 2282, 2332, 2383,
+    2435, 2489, 2543, 2599, 2656, 2714, 2774, 2834,
+    2896, 2960, 3025, 3091, 3158, 3228, 3298, 3371,
+    3444, 3520, 3597, 3676, 3756, 3838, 3922, 4008
+};
+static const int16_t g722_high_step[2] = { 798, -214 };
+static const int16_t g722_high_inv_q[4] = { -926, -202, 926, 202 };
+static const int16_t g722_low_step[16] = {
+     -60, 3042, 1198, 538, 334, 172,  58, -30,
+    3042, 1198,  538, 334, 172,  58, -30, -60
+};
+static const int16_t g722_low_inv_q4[16] = {
+       0, -2557, -1612, -1121,  -786,  -530,  -323,  -150,
+    2557,  1612,  1121,   786,   530,   323,   150,     0
+};
+static const int16_t g722_low_inv_q6[64] = {
+     -17,   -17,   -17,   -17, -3101, -2738, -2376, -2088,
+   -1873, -1689, -1535, -1399, -1279, -1170, -1072,  -982,
+    -899,  -822,  -750,  -682,  -618,  -558,  -501,  -447,
+    -396,  -347,  -300,  -254,  -211,  -170,  -130,   -91,
+    3101,  2738,  2376,  2088,  1873,  1689,  1535,  1399,
+    1279,  1170,  1072,   982,   899,   822,   750,   682,
+     618,   558,   501,   447,   396,   347,   300,   254,
+     211,   170,   130,    91,    54,    17,   -54,   -17
+};
+static const int16_t g722_low_q[29] = {
+      35,   72,  110,  150,  190,  233,  276,  323,
+     370,  422,  473,  530,  587,  650,  714,  786,
+     858,  940, 1023, 1121, 1219, 1339, 1458, 1612,
+    1765, 1980, 2195, 2557, 2919
+};
+
+static inline void g722_apply_qmf(const int16_t s[24], int xout[2]) {
+    static const int16_t c[12] = { 3, -11, 12, 32, -210, 951, 3876, -805, 362, -156, 53, -11 };
+    int e = 0, o = 0;
+    for (int i = 0; i < 12; i++) {
+        o += (int)s[2 * i]     * (int)c[i];
+        e += (int)s[2 * i + 1] * (int)c[11 - i];
+    }
+    xout[0] = e;
+    xout[1] = o;
+}
+
+static void g722_adapt_predict(G722Band *b, int cur_diff) {
+    int cur_part = (b->s_zero + cur_diff) < 0;
+    int sg0 = (cur_part != b->part_reconst_mem[0]) ? 1 : -1;
+    int sg1 = (cur_part == b->part_reconst_mem[1]) ? 1 : -1;
+    b->part_reconst_mem[1] = b->part_reconst_mem[0];
+    b->part_reconst_mem[0] = (int8_t)cur_part;
+
+    b->pole_mem[1] = (int16_t)g722_clip(
+        ((sg0 * g722_clip(b->pole_mem[0], -8191, 8191)) >> 5) +
+        (sg1 * 128) + ((b->pole_mem[1] * 127) >> 7),
+        -12288, 12288);
+    int limit = 15360 - b->pole_mem[1];
+    b->pole_mem[0] = (int16_t)g722_clip(-192 * sg0 + ((b->pole_mem[0] * 255) >> 8), -limit, limit);
+
+    int sz = 0;
+    int d_nz = (cur_diff != 0) ? 1 : 0;
+    for (int k = 5; k >= 0; k--) {
+        int tmp = (k == 0) ? (cur_diff * 2) : b->diff_mem[k - 1];
+        int delta = d_nz * (((b->diff_mem[k] ^ cur_diff) < 0) ? -128 : 128);
+        b->zero_mem[k] = (int16_t)(((b->zero_mem[k] * 255) >> 8) + delta);
+        b->diff_mem[k] = tmp;
+        sz += (tmp * b->zero_mem[k]) >> 15;
+    }
+    b->s_zero = sz;
+
+    int16_t cur_qr = g722_clip_i16((b->s_predictor + cur_diff) * 2);
+    b->s_predictor = g722_clip_i16(b->s_zero +
+                                   ((b->pole_mem[0] * cur_qr) >> 15) +
+                                   ((b->pole_mem[1] * b->prev_qtzd_reconst) >> 15));
+    b->prev_qtzd_reconst = cur_qr;
+}
+
+static inline int g722_lin_scale(int log_f) {
+    int wd1 = g722_inv_log2[(log_f >> 6) & 31];
+    int sh = log_f >> 11;
+    return sh < 0 ? (wd1 >> -sh) : (wd1 << sh);
+}
+
+static inline void g722_update_low(G722Band *b, int il4) {
+    g722_adapt_predict(b, (b->scale_factor * g722_low_inv_q4[il4 & 15]) >> 10);
+    b->log_factor   = (int16_t)g722_clip(((b->log_factor * 127) >> 7) + g722_low_step[il4 & 15], 0, 18432);
+    b->scale_factor = (int16_t)g722_lin_scale(b->log_factor - (8 << 11));
+}
+
+static inline void g722_update_high(G722Band *b, int dhigh, int ih) {
+    g722_adapt_predict(b, dhigh);
+    b->log_factor   = (int16_t)g722_clip(((b->log_factor * 127) >> 7) + g722_high_step[ih & 1], 0, 22528);
+    b->scale_factor = (int16_t)g722_lin_scale(b->log_factor - (10 << 11));
+}
+
+/* Encode 2N 16kHz PCM samples -> N RFC 3551 G.722 octets */
+static void g722_encode_64k(G722State *st, uint8_t *dst, const int16_t *pcm16k, size_t n_samples) {
+    size_t pairs = n_samples >> 1;
+    for (size_t i = 0; i < pairs; i++) {
+        memmove(st->qmf_mem, st->qmf_mem + 2, 22 * sizeof(int16_t));
+        st->qmf_mem[22] = pcm16k[2 * i];
+        st->qmf_mem[23] = pcm16k[2 * i + 1];
+        int xout[2];
+        g722_apply_qmf(st->qmf_mem, xout);
+        int xlow  = (xout[0] + xout[1]) >> 14;
+        int xhigh = (xout[0] - xout[1]) >> 14;
+
+        int dh_diff = g722_clip_i16(xhigh - st->band[1].s_predictor);
+        int dh_abs  = dh_diff ^ (dh_diff >> 31);
+        int dh_pred = (141 * st->band[1].scale_factor) >> 8;
+        int ihigh   = (dh_abs < dh_pred ? 1 : 0) + (dh_diff >= 0 ? 2 : 0);
+
+        int dl_diff = g722_clip_i16(xlow - st->band[0].s_predictor);
+        int dl_lim  = ((dl_diff ^ (dl_diff >> 31)) + 1) << 10;
+        int q       = (dl_lim > g722_low_q[8] * st->band[0].scale_factor) ? 9 : 0;
+        while (q < 29 && dl_lim > g722_low_q[q] * st->band[0].scale_factor) q++;
+        int ilow    = ((dl_diff < 0) ? (q < 2 ? 63 : 33) : 61) - q;
+
+        int dhigh = (st->band[1].scale_factor * g722_high_inv_q[ihigh]) >> 10;
+        g722_update_high(&st->band[1], dhigh, ihigh);
+        g722_update_low(&st->band[0], ilow >> 2);
+        dst[i] = (uint8_t)((ihigh << 6) | (ilow & 0x3F));
+    }
+}
+
+/* Decode N RFC 3551 G.722 octets -> 2N 16kHz PCM samples */
+static void g722_decode_64k(G722State *st, int16_t *out16k, const uint8_t *src, size_t n_bytes) {
+    for (size_t i = 0; i < n_bytes; i++) {
+        int ihigh = (src[i] >> 6) & 0x03;
+        int ilow  = src[i] & 0x3F;
+
+        int rlow  = g722_clip(((st->band[0].scale_factor * g722_low_inv_q6[ilow]) >> 10) +
+                              st->band[0].s_predictor, -16384, 16383);
+        g722_update_low(&st->band[0], ilow >> 2);
+
+        int dhigh = (st->band[1].scale_factor * g722_high_inv_q[ihigh]) >> 10;
+        int rhigh = g722_clip(dhigh + st->band[1].s_predictor, -16384, 16383);
+        g722_update_high(&st->band[1], dhigh, ihigh);
+
+        memmove(st->qmf_mem, st->qmf_mem + 2, 22 * sizeof(int16_t));
+        st->qmf_mem[22] = (int16_t)(rlow + rhigh);
+        st->qmf_mem[23] = (int16_t)(rlow - rhigh);
+        int xout[2];
+        g722_apply_qmf(st->qmf_mem, xout);
+        out16k[2 * i]     = g722_clip_i16(xout[0] >> 11);
+        out16k[2 * i + 1] = g722_clip_i16(xout[1] >> 11);
+    }
 }
 
 /* -------------------- Daemon State & Synchronization -------------------- */
@@ -444,7 +625,7 @@ enum {
 };
 
 #define WS_OUT_Q_CAP    32
-#define WS_INLINE_BYTES 340
+#define WS_INLINE_BYTES 680
 
 typedef struct {
     uint8_t  opcode;
@@ -476,6 +657,8 @@ static pthread_mutex_t g_vm_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    g_vm_phase = VM_PHASE_NONE;
 static uint64_t        g_vm_phase_ms = 0;
 static uint32_t        g_vm_greet_sample = 0;
+static uint32_t        g_vm_greet_file_rate = 16000;
+static int16_t         g_vm_greet_prev_s = 0;
 static FILE           *g_vm_greet_fp = NULL;
 static FILE           *g_vm_rec_fp = NULL;
 static uint32_t        g_vm_rec_bytes = 0;
@@ -582,12 +765,17 @@ static socklen_t g_sip_dlg_alen = 0;
 
 static struct sockaddr_storage g_rtp_peer_addr;
 static socklen_t g_rtp_peer_alen = 0;
-static int      g_rtp_pt = 8; /* 8=PCMA, 0=PCMU */
+static int      g_rtp_pt = 9; /* 9=G722 (16kHz HD), 8=PCMA, 0=PCMU */
 static bool     g_rtp_marker_next = true;
+static bool     g_rtp_dec_reset = true;
 static uint16_t g_rtp_seq = 1;
 static uint32_t g_rtp_ts = 160;
 static uint32_t g_rtp_ssrc = 0x55363050;
 static uint32_t g_last_rfc2833_ts = 0xFFFFFFFFu;
+static G722State g_g722_enc;
+static G722State g_g722_dec;
+static int16_t  g_rtp_dl_prev_s = 0;
+static int16_t  g_rtp_ul_prev_s = 0;
 
 /* Uplink PCM Ring Buffer */
 static pthread_mutex_t g_ul_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -620,6 +808,8 @@ static struct {
     pthread_t             tx_tid;
     bool                  rx_joined;
     bool                  tx_joined;
+    volatile uint32_t     rx_hw_rate;
+    volatile uint32_t     tx_hw_rate;
 } g_dsp;
 
 static WsClient g_ws[MAX_WS_CLIENTS];
@@ -954,7 +1144,7 @@ static void append_history_ext_locked(const char *dir, const char *num, int dur,
     save_history_locked();
 }
 
-/* -------------------- Voicemail Index & 8kHz WAV Recording Engine -------------------- */
+/* -------------------- Voicemail Index & 16kHz WAV Recording Engine -------------------- */
 static void save_voicemails_locked(void) {
     mkdir("/data/openwrt-custom/state", 0755);
     mkdir(VM_DIR_PATH, 0755);
@@ -1029,15 +1219,15 @@ static int count_unread_voicemails_locked(void) {
     return u;
 }
 
-static void write_wav_hdr_8k16m(FILE *fp, uint32_t pcm_bytes) {
+static void write_wav_hdr_16k16m(FILE *fp, uint32_t pcm_bytes) {
     if (!fp) return;
     uint8_t h[44];
     uint32_t riff_sz = 36u + pcm_bytes;
     uint32_t fmt_sz  = 16u;
     uint16_t afmt    = 1u;
     uint16_t ch      = 1u;
-    uint32_t srate   = 8000u;
-    uint32_t brate   = 16000u;
+    uint32_t srate   = (uint32_t)PCM_RATE;       /* 16000 Hz */
+    uint32_t brate   = (uint32_t)(PCM_RATE * 2); /* 32000 B/s */
     uint16_t align   = 2u;
     uint16_t bps     = 16u;
     memcpy(h + 0,  "RIFF", 4);
@@ -1120,14 +1310,22 @@ static void vm_open_recording_file(const char *caller_num) {
 
     g_vm_rec_bytes = 0;
     g_vm_greet_sample = 0;
+    g_vm_greet_file_rate = PCM_RATE;
+    g_vm_greet_prev_s = 0;
     g_vm_greet_fp = fopen(VM_GREET_PATH, "rb");
     if (g_vm_greet_fp) {
-        /* Skip 44-byte standard WAV header if custom greeting.wav is present */
-        fseek(g_vm_greet_fp, 44, SEEK_SET);
+        /* Inspect 44-byte standard WAV header so legacy 8kHz & native 16kHz greeting.wav both play cleanly */
+        uint8_t wh[44];
+        if (fread(wh, 1, 44, g_vm_greet_fp) == 44 && memcmp(wh, "RIFF", 4) == 0) {
+            uint32_t sr = (uint32_t)wh[24] | ((uint32_t)wh[25] << 8) | ((uint32_t)wh[26] << 16) | ((uint32_t)wh[27] << 24);
+            if (sr == 8000u || sr == 16000u) g_vm_greet_file_rate = sr;
+        } else {
+            fseek(g_vm_greet_fp, 44, SEEK_SET);
+        }
     }
     g_vm_rec_fp = fopen(g_vm_tmp_path, "wb");
     if (g_vm_rec_fp)
-        write_wav_hdr_8k16m(g_vm_rec_fp, 0);
+        write_wav_hdr_16k16m(g_vm_rec_fp, 0);
     pthread_mutex_unlock(&g_vm_io_lock);
 }
 
@@ -1143,7 +1341,7 @@ static int vm_close_and_commit_locked(const char *rat_str) {
     snprintf(tmp_cp, sizeof(tmp_cp), "%s", g_vm_tmp_path);
     snprintf(fin_cp, sizeof(fin_cp), "%s", g_vm_fin_path);
     if (g_vm_rec_fp) {
-        write_wav_hdr_8k16m(g_vm_rec_fp, pcm_bytes);
+        write_wav_hdr_16k16m(g_vm_rec_fp, pcm_bytes);
         fclose(g_vm_rec_fp);
         g_vm_rec_fp = NULL;
     }
@@ -1157,8 +1355,8 @@ static int vm_close_and_commit_locked(const char *rat_str) {
     if (id_cp[0] == '\0' || tmp_cp[0] == '\0')
         return 0;
 
-    /* Discard empty hangup shorter than 0.6s (9600 bytes @ 8kHz 16-bit mono) */
-    if (pcm_bytes < 9600) {
+    /* Discard empty hangup shorter than 0.6s (19200 bytes @ 16kHz 16-bit mono) */
+    if (pcm_bytes < (uint32_t)(PCM_RATE * 2 * 6 / 10)) {
         unlink(tmp_cp);
         return 0;
     }
@@ -1168,7 +1366,7 @@ static int vm_close_and_commit_locked(const char *rat_str) {
         return 0;
     }
 
-    int dur_s = (int)((pcm_bytes + 8000u) / 16000u);
+    int dur_s = (int)((pcm_bytes + (uint32_t)PCM_RATE) / (uint32_t)(PCM_RATE * 2));
     if (dur_s < 1) dur_s = 1;
 
     /* Prune oldest voicemail WAV file if exceeding MAX_VM_ITEMS */
@@ -1209,31 +1407,50 @@ static void vm_abort_discard(void) {
     g_vm_phase_ms = 0;
 }
 
-/* Fill 20ms (160 samples @ 8kHz) of synthesized voicemail chime + prompt beep ("叮咚—嘟——")
+/* Fill 20ms (320 samples @ 16kHz) of synthesized voicemail chime + prompt beep ("叮咚—嘟——")
  * Returns true while greeting is still playing, false once greeting finishes -> transitions to RECORDING! */
 static bool vm_fill_greeting_20ms(int16_t out[PCM_FRAME_SAMPLES]) {
     pthread_mutex_lock(&g_vm_io_lock);
     if (g_vm_greet_fp) {
-        size_t nr = fread(out, sizeof(int16_t), PCM_FRAME_SAMPLES, g_vm_greet_fp);
-        if (nr > 0) {
-            if (nr < PCM_FRAME_SAMPLES)
-                memset(out + nr, 0, (PCM_FRAME_SAMPLES - nr) * sizeof(int16_t));
-            pthread_mutex_unlock(&g_vm_io_lock);
-            return true;
+        if (g_vm_greet_file_rate == 8000u) {
+            int16_t tmp8[160];
+            size_t nr = fread(tmp8, sizeof(int16_t), 160, g_vm_greet_fp);
+            if (nr > 0) {
+                if (nr < 160)
+                    memset(tmp8 + nr, 0, (160 - nr) * sizeof(int16_t));
+                int16_t prev = g_vm_greet_prev_s;
+                for (int i = 0; i < 160; i++) {
+                    int16_t cur = tmp8[i];
+                    out[2 * i]     = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
+                    out[2 * i + 1] = cur;
+                    prev = cur;
+                }
+                g_vm_greet_prev_s = prev;
+                pthread_mutex_unlock(&g_vm_io_lock);
+                return true;
+            }
+        } else {
+            size_t nr = fread(out, sizeof(int16_t), PCM_FRAME_SAMPLES, g_vm_greet_fp);
+            if (nr > 0) {
+                if (nr < PCM_FRAME_SAMPLES)
+                    memset(out + nr, 0, (PCM_FRAME_SAMPLES - nr) * sizeof(int16_t));
+                pthread_mutex_unlock(&g_vm_io_lock);
+                return true;
+            }
         }
         fclose(g_vm_greet_fp);
         g_vm_greet_fp = NULL;
     }
 
-    /* Built-in 2.35s pleasant 3-chime + classic answering-machine 880 Hz beep @ 8000 Hz (18800 samples):
-     *   0.00..0.30s: Silence settle (2400 samples)
-     *   0.30..0.52s: Note C5 523.25 Hz (1760 samples)
-     *   0.52..0.74s: Note E5 659.25 Hz (1760 samples)
-     *   0.74..1.02s: Note G5 783.99 Hz (2240 samples)
-     *   1.02..1.40s: Brief pause (3040 samples)
-     *   1.40..2.15s: Answering-machine Beep 880.0 Hz ("嘟——", 6000 samples)
-     *   2.15..2.35s: Clean tail before recording (1600 samples) */
-    const uint32_t total_samples = 18800u;
+    /* Built-in 2.35s pleasant 3-chime + classic answering-machine 880 Hz beep @ 16000 Hz (37600 samples):
+     *   0.00..0.30s: Silence settle (4800 samples)
+     *   0.30..0.52s: Note C5 523.25 Hz (3520 samples)
+     *   0.52..0.74s: Note E5 659.25 Hz (3520 samples)
+     *   0.74..1.02s: Note G5 783.99 Hz (4480 samples)
+     *   1.02..1.40s: Brief pause (6080 samples)
+     *   1.40..2.15s: Answering-machine Beep 880.0 Hz ("嘟——", 12000 samples)
+     *   2.15..2.35s: Clean tail before recording (3200 samples) */
+    const uint32_t total_samples = 37600u;
     uint32_t s0 = g_vm_greet_sample;
     if (s0 >= total_samples) {
         pthread_mutex_unlock(&g_vm_io_lock);
@@ -1245,19 +1462,22 @@ static bool vm_fill_greeting_20ms(int16_t out[PCM_FRAME_SAMPLES]) {
         float freq = 0.0f;
         uint32_t seg_start = 0, seg_len = 0;
         float amp = 0.0f;
-        if (idx >= 2400u && idx < 4160u)       { freq = 523.25f; seg_start = 2400u;  seg_len = 1760u; amp = 9500.0f; }
-        else if (idx >= 4160u && idx < 5920u)  { freq = 659.25f; seg_start = 4160u;  seg_len = 1760u; amp = 9500.0f; }
-        else if (idx >= 5920u && idx < 8160u)  { freq = 783.99f; seg_start = 5920u;  seg_len = 2240u; amp = 10000.0f; }
-        else if (idx >= 11200u && idx < 17200u){ freq = 880.00f; seg_start = 11200u; seg_len = 6000u; amp = 12000.0f; }
+        if (idx >= 4800u && idx < 8320u)        { freq = 523.25f; seg_start = 4800u;  seg_len = 3520u;  amp = 9500.0f; }
+        else if (idx >= 8320u && idx < 11840u)  { freq = 659.25f; seg_start = 8320u;  seg_len = 3520u;  amp = 9500.0f; }
+        else if (idx >= 11840u && idx < 16320u) { freq = 783.99f; seg_start = 11840u; seg_len = 4480u;  amp = 10000.0f; }
+        else if (idx >= 22400u && idx < 34400u) { freq = 880.00f; seg_start = 22400u; seg_len = 12000u; amp = 12000.0f; }
 
         if (freq > 0.0f && seg_len > 0) {
             uint32_t k = idx - seg_start;
             float env = 1.0f;
-            if (k < 200u) env = (float)k / 200.0f;
-            else if (seg_len - k < 320u) env = (float)(seg_len - k) / 320.0f;
+            if (k < 400u) env = (float)k / 400.0f;
+            else if (seg_len - k < 640u) env = (float)(seg_len - k) / 640.0f;
             /* Subtle exponential chime decay on first 3 notes */
             if (freq < 820.0f) env *= expf(-1.6f * (float)k / (float)seg_len);
-            float v = sinf(2.0f * (float)M_PI * freq * ((float)k / 8000.0f)) * amp * env;
+            float t = (float)k / (float)PCM_RATE;
+            float v = sinf(2.0f * (float)M_PI * freq * t) * amp * env;
+            if (freq < 820.0f)
+                v += sinf(4.0f * (float)M_PI * freq * t) * (amp * 0.14f) * env;
             if (v > 32000.0f) v = 32000.0f;
             if (v < -32000.0f) v = -32000.0f;
             out[i] = (int16_t)v;
@@ -1394,7 +1614,10 @@ static void build_state_json_locked(char *buf, size_t cap, bool include_secret_a
         "\"vm_total\":%d,"
         "\"last_error\":\"%s\","
         "\"https_ready\":%s,"
-        "\"ws_clients\":%d",
+        "\"ws_clients\":%d,"
+        "\"audio_rate\":%d,"
+        "\"dsp_rx_rate\":%u,"
+        "\"dsp_tx_rate\":%u",
         g_cfg.enabled ? "true" : "false",
         g_cfg.prefer_data ? "true" : "false",
         g_hal_ready ? "true" : "false",
@@ -1431,7 +1654,10 @@ static void build_state_json_locked(char *buf, size_t cap, bool include_secret_a
         g_vm_n,
         e_err,
         g_tls.ready ? "true" : "false",
-        wsc);
+        wsc,
+        PCM_RATE,
+        (unsigned)g_dsp.rx_hw_rate,
+        (unsigned)g_dsp.tx_hw_rate);
 
     if (include_secret_and_hist && (size_t)off + 256 < cap) {
         off += snprintf(buf + off, cap - (size_t)off, ",\"sip_pass\":\"%s\",\"voicemails\":[", e_pass);
@@ -1526,7 +1752,7 @@ static void ul_ring_push(const int16_t *samples, size_t n) {
     if (!samples || n == 0) return;
     pthread_mutex_lock(&g_ul_lock);
     /* Prevent unbounded latency buildup: if > 140ms queued, drop oldest 20ms */
-    while (g_ul_cnt + n > 1120 && g_ul_cnt >= PCM_FRAME_SAMPLES) {
+    while (g_ul_cnt + n > UL_MAX_QUEUE_SAMPLES && g_ul_cnt >= PCM_FRAME_SAMPLES) {
         g_ul_r = (g_ul_r + PCM_FRAME_SAMPLES) % UL_RING_CAP;
         g_ul_cnt -= PCM_FRAME_SAMPLES;
     }
@@ -1576,7 +1802,7 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
     if (can_send) {
         seq = g_rtp_seq++;
         ts = g_rtp_ts;
-        g_rtp_ts += PCM_FRAME_SAMPLES;
+        g_rtp_ts += RTP_PAYLOAD_20MS; /* Both G.722 (RFC 3551 §4.5.2) & G.711 advance RTP clock by 160 per 20ms */
         if (g_rtp_marker_next) {
             marker = true;
             g_rtp_marker_next = false;
@@ -1586,7 +1812,12 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
 
     if (!can_send) return;
 
-    uint8_t pkt[12 + PCM_FRAME_SAMPLES];
+    if (marker) {
+        g722_state_init(&g_g722_enc);
+        g_rtp_dl_prev_s = 0;
+    }
+
+    uint8_t pkt[12 + RTP_PAYLOAD_20MS];
     pkt[0] = 0x80; /* RTP v2 */
     pkt[1] = (uint8_t)((pt & 0x7F) | (marker ? 0x80 : 0));
     pkt[2] = (uint8_t)(seq >> 8);
@@ -1600,10 +1831,20 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
     pkt[10] = (uint8_t)(ssrc >> 8);
     pkt[11] = (uint8_t)(ssrc & 0xFF);
 
-    if (pt == 8) {
-        for (int i = 0; i < PCM_FRAME_SAMPLES; i++) pkt[12 + i] = pcm16_to_alaw(pcm[i]);
+    if (pt == 9) {
+        /* True 16 kHz Wideband HD Voice (ITU-T G.722 64 kbps: 320 samples -> 160 bytes) */
+        g722_encode_64k(&g_g722_enc, pkt + 12, pcm, PCM_FRAME_SAMPLES);
     } else {
-        for (int i = 0; i < PCM_FRAME_SAMPLES; i++) pkt[12 + i] = pcm16_to_ulaw(pcm[i]);
+        /* Legacy 8 kHz G.711 fallback: 3-tap [1,2,1]/4 anti-aliased 2:1 decimation (320 -> 160 samples) */
+        int16_t prev = g_rtp_dl_prev_s;
+        for (int i = 0; i < RTP_PAYLOAD_20MS; i++) {
+            int32_t s0 = pcm[2 * i];
+            int32_t s1 = pcm[2 * i + 1];
+            int16_t s8 = g722_clip_i16((prev + (s0 << 1) + s1) >> 2);
+            prev = (int16_t)s1;
+            pkt[12 + i] = (pt == 8) ? pcm16_to_alaw(s8) : pcm16_to_ulaw(s8);
+        }
+        g_rtp_dl_prev_s = prev;
     }
     sendto(rfd, pkt, sizeof(pkt), MSG_DONTWAIT, (struct sockaddr *)&dst, alen);
 }
@@ -1677,14 +1918,14 @@ static void *dsp_rx_thread_fn(void *arg) {
     (void)arg;
     qahw_stream_handle_t *in_hdl = NULL;
     static const uint32_t rx_devs[2]  = { AUDIO_DEVICE_IN_BACK_MIC, 0x80000010u /* AUDIO_DEVICE_IN_WIRED_HEADSET */ };
-    static const uint32_t rx_rates[2] = { PCM_RATE, 48000 };
+    static const uint32_t rx_rates[3] = { PCM_RATE /* 16000 */, 48000, 8000 };
     static const uint32_t rx_masks[3] = { AUDIO_CHANNEL_IN_MONO, 0x1u, 0x0u };
     struct qahw_stream_attributes_abi attr;
     uint32_t rx_rate = PCM_RATE;
     uint32_t chosen_dev = rx_devs[0], chosen_mask = rx_masks[0];
     int rx_ch = 1;
 
-    for (size_t ri = 0; ri < 2 && !in_hdl; ri++) {
+    for (size_t ri = 0; ri < 3 && !in_hdl; ri++) {
         for (size_t di = 0; di < 2 && !in_hdl; di++) {
             for (size_t mi = 0; mi < 3 && !in_hdl; mi++) {
                 uint32_t in_dev[1] = { rx_devs[di] };
@@ -1708,10 +1949,12 @@ static void *dsp_rx_thread_fn(void *arg) {
         fprintf(stderr, "[u60-voiced] QAHW RX capture open failed\n");
         return NULL;
     }
+    g_dsp.rx_hw_rate = rx_rate;
     fprintf(stderr, "[u60-voiced] QAHW RX capture open ok (rate=%u, mask=0x%x, dev=0x%x)\n",
             rx_rate, chosen_mask, chosen_dev);
 
-    size_t frame_bytes_hw = (rx_rate == 48000) ? (size_t)(960 * rx_ch * 2) : PCM_FRAME_BYTES;
+    size_t frame_bytes_hw = (rx_rate == 48000) ? (size_t)(960 * rx_ch * 2)
+                          : ((rx_rate == 8000) ? (size_t)(160 * rx_ch * 2) : PCM_FRAME_BYTES);
     size_t in_sz = frame_bytes_hw, out_sz = 0;
     g_dsp.stream_get_buf_sz(in_hdl, &in_sz, &out_sz);
     if (in_sz < frame_bytes_hw || in_sz > 16384) in_sz = frame_bytes_hw;
@@ -1722,12 +1965,14 @@ static void *dsp_rx_thread_fn(void *arg) {
         return NULL;
     }
 
-    uint8_t rx8k_frame[PCM_FRAME_BYTES];
-    size_t rx8k_pos = 0;
+    uint8_t rx16k_frame[PCM_FRAME_BYTES];
+    size_t rx16k_pos = 0;
     int16_t ds_frame[PCM_FRAME_SAMPLES];
     int ds_pos = 0;
-    int32_t acc6 = 0;
-    int cnt6 = 0;
+    int16_t triad[3] = {0, 0, 0};
+    int cnt3 = 0;
+    int16_t prev48_s = 0;
+    int16_t prev8_s = 0;
 
     while (g_dsp.running && !g_stop) {
         qahw_buffer_abi_t qb;
@@ -1744,43 +1989,58 @@ static void *dsp_rx_thread_fn(void *arg) {
         if (rx_rate == PCM_RATE) {
             size_t off = 0;
             while (off < valid) {
-                size_t need = PCM_FRAME_BYTES - rx8k_pos;
+                size_t need = PCM_FRAME_BYTES - rx16k_pos;
                 size_t take = (valid - off < need) ? (valid - off) : need;
-                if (rx8k_pos == 0 && take == PCM_FRAME_BYTES) {
+                if (rx16k_pos == 0 && take == PCM_FRAME_BYTES) {
                     vm_write_rx_pcm_20ms(buf + off, PCM_FRAME_BYTES);
                     rtp_send_dl_20ms((const int16_t *)(buf + off));
                     ws_broadcast_pcm(buf + off, PCM_FRAME_BYTES);
                 } else {
-                    memcpy(rx8k_frame + rx8k_pos, buf + off, take);
-                    rx8k_pos += take;
-                    if (rx8k_pos == PCM_FRAME_BYTES) {
-                        vm_write_rx_pcm_20ms(rx8k_frame, PCM_FRAME_BYTES);
-                        rtp_send_dl_20ms((const int16_t *)rx8k_frame);
-                        ws_broadcast_pcm(rx8k_frame, PCM_FRAME_BYTES);
-                        rx8k_pos = 0;
+                    memcpy(rx16k_frame + rx16k_pos, buf + off, take);
+                    rx16k_pos += take;
+                    if (rx16k_pos == PCM_FRAME_BYTES) {
+                        vm_write_rx_pcm_20ms(rx16k_frame, PCM_FRAME_BYTES);
+                        rtp_send_dl_20ms((const int16_t *)rx16k_frame);
+                        ws_broadcast_pcm(rx16k_frame, PCM_FRAME_BYTES);
+                        rx16k_pos = 0;
                     }
                 }
                 off += take;
             }
-        } else {
-            /* 48000 Hz -> 8000 Hz 6:1 box-filter decimation */
+        } else if (rx_rate == 48000) {
+            /* 48000 Hz -> 16000 Hz 3:1 anti-aliased decimation ([1, 2, 2, 1]/6 FIR low-pass) */
             const int16_t *s16 = (const int16_t *)buf;
             size_t nsamp = valid / sizeof(int16_t);
             for (size_t i = 0; i < nsamp; i++) {
-                acc6 += s16[i];
-                if (++cnt6 == 6) {
-                    int32_t avg = acc6 / 6;
-                    if (avg > 32767) avg = 32767;
-                    if (avg < -32768) avg = -32768;
-                    ds_frame[ds_pos++] = (int16_t)avg;
-                    acc6 = 0;
-                    cnt6 = 0;
+                triad[cnt3++] = s16[i];
+                if (cnt3 == 3) {
+                    int32_t filt = ((int32_t)prev48_s + 2 * (int32_t)triad[0] +
+                                    2 * (int32_t)triad[1] + (int32_t)triad[2]) / 6;
+                    prev48_s = triad[2];
+                    cnt3 = 0;
+                    ds_frame[ds_pos++] = g722_clip_i16(filt);
                     if (ds_pos == PCM_FRAME_SAMPLES) {
                         vm_write_rx_pcm_20ms((const uint8_t *)ds_frame, PCM_FRAME_BYTES);
                         rtp_send_dl_20ms(ds_frame);
                         ws_broadcast_pcm((const uint8_t *)ds_frame, PCM_FRAME_BYTES);
                         ds_pos = 0;
                     }
+                }
+            }
+        } else {
+            /* 8000 Hz -> 16000 Hz 1:2 linear interpolation fallback */
+            const int16_t *s16 = (const int16_t *)buf;
+            size_t nsamp = valid / sizeof(int16_t);
+            for (size_t i = 0; i < nsamp; i++) {
+                int16_t cur = s16[i];
+                ds_frame[ds_pos++] = (int16_t)(((int32_t)prev8_s + (int32_t)cur) >> 1);
+                ds_frame[ds_pos++] = cur;
+                prev8_s = cur;
+                if (ds_pos >= PCM_FRAME_SAMPLES) {
+                    vm_write_rx_pcm_20ms((const uint8_t *)ds_frame, PCM_FRAME_BYTES);
+                    rtp_send_dl_20ms(ds_frame);
+                    ws_broadcast_pcm((const uint8_t *)ds_frame, PCM_FRAME_BYTES);
+                    ds_pos = 0;
                 }
             }
         }
@@ -1803,7 +2063,7 @@ static void *dsp_tx_thread_fn(void *arg) {
     memset(&attr, 0, sizeof(attr));
     attr.type = QAHW_AUDIO_PLAYBACK_VOICE_CALL_MUSIC;
     attr.direction = QAHW_STREAM_OUTPUT;
-    attr.sample_rate = PCM_RATE;
+    attr.sample_rate = PCM_RATE; /* 16000 Hz */
     attr.channel_mask = AUDIO_CHANNEL_OUT_MONO;
     attr.format = AUDIO_FORMAT_PCM_16_BIT;
 
@@ -1820,14 +2080,28 @@ static void *dsp_tx_thread_fn(void *arg) {
             tx_rate = 48000;
             tx_ch = 2;
         } else {
-            fprintf(stderr, "[u60-voiced] QAHW TX playback open failed\n");
-            return NULL;
+            out_hdl = NULL;
+            memset(&attr, 0, sizeof(attr));
+            attr.type = QAHW_AUDIO_PLAYBACK_VOICE_CALL_MUSIC;
+            attr.direction = QAHW_STREAM_OUTPUT;
+            attr.sample_rate = 8000;
+            attr.channel_mask = AUDIO_CHANNEL_OUT_MONO;
+            attr.format = AUDIO_FORMAT_PCM_16_BIT;
+            if (g_dsp.stream_open(g_dsp.mod, attr, 1, out_dev, 0, NULL, NULL, NULL, &out_hdl) == 0 && out_hdl) {
+                tx_rate = 8000;
+                tx_ch = 1;
+            } else {
+                fprintf(stderr, "[u60-voiced] QAHW TX playback open failed\n");
+                return NULL;
+            }
         }
     }
+    g_dsp.tx_hw_rate = tx_rate;
     fprintf(stderr, "[u60-voiced] QAHW TX playback open ok (rate=%u, ch=%d)\n", tx_rate, tx_ch);
 
     int16_t frame[PCM_FRAME_SAMPLES];
     int16_t up48_st[960 * 2];
+    int16_t dn8_m[160];
     int16_t prev_s = 0;
     uint64_t next_tick = mono_ms();
 
@@ -1854,13 +2128,13 @@ static void *dsp_tx_thread_fn(void *arg) {
         if (tx_rate == PCM_RATE && tx_ch == 1) {
             qb.buffer = frame;
             qb.size = PCM_FRAME_BYTES;
-        } else {
-            /* Linear 1:6 upsampler (8kHz mono -> 48kHz stereo) */
+        } else if (tx_rate == 48000) {
+            /* Linear 1:3 upsampler (16kHz mono -> 48kHz stereo: 320 -> 960 stereo frames) */
             int o = 0;
             for (int i = 0; i < PCM_FRAME_SAMPLES; i++) {
                 int32_t s_cur = frame[i];
-                for (int k = 1; k <= 6; k++) {
-                    int16_t interp = (int16_t)(((int32_t)prev_s * (6 - k) + s_cur * k) / 6);
+                for (int k = 1; k <= 3; k++) {
+                    int16_t interp = (int16_t)(((int32_t)prev_s * (3 - k) + s_cur * k) / 3);
                     up48_st[o++] = interp;
                     up48_st[o++] = interp;
                 }
@@ -1868,6 +2142,15 @@ static void *dsp_tx_thread_fn(void *arg) {
             }
             qb.buffer = up48_st;
             qb.size = sizeof(up48_st);
+        } else {
+            /* 2:1 decimation fallback (16kHz mono -> 8kHz mono) */
+            for (int i = 0; i < 160; i++) {
+                int32_t s0 = frame[2 * i], s1 = frame[2 * i + 1];
+                dn8_m[i] = g722_clip_i16(((int32_t)prev_s + (s0 << 1) + s1) >> 2);
+                prev_s = (int16_t)s1;
+            }
+            qb.buffer = dn8_m;
+            qb.size = sizeof(dn8_m);
         }
         ssize_t nw = g_dsp.stream_write(out_hdl, &qb);
 
@@ -1937,6 +2220,7 @@ static void dsp_start_session(void) {
     int vol = g_cfg.volume;
     bool muted = g_muted;
     g_rtp_marker_next = true;
+    g_rtp_dec_reset = true;
     pthread_mutex_unlock(&g_lock);
 
     dsp_apply_volume_dsp_locked(vol);
@@ -3216,29 +3500,39 @@ static bool sip_check_auth_locked(const char *msg, const char *method) {
     return (strcasecmp(resp, expected) == 0);
 }
 
+static const char *rtp_pt_name(int pt) {
+    if (pt == 9) return "G722";
+    if (pt == 8) return "PCMA";
+    return "PCMU";
+}
+
 static int build_local_sdp_locked(const struct sockaddr_storage *peer, socklen_t plen, char *sdp, size_t cap) {
     char lip[64];
     bool v6 = false;
     discover_local_ip_for_peer(peer, plen, lip, sizeof(lip), &v6);
     const char *af = v6 ? "IP6" : "IP4";
-    int pt1 = (g_rtp_pt == 0) ? 0 : 8;
-    int pt2 = (pt1 == 8) ? 0 : 8;
-    const char *n1 = (pt1 == 8) ? "PCMA" : "PCMU";
-    const char *n2 = (pt2 == 8) ? "PCMA" : "PCMU";
+    int pt1 = (g_rtp_pt == 9 || g_rtp_pt == 8 || g_rtp_pt == 0) ? g_rtp_pt : 9;
+    int pt2 = (pt1 == 9) ? 8 : 9;
+    int pt3 = (pt1 == 0 || pt2 == 0) ? 8 : 0;
     return snprintf(sdp, cap,
         "v=0\r\n"
         "o=u60voiced 1000 1000 IN %s %s\r\n"
-        "s=U60Pro VoNR\r\n"
+        "s=U60Pro VoNR HD\r\n"
         "c=IN %s %s\r\n"
         "t=0 0\r\n"
-        "m=audio %d RTP/AVP %d %d 101\r\n"
+        "m=audio %d RTP/AVP %d %d %d 101\r\n"
+        "a=rtpmap:%d %s/8000\r\n"
         "a=rtpmap:%d %s/8000\r\n"
         "a=rtpmap:%d %s/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n"
         "a=fmtp:101 0-15\r\n"
         "a=ptime:20\r\n"
         "a=sendrecv\r\n",
-        af, lip, af, lip, g_cfg.rtp_port, pt1, pt2, pt1, n1, pt2, n2);
+        af, lip, af, lip, g_cfg.rtp_port,
+        pt1, pt2, pt3,
+        pt1, rtp_pt_name(pt1),
+        pt2, rtp_pt_name(pt2),
+        pt3, rtp_pt_name(pt3));
 }
 
 static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_storage *fallback_peer, socklen_t fplen) {
@@ -3286,6 +3580,7 @@ static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
         while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
 
         int first_pt = -1;
+        bool has_g722 = false;
         while (*p && *p != '\r' && *p != '\n') {
             while (*p == ' ' || *p == '\t') p++;
             if (!isdigit((unsigned char)*p)) {
@@ -3293,10 +3588,12 @@ static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
                 continue;
             }
             int pt_num = atoi(p);
-            if (first_pt < 0 && (pt_num == 0 || pt_num == 8))
+            if (pt_num == 9) has_g722 = true;
+            if (first_pt < 0 && (pt_num == 9 || pt_num == 0 || pt_num == 8))
                 first_pt = pt_num;
             while (isdigit((unsigned char)*p)) p++;
         }
+        if (has_g722) first_pt = 9; /* Prefer 16 kHz wideband G.722 whenever offered by SIP peer */
         if (first_pt >= 0) {
             rport = cand_port;
             chosen_pt = first_pt;
@@ -3309,6 +3606,7 @@ static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
 
     g_rtp_pt = chosen_pt;
     g_rtp_marker_next = true;
+    g_rtp_dec_reset = true;
 
     /* Use symmetric source IP from SIP peer if SDP had RFC1918/NAT mismatch, else SDP c= */
     if (fallback_peer && fplen > 0) {
@@ -3441,8 +3739,9 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
 
         char sdp[512], pkt[2048], branch[24];
         gen_random_alnum(branch, 14);
-        g_rtp_pt = 8;
+        g_rtp_pt = 9;
         g_rtp_marker_next = true;
+        g_rtp_dec_reset = true;
         build_local_sdp_locked(&g_sip_dlg_addr, g_sip_dlg_alen, sdp, sizeof(sdp));
         snprintf(pkt, sizeof(pkt),
             "INVITE %s SIP/2.0\r\n"
@@ -3787,17 +4086,32 @@ static void rtp_on_readable(void) {
             pthread_mutex_unlock(&g_lock);
             continue;
         }
+        bool need_dec_rst = g_rtp_dec_reset;
+        g_rtp_dec_reset = false;
         pthread_mutex_unlock(&g_lock);
 
-        if (pt != 0 && pt != 8) continue;
-        if (plen > 640) plen = 640;
-        int16_t pcm[640];
-        if (pt == 8) {
-            for (size_t i = 0; i < plen; i++) pcm[i] = alaw_to_pcm16(payload[i]);
-        } else {
-            for (size_t i = 0; i < plen; i++) pcm[i] = ulaw_to_pcm16(payload[i]);
+        if (need_dec_rst) {
+            g722_state_init(&g_g722_dec);
+            g_rtp_ul_prev_s = 0;
         }
-        ul_ring_push(pcm, plen);
+
+        if (pt != 9 && pt != 0 && pt != 8) continue;
+        if (plen > 320) plen = 320; /* up to 40ms RTP packet -> 640 samples @ 16kHz */
+        int16_t pcm16k[640];
+        if (pt == 9) {
+            g722_decode_64k(&g_g722_dec, pcm16k, payload, plen);
+            ul_ring_push(pcm16k, plen * 2);
+        } else {
+            int16_t prev = g_rtp_ul_prev_s;
+            for (size_t i = 0; i < plen; i++) {
+                int16_t cur = (pt == 8) ? alaw_to_pcm16(payload[i]) : ulaw_to_pcm16(payload[i]);
+                pcm16k[2 * i]     = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
+                pcm16k[2 * i + 1] = cur;
+                prev = cur;
+            }
+            g_rtp_ul_prev_s = prev;
+            ul_ring_push(pcm16k, plen * 2);
+        }
     }
 }
 
@@ -4157,7 +4471,7 @@ static void run_websocket_session(int fd, SSL *ssl, const char *req_hdr) {
             break;
         } else if (opcode == 0x9 /* Ping */) {
             if (!ws_write_frame_direct(fd, ssl, 0xA, payload, plen)) break;
-        } else if (opcode == 0x2 /* Binary: 16-bit LE 8kHz mono PCM uplink */) {
+        } else if (opcode == 0x2 /* Binary: 16-bit LE 16kHz mono PCM uplink */) {
             size_t n_samp = plen / 2;
             if (n_samp > 0)
                 ul_ring_push((const int16_t *)payload, n_samp);

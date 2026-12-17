@@ -1308,7 +1308,7 @@ if (cmd == 'signaling') {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
 			exit(1);
 		}
-		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'lte'])) {
+		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'nr_nas', 'nr_rrc', 'lte'])) {
 			print('{"ok":false,"error":"invalid_capture_mode"}\n');
 			exit(1);
 		}
@@ -1377,7 +1377,8 @@ if (cmd == 'signaling') {
 					incomplete_segments: r.incomplete_segments, seg_mask: r.seg_mask, missing_mask: r.missing_mask,
 					source: r.source, nas_encrypted: r.nas_encrypted, nas_decrypted: r.nas_decrypted,
 					diag_observed: r.diag_observed, dropped_in_zlog: r.dropped_in_zlog,
-					diag_matched: r.diag_matched, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
+					diag_matched: r.diag_matched, diag_ambiguous: r.diag_ambiguous,
+					diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
 		}
@@ -1392,7 +1393,9 @@ if (cmd == 'signaling') {
 					if (!meta || (r.capture_id && meta.capture_id != r.capture_id)) continue;
 					if (named.names && named.names[key]) r.name = named.names[key];
 					if (named.directions && named.directions[key]) r.direction = named.directions[key];
-					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label'])
+					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms',
+					                   'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label', 'paired_plain_nas',
+					                   'decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'embedded_nas', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name'])
 						if (meta[field] != null) r[field] = meta[field];
 				}
 			}
@@ -1418,7 +1421,7 @@ if (cmd == 'signaling') {
 				ok: true, record: rec,
 				detail: {
 					decoded: false, reason: rec.diag_observed ? 'diag_metadata_only' : 'decoder_unavailable',
-					message: rec.diag_observed ? (rec.dropped_in_zlog ? 'DIAG 观测到该信令，但 ZLOG 单槽在轮询前已被覆盖（载荷不可用）。' : '仅采集到 DIAG 日志头，消息载荷不可用。') : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
+					message: rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用，无法确定具体类型。' : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
 				}
 			}));
 			exit(0);
@@ -2355,6 +2358,12 @@ if (cmd == 'signaling') {
 	if (fs.access('/etc/openclash/custom/openclash_custom_firewall_rules.sh'))
 		system('/etc/openclash/custom/openclash_custom_firewall_rules.sh --no-sync >/dev/null 2>&1');
 	print(sprintf('%J\n', { ok: true, mode }));
+} else if (cmd == 'ipa-accel') {
+	let sub = lc(ARGV[1] || 'status');
+	if (!(sub in ['status', 'enable', 'disable', '1', '0', 'on', 'off', 'true', 'false']))
+		sub = 'status';
+	let out = trim(sh(`/usr/sbin/u60-ipa-accel ${sub}`));
+	print((out && length(out) > 2) ? out + '\n' : '{"ok":false,"error":"u60-ipa-accel unavailable"}\n');
 } else if (cmd == 'oc-select') {
 	let grp = ARGV[1] || '';
 	let node = ARGV[2] || '';

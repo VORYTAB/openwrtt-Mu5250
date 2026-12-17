@@ -68,23 +68,23 @@ var gVoiceAudio = {
 	onUiSync: null,
 	startedAt: 0,
 	nextPlayTime: 0,
-	ulBuf: new Int16Array(160),
+	ulBuf: new Int16Array(320),
 	ulPos: 0,
 	posFrac: 0
 };
 
 var WORKLET_CODE = [
-	'class U60Pcm8kProcessor extends AudioWorkletProcessor {',
+	'class U60Pcm16kProcessor extends AudioWorkletProcessor {',
 	'  constructor() {',
 	'    super();',
-	'    this.buf = new Int16Array(160);',
+	'    this.buf = new Int16Array(320);',
 	'    this.pos = 0;',
 	'    this.frac = 0;',
 	'  }',
 	'  process(inputs) {',
 	'    const inp = inputs && inputs[0] && inputs[0][0];',
 	'    if (!inp || !inp.length) return true;',
-	'    const ratio = (sampleRate || 48000) / 8000.0;',
+	'    const ratio = (sampleRate || 48000) / 16000.0;',
 	'    let p = this.frac;',
 	'    while (p < inp.length) {',
 	'      const i0 = Math.floor(p);',
@@ -93,7 +93,7 @@ var WORKLET_CODE = [
 	'      for (let k = i0; k < i1; k++) sum += inp[k];',
 	'      const s = Math.max(-1, Math.min(1, sum / (i1 - i0)));',
 	'      this.buf[this.pos++] = s < 0 ? (s * 32768) : (s * 32767);',
-	'      if (this.pos >= 160) {',
+	'      if (this.pos >= 320) {',
 	'        const out = new Int16Array(this.buf);',
 	'        this.port.postMessage(out.buffer, [out.buffer]);',
 	'        this.pos = 0;',
@@ -104,7 +104,7 @@ var WORKLET_CODE = [
 	'    return true;',
 	'  }',
 	'}',
-	'registerProcessor("u60-pcm8k", U60Pcm8kProcessor);'
+	'registerProcessor("u60-pcm16k", U60Pcm16kProcessor);'
 ].join('\n');
 
 var VOICE_CSS = [
@@ -773,8 +773,8 @@ function getCleanRealm() {
 	}
 }
 
-function downsampleFloatTo8k(input, inRate, onPcmFrame) {
-	var ratio = (inRate || 48000) / 8000.0;
+function downsampleFloatTo16k(input, inRate, onPcmFrame) {
+	var ratio = (inRate || 48000) / 16000.0;
 	var pos = gVoiceAudio.posFrac;
 	while (pos < input.length) {
 		var i0 = Math.floor(pos);
@@ -783,7 +783,7 @@ function downsampleFloatTo8k(input, inRate, onPcmFrame) {
 		for (var k = i0; k < i1; k++) sum += input[k];
 		var s = Math.max(-1, Math.min(1, sum / (i1 - i0)));
 		gVoiceAudio.ulBuf[gVoiceAudio.ulPos++] = s < 0 ? (s * 32768) : (s * 32767);
-		if (gVoiceAudio.ulPos >= 160) {
+		if (gVoiceAudio.ulPos >= 320) {
 			var pkt = new Int16Array(gVoiceAudio.ulBuf);
 			onPcmFrame(pkt.buffer);
 			gVoiceAudio.ulPos = 0;
@@ -835,7 +835,7 @@ function tryRealmDownlinkCtx(win) {
 		var ctx = null;
 		try {
 			ctx = new AC();
-			var tbuf = ctx.createBuffer(1, 1, 8000);
+			var tbuf = ctx.createBuffer(1, 1, 16000);
 			var tsrc = ctx.createBufferSource();
 			tsrc.buffer = tbuf;
 			tsrc.connect(ctx.destination);
@@ -887,17 +887,17 @@ function playDownlinkPcm16(pcm16) {
 			}
 			var baseUs = Math.round(((window.performance && performance.now) ? performance.now() : Date.now()) * 1000);
 			if (baseUs <= gVoiceAudio.dlPtsUs) baseUs = gVoiceAudio.dlPtsUs + 10000;
-			var step = 80;
+			var step = 160;
 			for (var off = 0; off < pcm16.length; off += step) {
 				var len = Math.min(step, pcm16.length - off);
 				var f32 = new Float32Array(len);
 				for (var i = 0; i < len; i++) f32[i] = pcm16[off + i] / 32768.0;
-				var tsUs = baseUs + Math.round((off * 1000000) / 8000);
+				var tsUs = baseUs + Math.round((off * 1000000) / 16000);
 				gVoiceAudio.dlPtsUs = tsUs;
 				(function(frameData, pts) {
 					var ad = new AD({
 						format: 'f32-planar',
-						sampleRate: 8000,
+						sampleRate: 16000,
 						numberOfFrames: frameData.length,
 						numberOfChannels: 1,
 						timestamp: pts,
@@ -920,7 +920,7 @@ function playDownlinkPcm16(pcm16) {
 	}
 	try {
 		if (curCtx.state === 'suspended' && curCtx.resume) curCtx.resume();
-		var abuf = curCtx.createBuffer(1, pcm16.length, 8000);
+		var abuf = curCtx.createBuffer(1, pcm16.length, 16000);
 		var ch = abuf.getChannelData(0);
 		for (var j = 0; j < pcm16.length; j++) ch[j] = pcm16[j] / 32768.0;
 		var now = curCtx.currentTime;
@@ -1063,7 +1063,7 @@ function tryRealmWebAudioCapture(win, stream, sendPcmBuffer) {
 							resolve(true);
 						}
 						var input = ev.inputBuffer.getChannelData(0);
-						downsampleFloatTo8k(input, inRate, sendPcmBuffer);
+						downsampleFloatTo16k(input, inRate, sendPcmBuffer);
 					};
 					// Swallow post-hook RangeError if extension connected native graph before recursing!
 					try { src.connect(proc); } catch (ce1) {}
@@ -1097,7 +1097,7 @@ function tryRealmWebAudioCapture(win, stream, sendPcmBuffer) {
 				var url = URLObj.createObjectURL(blob);
 				uctx.audioWorklet.addModule(url).then(function() {
 					var settledWk = false;
-					var wnode = new AWNode(uctx, 'u60-pcm8k', { numberOfInputs: 1, numberOfOutputs: 0 });
+					var wnode = new AWNode(uctx, 'u60-pcm16k', { numberOfInputs: 1, numberOfOutputs: 0 });
 					wnode.port.onmessage = function(ev) {
 						if (!settledWk) {
 							settledWk = true;
@@ -1228,7 +1228,7 @@ function tryWebmPcmRecorderCapture(stream, sendPcmBuffer) {
 							var f16 = new Float32Array(frames16);
 							for (var k = 0; k < frames16; k++)
 								f16[k] = dv.getInt16(k * channels * 2, true) / 32768.0;
-							downsampleFloatTo8k(f16, inRate, sendPcmBuffer);
+							downsampleFloatTo16k(f16, inRate, sendPcmBuffer);
 						}
 					} else {
 						var frames32 = Math.floor(aBytes / (4 * channels));
@@ -1236,7 +1236,7 @@ function tryWebmPcmRecorderCapture(stream, sendPcmBuffer) {
 							var f32 = new Float32Array(frames32);
 							for (var m = 0; m < frames32; m++)
 								f32[m] = dv.getFloat32(m * channels * 4, true);
-							downsampleFloatTo8k(f32, inRate, sendPcmBuffer);
+							downsampleFloatTo16k(f32, inRate, sendPcmBuffer);
 						}
 					}
 					if (!settled) {
@@ -1455,7 +1455,7 @@ function startLuciWebAudio(onStateUpdate, manualHold) {
 		wsSetup = initDownlinkPlayer();
 	}
 
-	// Step 2: Acquire Microphone + 8 kHz Uplink independently (never tear down speaker on mic failure!)
+	// Step 2: Acquire Microphone + 16 kHz Uplink independently (never tear down speaker on mic failure!)
 	gVoiceAudio.ulFrames = 0;
 	return wsSetup.then(function() {
 		try { if (gVoiceAudio.onUiSync) gVoiceAudio.onUiSync(); } catch (e) {}
@@ -1478,7 +1478,7 @@ function startLuciWebAudio(onStateUpdate, manualHold) {
 		});
 	}).then(function() {
 		try { if (gVoiceAudio.onUiSync) gVoiceAudio.onUiSync(); } catch (e1) {}
-		try { toastInfo('麦克风与扬声器 8 kHz 实时音频通道已连接'); } catch (e2) {}
+		try { toastInfo('麦克风与扬声器 16 kHz 高清音频通道已连接'); } catch (e2) {}
 		return true;
 	}).catch(function(err) {
 		console.error('[u60-voice] mic setup error:', err);
@@ -1642,12 +1642,12 @@ return view.extend({
 
 		var micTrackSt = document.getElementById('u60-mic-track-state');
 		if (micTrackSt) {
-			micTrackSt.textContent = !conn ? '暂无音轨' : (!micOk ? '未就绪（仅收听）' : (muted ? '已静音' : '8 kHz 采集中'));
+			micTrackSt.textContent = !conn ? '暂无音轨' : (!micOk ? '未就绪（仅收听）' : (muted ? '已静音' : '16 kHz 采集中'));
 			micTrackSt.style.color = !conn ? '' : (!micOk ? '#d97706' : (muted ? '#d97706' : '#059669'));
 		}
 		var spkTrackSt = document.getElementById('u60-spk-track-state');
 		if (spkTrackSt) {
-			spkTrackSt.textContent = !spkOk ? '暂无音轨' : (gVoiceAudio.spkMuted ? '扬声器已关闭' : '8 kHz 输出就绪');
+			spkTrackSt.textContent = !spkOk ? '暂无音轨' : (gVoiceAudio.spkMuted ? '扬声器已关闭' : '16 kHz 输出就绪');
 			spkTrackSt.style.color = !spkOk ? '' : (gVoiceAudio.spkMuted ? '#d97706' : '#059669');
 		}
 
@@ -2512,7 +2512,7 @@ return view.extend({
 									self.saveAllConfig('已更新 DSP 通话音量增益');
 								}
 							}),
-							E('div', {}, [ '采样规格：8000 Hz / 16-bit 单声道 PCM · 浏览器回声消除 (AEC) 与降噪已默认开启。' ])
+							E('div', {}, [ '采样规格：16000 Hz (16 kHz HD 宽频) / 16-bit 单声道 PCM · 浏览器回声消除 (AEC) 与降噪已默认开启。' ])
 						])
 					]),
 
@@ -2830,7 +2830,7 @@ return view.extend({
 				E('div', { 'class': 'uv-card' }, [
 					E('div', { 'style': 'font-size:16px;font-weight:700;margin-bottom:6px;' }, [ '标准 SIP 软电话服务器 & Bark 推送' ]),
 					E('p', { 'style': 'margin:0 0 16px 0;font-size:13px;color:var(--uv-muted);' }, [
-						'支持 Linphone、Groundwire、MicroSIP、Zoiper 等标准客户端通过局域网 UDP G.711 (PCMU/PCMA) + RFC4733 DTMF 注册分机收发电话。'
+						'支持 Linphone、Groundwire、MicroSIP、Zoiper 等标准客户端通过局域网 UDP G.722 (16 kHz 高清宽频) / G.711 (PCMU/PCMA) + RFC4733 DTMF 注册分机收发电话。'
 					]),
 					E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:14px;margin-bottom:16px;' }, [
 						E('div', {}, [

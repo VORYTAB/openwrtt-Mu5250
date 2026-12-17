@@ -164,13 +164,20 @@ class CaptureTests(unittest.TestCase):
                 self.assertTrue(Path(root, name).is_symlink())
 
     def test_capture_modes_and_invalid_mode(self):
-        for mode in ('all', 'nas', 'rrc', 'nr', 'lte'):
+        for mode in ('all', 'nas', 'rrc', 'nr', 'lte', 'nr_nas', 'nr_rrc'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
                 r = self.invoke(root, f'mode_{mode}')
                 self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
                 status = json.loads(Path(root, 'status').read_text())
                 self.assertEqual(status['capture_mode'], mode)
                 self.assertTrue(status['ok'])
+                if mode in ('nr_nas', 'nr_rrc'):
+                    self.assertFalse(status['dci_enabled'])
+                    self.assertEqual(status['count'], 1)
+                    self.assertEqual(status['dedicated_query_samples'] == 0, mode == 'nr_rrc')
+                    row = json.loads(Path(root, 'records').read_text())
+                    self.assertEqual(row['rat'], 'NR')
+                    self.assertEqual(row['layer'], 'NAS' if mode == 'nr_nas' else 'RRC')
         with tempfile.TemporaryDirectory() as root:
             r = self.invoke(root, 'mode_bogus')
             self.assertNotEqual(r.returncode, 0)

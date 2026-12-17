@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Wrapper for stock iproute2 `bridge` (invoked by /usr/bin/ipacm to dump br-lan FDB entries)
+if [ -x /proc/1/root/usr/sbin/bridge ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+	exec /proc/1/root/lib/ld-musl-aarch64.so.1 \
+		--library-path /proc/1/root/usr/lib:/proc/1/root/lib \
+		/proc/1/root/usr/sbin/bridge "$@"
+fi
+exit 127

@@ -233,6 +233,8 @@ fi
 "$CC" "${COMMON_CFLAGS[@]}" "${QMI_CFLAGS[@]}" "$REPO_ROOT/src/u60-qmi-wwan.c" -Wl,--gc-sections "${QMI_LIBS[@]}" -o "$OUT_BIN_DIR/u60-qmi-wwan"
 "$CC" "${COMMON_CFLAGS[@]}" "${QMI_CFLAGS[@]}" "$REPO_ROOT/src/u60-nas-ctl.c"  -Wl,--gc-sections "${QMI_LIBS[@]}" -o "$OUT_BIN_DIR/u60-nas-ctl"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-sim.c"                         -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-sim"
+"$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-smtp-send.c"                   -Wl,--gc-sections -ldl -o "$OUT_BIN_DIR/u60-smtp-send"
+"$CC" "${COMMON_CFLAGS[@]}" -shared -fPIC "$REPO_ROOT/src/u60-ipacm-shim.c"    -Wl,--gc-sections -ldl -lpthread -o "$OUT_BIN_DIR/libu60_ipacm_shim.so"
 
 # Build built-in eUICC LPA (u60-lpac = lpac 2.3.0 + AF_QIPCRTR UIM APDU + OpenSSL 3 HTTPS)
 LPAC_VER="2.3.0"
@@ -279,7 +281,7 @@ done
     -lssl -lcrypto -o "$OUT_BIN_DIR/u60-lpac"
 rm -rf "$LPAC_WORK"
 
-for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl u60-sim u60-lpac; do
+for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl u60-sim u60-smtp-send libu60_ipacm_shim.so u60-lpac; do
     [ -f "$OUT_BIN_DIR/$b" ] && "$STRIP" "$OUT_BIN_DIR/$b" && chmod 0755 "$OUT_BIN_DIR/$b"
 done
 for b in procd dropbearconvert; do

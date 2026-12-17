@@ -29,16 +29,17 @@
 1. **零刷写分区、双系统随时无损切换（Single-Userspace Takeover）**
    - 不改动 `boot` / `modem` / `rootfs` 等任何只读闪存分区，保留原厂 `Linux 5.15-perf` 签名内核与底层硬件初始化，在 `S98postboot` 阶段通过挂载命名空间隔离与 `PR_SET_CHILD_SUBREAPER` 补丁版 `procd` 完整接管用户态。
    - 内置 **90 秒启动健康看门狗**（自动校验网桥、`SSH :22` 与 `Web :80`）、**首次 `once` 安全试运行自动转常驻**、**Reset 复位孔强制回原厂**，以及**机身小屏电源菜单双向一键切换原厂系统 / OpenWrt**。
-2. **满血高通 SDX75 5G-A 数据面与射频工具链**
+2. **满血高通 SDX75 5G-A 数据面、IPAv5.5 + WDI3 硬件转发加速与射频工具链**
    - 基于 `libqmi-glib` + `libqrtr-glib` 的常驻 IPv4/IPv6 双栈拨号守护进程（`src/u60-qmi-wwan.c`），完整保留硬件 `QMAPv5` 上下行校验与聚合卸载。
+   - **原生对接高通 `IPAv5.5` + `WCN7851 WDI3`（`0x46d`）硬件级数据面卸载与 OpenClash 透明分流共存**（`rootfs-overlay/etc/init.d/u60-ipacm`、`rootfs-overlay/usr/sbin/u60-ipa-accel`、`src/u60-ipacm-shim.c`）：国内直连 IPv4 NAT 与 IPv6 `/64` 流量（含 `oc-cn-domain.mrs` Real-IP 解析与 `@china_ip_route` / `@china_ip6_route` 分流）直接由 IPAv5.5 协处理器与 Wi-Fi 7 硬件环形队列零拷贝直通转发，海外代理流量自动经 `nftables` `raw notrack` 隔离与 `TPROXY` 分流至 Mihomo，互不抢占，并支持网页端免重启热切换硬件加速 / 纯软件转发与硬件直通流量实时汇总。
    - 支持 **5G/4G 制式切换、周边运营商搜网手动锁定与失败自动回滚、会话级自定义 APN（不覆写基带 IMS/SOS 专用 Profile）与单双栈承载控制**（`src/u60-nas-ctl.c`、`src/u60-qmi-wwan.c`）。
    - 基于 `libdiag` 内存回调流的**零磁盘写入实时 4G/5G 邻区监测**、**NR/LTE 实时 RRC/NAS 信令采集与 ASN.1 解码时序分析**、物理小区锁定（`PCI + ARFCN`）、载波聚合明细及 `5QI / Session-AMBR` 签约速率读取（`src/u60-qmi-diag.c`、`rootfs-overlay/usr/libexec/u60-signaling-decode.py`）。
    - **内置外插实体 eUICC (eSIM) 写卡管理**：通过 `AF_QIPCRTR` UIM 逻辑通道直连外插卡槽 `Slot 1`（`src/u60-lpac-qmi-qrtr.c` + `src/u60-lpac-http-openssl.c`），开箱即用支持 Profile 列表、下载安装、启用/停用/删除、备注修改、通知同步、四套 SM-DP+ 根证书链校验（GSMA / 中国泰尔·移动·联通 / Entrust / 系统公共 CA）、EID 厂商与卡片内置 CI 公钥识别，以及浏览器本地离线二维码图片解析（`jsQR`）。
 3. **WCN7851 Wi-Fi 7 三频管理与无线中继（WISP）**
    - 内存态无损解除原厂 `6 GHz (320 MHz EHT)` 频段限制，支持 `2.4G / 5G / 6G` 双 MAC 并发组合、功率/国家码调节、NFC 一碰连、二维码扫码连接及无客户端自动休眠省电（`rootfs-overlay/usr/sbin/u60-wifi-mgr`）。
    - 支持不断网扫描连接上级 Wi-Fi 热点并发射本地热点（WISP 省流量模式）。
-4. **5G VoNR / VoLTE 高清语音、自动语音信箱与 SIP 分机**
-   - 对接高通 AudioReach `agm_server` / `csd_server` 硬件音频链路，内置 HTTPS/WebSocket 浏览器网页电话、标准局域网 SIP 分机服务、未接来电提醒与自动语音留言录制（`src/u60-voiced.c`），同时支持中英文长短信收发与 Bark 推送。
+4. **5G VoNR / VoLTE 16 kHz 高清宽频语音、自动语音信箱与 G.722 SIP 分机**
+   - 对接高通 AudioReach `agm_server` / `csd_server` 硬件音频链路，全链路升级 `16 kHz` 宽频 PCM 语音总线，内置 HTTPS/WebSocket 浏览器 `16 kHz` 网页电话、标准局域网 SIP 分机服务（支持 `ITU-T G.722` 16 kHz 高清宽频与 `G.711` 自适应回退）、未接来电提醒与 `16 kHz` 自动语音留言录制（`src/u60-voiced.c`），同时支持中英文长短信收发与多通道消息转发（企业微信 / Telegram / SMTP 邮件 / Webhook / Bark）。
 5. **纯原生 C + FreeType 2.13 触控小屏 UI（仅占 ~`1.6 MiB` 内存）**
    - 彻底抛弃高内存占用的网页渲染方案，使用纯 C 2D 矢量抗锯齿渲染引擎直驱 DRM 双缓冲帧存（`native-screen/`），支持锁屏封面、PIN 锁、双击唤醒（DT2W）、浅睡/深睡零雪花屏唤醒及网页端可视化主题制作工坊。
 6. **电源、旁路直供与反向快充管理**
@@ -54,7 +55,7 @@
 | 目录 / 文件 | 说明 |
 | :--- | :--- |
 | `boot-takeover/` | 原厂 `/etc/rc.common` 早期分流钩子、启动判定、90 秒看门狗拉起脚本、双系统切换工具 `u60-bootctl` 及一键安装模板 `u60-install.sh.in` |
-| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-sim.c`、`u60-lpac-qmi-qrtr.c`、`u60-lpac-http-openssl.c`、`u60-nsmount.c` |
+| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-ipacm-shim.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-sim.c`、`u60-smtp-send.c`、`u60-lpac-qmi-qrtr.c`、`u60-lpac-http-openssl.c`、`u60-nsmount.c` |
 | `native-screen/` | `320 × 480` 原生 60 FPS 触控屏 UI（`u60-screen-ui`）、开机画面（`u60-bootsplash`）及原厂小屏切回按钮注入库（`stock_hook.c`）源码 |
 | `patches/` | OpenWrt `procd` 子进程收养补丁及 `lpac` / `libqmi` eUICC 补丁与 SGP.22 根证书组 |
 | `configs/` | OpenWrt `25.12` (`armsr/armv8` `aarch64_generic` musl) 构建配置文件 |
@@ -137,6 +138,15 @@ cd openwrt-Mu5250
 - 辅载波由基站通过 RRC 预先「配置」，再按**下行**数据量用 MAC-CE 动态「激活 / 去激活」。空闲或纯上传时没有下行需求，基带会把 SCC 置为未激活，此时不跟踪该载波信号、只回报占位值 `-140 dBm`，界面统一显示为「未激活」。
 - 运营商下发的 SCC 通常只配置下行（`ul=0`），**上行只走主载波（PCC）**，即使激活 SCC 也不会提升上传速率。
 - 真机实测：下行测速开始约 1 秒内 SCC0 即被激活（`n41 · 60 MHz`，`RSRP` 恢复真实值，下行 `350–790 Mbps`），测速结束约 2 秒后自动去激活；纯上传测速全程保持未激活，上行 `50–98 Mbps` 不受影响。
+
+### 6. 常见问题：为什么 Wi-Fi 7 走 IPAv5.5 硬件加速，而 USB 有线共享默认走内核软件转发？
+这是针对高通 SDX75 底层 `f_gsi` 硬件驱动协议边界与跨平台吞吐/兼容性做出的工程取舍：
+- **Wi-Fi 7（`wlan0` / `wlan2`）已默认启用 `WCN7851 WDI3 (0x46d) <-> IPAv5.5` 硬件加速**：无线客户端的国内直连双栈流量在完成前 5 个包连接跟踪握手后，直接由 Wi-Fi 7 硬件环形队列与 IPAv5.5 协处理器零拷贝转发。
+- **高通 SDX75 原厂内核没有硬件 `gsi.ncm`**：原厂 `5.15.194-perf` 内核的 `CONFIG_USB_F_GSI=y` 硬件 GSI 管道仅支持 `gsi.rndis`（`rndisipam`）与 `gsi.ecm`（`ecmipam`）（以及直通基带的 `gsi.mbim` / `gsi.rmnet`），**不支持 `CDC-NCM`**。
+- **跨平台单配置免驱与速率权衡**：
+  - **当前默认软件 `CDC-NCM`（`functions/ncm.0` -> `usb0` -> `br-lan`）**：唯一能在 **macOS / iOS / iPadOS / Windows 11 / Android 12+ / Linux** 全平台单配置原生免驱的协议，支持 `16 KB` NTB 多包帧聚合与 `qmult=32`，依靠 SDX75 四核 Cortex-A55 软转发实测同样可稳定跑满 **1.2+ Gbps**。
+  - **硬件 `gsi.ecm`（macOS / iOS / Linux 可用）**：虽走 IPA 硬件加速（零 CPU 占用），但 CDC-ECM 协议不支持帧聚合（每个以太网帧占用一次 USB 传输事务），极速通常受限于 **300–500 Mbps**，反而不如软件 `CDC-NCM` 快，且 Windows 无内置驱动。
+  - **硬件 `gsi.rndis`（Windows 可用）**：兼具帧聚合与 IPA 硬件直通（Windows 下可达千兆以上且零 CPU 占用），但 **macOS / iOS / iPadOS 原生完全不支持 RNDIS**。
 
 ---
 

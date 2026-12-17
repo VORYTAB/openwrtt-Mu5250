@@ -4,22 +4,39 @@ set -u
 
 MODE="${1:-all}"
 
+resolve_gipaconfig() {
+	if [ -n "${U60_FORCE_GIPACONFIG:-}" ]; then
+		printf '%s\n' "$U60_FORCE_GIPACONFIG"
+		return 0
+	fi
+	if [ ! -f /data/openwrt-custom/state/ipa-accel.disabled ] && \
+	   [ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && [ -c /dev/wwan_ioctl ] && \
+	   { [ -x /usr/bin/ipacm ] || [ -x /proc/1/root/usr/bin/ipacm ]; } && \
+	   { [ -x /data/openwrt-custom/current/etc/init.d/u60-ipacm ] || [ -x /etc/init.d/u60-ipacm ]; }; then
+		printf '0x46d\n'
+	else
+		printf '0\n'
+	fi
+}
+
 tune_ini_file() {
 	f="$1"
 	[ -f "$f" ] && [ ! -L "$f" ] || return 0
+	_ipa_cfg="$(resolve_gipaconfig)"
 	# Single-pass POSIX awk update (preserves inode/mode via cat redirect, works with any BusyBox awk):
 	# - Unlock 6 GHz 320 MHz EHT (oem_6g_support_disable=0, BandCapability=7)
-	# - Disable dead IPA WDI3 hijack in OpenWrt bridge mode (gIPAConfig=0, hostArpOffload=0, hostNSOffload=0)
+	# - Enable Qualcomm WCN7851 WDI3 <-> IPAv5.5 HW offload (gIPAConfig=0x46d) when u60-ipacm is active,
+	#   or automatically fall back to gIPAConfig=0 when disabled / running on a non-IPA kernel
 	# - Match Stock B31 TSOEnable=0 & disable WCN7851 FISA UDP frag_list chaining (dp_rx_fisa_enable=0)
 	#   while keeping standard Linux GRO (GROEnable=1) so forwarded Wi-Fi TCP/UDP upload never stalls
 	# - Expand host TX descriptor rings (512 -> 2048) so Wi-Fi 7 160/320MHz A-MPDU never starves
 	# - Lower packet-rate bus-bandwidth thresholds (600 / 1500) so GRO super-frames vote PCIe Gen3 + high SNOC/DDR
 	# - Pin dp_rx_threads onto CPU1..CPU3 (0xe = 14) away from CPU0
-	awk '
+	awk -v ipa_cfg="$_ipa_cfg" '
 	BEGIN {
 		kv["oem_6g_support_disable"] = "0"
 		kv["BandCapability"] = "7"
-		kv["gIPAConfig"] = "0"
+		kv["gIPAConfig"] = ipa_cfg
 		kv["hostArpOffload"] = "0"
 		kv["hostNSOffload"] = "0"
 		kv["TSOEnable"] = "0"
@@ -112,6 +129,21 @@ tune_ini_file() {
 }
 
 tune_ini_all() {
+	if [ -d /sys/module/wlan ] && [ ! -f /dev/.u60-wlan-gipaconfig ]; then
+		for _cur_ini in \
+			/proc/1/root/etc/misc/wifi/WCNSS_qcom_cfg.ini \
+			/data/openwrt-custom/state/WCNSS_qcom_cfg.ini \
+			/etc/misc/wifi/WCNSS_qcom_cfg.ini
+		do
+			if [ -f "$_cur_ini" ]; then
+				_cur_g="$(awk -F= '/^gIPAConfig=/{gsub(/[ \t\r]/,"",$2); print $2; exit}' "$_cur_ini" 2>/dev/null || :)"
+				if [ -n "$_cur_g" ]; then
+					printf '%s\n' "$_cur_g" > /dev/.u60-wlan-gipaconfig 2>/dev/null || :
+					break
+				fi
+			fi
+		done
+	fi
 	if [ ! -f /data/openwrt-custom/state/WCNSS_qcom_cfg.ini ]; then
 		for _src in \
 			/data/openwrt-custom/state/WCNSS_qcom_cfg.ini.stock \
@@ -286,6 +318,9 @@ tune_runtime() {
 		sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
 	fi
 	echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || :
+	[ -w /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ] && echo 1 > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || :
+	[ -w /proc/sys/net/netfilter/nf_conntrack_acct ] && echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null || :
+	[ -w /proc/sys/net/netfilter/nf_conntrack_pkt_threshold ] && echo 5 > /proc/sys/net/netfilter/nf_conntrack_pkt_threshold 2>/dev/null || :
 	for wdev in wlan0 wlan2; do
 		[ -d "/sys/class/net/$wdev" ] && ip link set dev "$wdev" txqueuelen 1000 2>/dev/null || :
 	done
