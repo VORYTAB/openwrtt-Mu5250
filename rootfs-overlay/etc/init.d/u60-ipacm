@@ -60,6 +60,10 @@ start_service() {
 	[ -w /proc/sys/net/netfilter/nf_conntrack_pkt_threshold ] && \
 		echo 5 > /proc/sys/net/netfilter/nf_conntrack_pkt_threshold 2>/dev/null || :
 
+	if ! pidof ipacm >/dev/null 2>&1 && ! pgrep -f '/usr/bin/ipacm' >/dev/null 2>&1; then
+		[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl cleanup >/dev/null 2>&1 || :
+	fi
+
 	procd_open_instance ipacm
 	if [ -s "$SHIM_SO" ]; then
 		procd_set_param env LD_PRELOAD="$SHIM_SO"
@@ -72,4 +76,14 @@ start_service() {
 
 stop_service() {
 	rm -f /var/run/data/ipa/ipacm.pid /var/run/data/ipa/u60-ipacm.pid 2>/dev/null || :
+	(
+		_w=0
+		while [ "$_w" -lt 15 ] && { pidof ipacm >/dev/null 2>&1 || pgrep -f '/usr/bin/ipacm' >/dev/null 2>&1; }; do
+			_w=$((_w + 1))
+			usleep 100000 2>/dev/null || sleep 1
+		done
+		if ! pidof ipacm >/dev/null 2>&1 && ! pgrep -f '/usr/bin/ipacm' >/dev/null 2>&1; then
+			[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl cleanup >/dev/null 2>&1 || :
+		fi
+	) </dev/null >/dev/null 2>&1 &
 }

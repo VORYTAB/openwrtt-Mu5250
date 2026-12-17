@@ -122,6 +122,51 @@ run_hapd() {
 	/usr/sbin/hostapd "$@"
 }
 
+# WCN7851 qcacld-3.0 (wma_set_tx_power / wma_set_max_tx_power) silently ignores cfg80211 set_txpower
+# until hostapd brings the AP vdev UP ("vdev id %d is not up"). Spawn a post-up helper on every start
+# (including cold boot!) that waits for state=ENABLED (and DFS CAC completion) and pushes `txpower fixed`
+# (updating both wmi_vdev_param_tx_pwrlimit 0x38 and beacon TX power, auto-clamped to channel reg max).
+apply_post_up_txpower_bg() {
+	(
+		HCLI="/usr/sbin/hostapd_cli"
+		if [ -x /proc/1/root/usr/sbin/hostapd_cli ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+			HCLI="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli"
+		fi
+		for _ifn in wlan0 wlan2; do
+			[ -f "/var/run/hostapd-u60/${_ifn}.conf" ] || continue
+			(
+				_txp=30
+				if [ -s "/var/run/hostapd-u60/${_ifn}.meta" ] && command -v jsonfilter >/dev/null 2>&1; then
+					_mt="$(jsonfilter -i "/var/run/hostapd-u60/${_ifn}.meta" -e '@.txpower' 2>/dev/null || :)"
+					case "$_mt" in ''|*[!0-9]*) ;; *) [ "$_mt" -ge 8 ] && [ "$_mt" -le 30 ] && _txp="$_mt" ;; esac
+				fi
+				_mbm=$((_txp * 100))
+				_t=0
+				while [ "$_t" -lt 75 ]; do
+					if [ -e "/var/run/hostapd/${_ifn}" ]; then
+						# shellcheck disable=SC2086
+						_st="$($HCLI -p /var/run/hostapd -i "$_ifn" status 2>/dev/null || :)"
+						case "$_st" in
+							*"state=ENABLED"*)
+								sleep 1
+								ip link set dev "$_ifn" master br-lan 2>/dev/null || :
+								iw dev "$_ifn" set txpower fixed "$_mbm" 2>/dev/null || \
+									iw dev "$_ifn" set txpower limit "$_mbm" 2>/dev/null || :
+								rm -f /tmp/u60-wifi-status.json 2>/dev/null || :
+								exit 0
+								;;
+						esac
+					fi
+					_t=$((_t + 1))
+					sleep 1
+				done
+			) </dev/null >/dev/null 2>&1 &
+		done
+	) </dev/null >/dev/null 2>&1 &
+}
+
+apply_post_up_txpower_bg
+
 if [ "$NEED_WLAN2" = "1" ] && [ -f /var/run/hostapd-u60/wlan0.conf ]; then
 	# shellcheck disable=SC2086
 	run_hapd $CONFS

@@ -396,22 +396,44 @@ if [ -f "$ROOTFS/usr/libexec/u60-perf-tune.sh" ]; then
 	/bin/sh "$ROOTFS/usr/libexec/u60-perf-tune.sh" ini 2>/dev/null || :
 elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	_fb_ipa="0"
+	_fb_fisa="0"
 	if [ ! -f "$STATE_DIR/ipa-accel.disabled" ] && [ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && \
 	   [ -c /dev/wwan_ioctl ] && [ -x /usr/bin/ipacm ] && [ -x "$ROOTFS/etc/init.d/u60-ipacm" ]; then
 		_fb_ipa="0x46d"
+		_fb_fisa="1"
 	fi
 	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
 	       -e 's/^BandCapability=.*/BandCapability=7/' \
 	       -e "s/^gIPAConfig=.*/gIPAConfig=${_fb_ipa}/" \
+	       -e 's/^TxPower2g=.*/TxPower2g=30/' \
+	       -e 's/^TxPower5g=.*/TxPower5g=30/' \
 	       -e 's/^TSOEnable=.*/TSOEnable=0/' \
-	       -e 's/^dp_rx_fisa_enable=.*/dp_rx_fisa_enable=0/' \
+	       -e "s/^dp_rx_fisa_enable=.*/dp_rx_fisa_enable=${_fb_fisa}/" \
 	       -e 's/^dp_reo_dst_ring=.*/dp_reo_dst_ring=3584/' \
 	       -e 's/^dp_max_clients=.*/dp_max_clients=64/' \
-	       -e 's/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=0/' \
+	       -e "s/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=${_fb_fisa}/" \
+	       -e "s/^dp_rx_fisa_lru_del_enable=.*/dp_rx_fisa_lru_del_enable=${_fb_fisa}/" \
 	       -e 's/^dp_rx_refill_buff_pool=.*/dp_rx_refill_buff_pool=1/' \
 	       -e 's/^dp_tx_desc=.*/dp_tx_desc=2048/' \
 	       -e 's/^dp_tx_ext_desc=.*/dp_tx_ext_desc=2048/' \
 	       -e 's/^dp_tx_compl_ring_size=.*/dp_tx_compl_ring_size=2048/' "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+fi
+# One-time upgrade of legacy factory-40% (14 dBm) / pre-30dBm default txpower in u60_wifi to 30 dBm (1000 mW ceiling)
+if [ ! -f "$STATE_DIR/wifi-txpower-30dbm.migrated" ] && [ -f "$ROOTFS/etc/config/u60_wifi" ]; then
+	awk '
+		/^[[:space:]]*option[[:space:]]+txpower[[:space:]]+/ {
+			v = $3
+			gsub(/[\x27"\r]/, "", v)
+			if (v ~ /^[0-9]+$/ && (v + 0) <= 23) {
+				sub(/txpower[[:space:]]+.*/, "txpower \x2730\x27")
+			}
+		}
+		{ print }
+	' "$ROOTFS/etc/config/u60_wifi" > "$ROOTFS/etc/config/u60_wifi.txmig" 2>/dev/null && \
+		[ -s "$ROOTFS/etc/config/u60_wifi.txmig" ] && \
+		mv -f "$ROOTFS/etc/config/u60_wifi.txmig" "$ROOTFS/etc/config/u60_wifi" 2>/dev/null || \
+		rm -f "$ROOTFS/etc/config/u60_wifi.txmig" 2>/dev/null || :
+	echo 1 > "$STATE_DIR/wifi-txpower-30dbm.migrated" 2>/dev/null || :
 fi
 if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini" ] && [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ]; then
 	mount --bind "$STATE_DIR/WCNSS_qcom_cfg.ini" /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :

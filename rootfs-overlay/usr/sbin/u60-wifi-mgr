@@ -370,9 +370,52 @@ function mono_uptime_sec() {
 	return int(+(split(up, /\s+/)[0] || 0));
 }
 
+const TXPOWER_MIG_FILE   = '/data/openwrt-custom/state/wifi-txpower-30dbm.migrated';
+
+function clamp_txpower(v) {
+	let n = int(v || 30, 10);
+	if (n < 8) n = 8;
+	if (n > 30) n = 30;
+	return n;
+}
+
+function set_iface_txpower(ifn, dbm) {
+	let mbm = clamp_txpower(dbm) * 100;
+	// On WCN7851 qcacld-3.0, NL80211_TX_POWER_FIXED (`fixed`) updates both wmi_vdev_param_tx_pwrlimit (0x38)
+	// and beacon TX power (matching Stock ZTE qcacld32.sh:1538), auto-clamping to the channel's regulatory max.
+	// Fall back to `limit` on mainline mac80211/ath12k drivers that only accept NL80211_TX_POWER_LIMITED.
+	if (sh_rc(`iw dev ${ifn} set txpower fixed ${mbm}`) != 0)
+		sh_rc(`iw dev ${ifn} set txpower limit ${mbm}`);
+}
+
+function migrate_txpower_once(ctx) {
+	if (fs.access(TXPOWER_MIG_FILE))
+		return false;
+	let changed = false;
+	for (let sec in ['radio_2g', 'radio_5g', 'radio_6g']) {
+		if (!ctx.get('u60_wifi', sec))
+			continue;
+		let raw = ctx.get('u60_wifi', sec, 'txpower');
+		let cur = (raw != null && raw != '') ? int(raw, 10) : 0;
+		if (cur <= 23) {
+			ctx.set('u60_wifi', sec, 'txpower', '30');
+			changed = true;
+		}
+	}
+	if (changed)
+		ctx.commit('u60_wifi');
+	sh_rc('mkdir -p /data/openwrt-custom/state');
+	fs.writefile(TXPOWER_MIG_FILE, '1\n');
+	return changed;
+}
+
 function load_cfg() {
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
+	if (migrate_txpower_once(ctx)) {
+		ctx = uci.cursor();
+		ctx.load('u60_wifi');
+	}
 	let g = ctx.get_all('u60_wifi', 'global') || {};
 	let r2 = ctx.get_all('u60_wifi', 'radio_2g') || {};
 	let r5 = ctx.get_all('u60_wifi', 'radio_5g') || {};
@@ -407,7 +450,7 @@ function load_cfg() {
 				encryption: r2.encryption || 'sae-mixed',
 				channel: normalize_2g_channel(r2.channel || 11, cc_val),
 				htmode: r2.htmode || 'EHT40',
-				txpower: int(r2.txpower || 23),
+				txpower: clamp_txpower(r2.txpower || 30),
 				hidden: (r2.hidden ?? '0') == '1'
 			},
 			'5g': {
@@ -417,7 +460,7 @@ function load_cfg() {
 				encryption: r5.encryption || 'sae-mixed',
 				channel: normalize_5g_channel(r5.channel || 36, r5.htmode || 'EHT80'),
 				htmode: r5.htmode || 'EHT80',
-				txpower: int(r5.txpower || 22),
+				txpower: clamp_txpower(r5.txpower || 30),
 				hidden: (r5.hidden ?? '0') == '1'
 			},
 			'6g': {
@@ -427,7 +470,7 @@ function load_cfg() {
 				encryption: 'sae', // IEEE 802.11ax/be mandates WPA3-SAE + PMF on 6 GHz
 				channel: normalize_6g_psc_channel(r6.channel || 37, cc_val),
 				htmode: r6.htmode || 'EHT320',
-				txpower: int(r6.txpower || 20),
+				txpower: clamp_txpower(r6.txpower || 30),
 				pwr_type: int(r6.pwr_type || 0),
 				hidden: (r6.hidden ?? '0') == '1'
 			}
@@ -1972,12 +2015,13 @@ function apply_wifi() {
 				sh_rc(`ip link set dev ${ifn} master br-lan`);
 			}
 			if (meta && meta.txpower > 0) {
+				let mbm = clamp_txpower(meta.txpower) * 100;
 				let hst = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} status`);
 				if (index(hst, 'state=DFS') >= 0) {
-					// Defer txpower limit until 60s DFS CAC completes; close all FDs on outer subshell so RPC never hangs!
-					system(`(sleep 62; iw dev ${ifn} set txpower limit ${int(meta.txpower) * 100}) </dev/null >/dev/null 2>&1 &`);
+					// Defer txpower until 60s DFS CAC completes; close all FDs on outer subshell so RPC never hangs!
+					system(`(sleep 62; iw dev ${ifn} set txpower fixed ${mbm} || iw dev ${ifn} set txpower limit ${mbm}) </dev/null >/dev/null 2>&1 &`);
 				} else {
-					sh_rc(`iw dev ${ifn} set txpower limit ${int(meta.txpower) * 100}`);
+					set_iface_txpower(ifn, meta.txpower);
 				}
 			}
 		} else if (ifn == 'wlan0' && res.repeater_active) {
@@ -2499,7 +2543,7 @@ if (cmd == 'status') {
 				let norm_ch = normalize_5g_channel(cur_ch, cur_ht);
 				if (norm_ch != cur_ch) ctx.set('u60_wifi', sec, 'channel', '' + norm_ch);
 			}
-			if (r.txpower) ctx.set('u60_wifi', sec, 'txpower', '' + int(r.txpower, 10));
+			if (r.txpower) ctx.set('u60_wifi', sec, 'txpower', '' + clamp_txpower(r.txpower));
 			if (r.pwr_type != null) ctx.set('u60_wifi', sec, 'pwr_type', '' + int(r.pwr_type, 10));
 			if (r.hidden != null) ctx.set('u60_wifi', sec, 'hidden', r.hidden ? '1' : '0');
 		}

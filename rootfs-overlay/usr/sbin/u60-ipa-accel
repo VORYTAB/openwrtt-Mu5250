@@ -272,6 +272,9 @@ case "$ACTION" in
 		[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh ini >/dev/null 2>&1 || :
 		if [ -x /etc/init.d/u60-ipacm ]; then
 			/etc/init.d/u60-ipacm stop >/dev/null 2>&1 || :
+			killall ipacm 2>/dev/null || :
+			pkill -f '/usr/bin/ipacm' 2>/dev/null || :
+			[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl cleanup >/dev/null 2>&1 || :
 			/etc/init.d/u60-ipacm start >/dev/null 2>&1 || :
 		fi
 		sleep 1
@@ -296,6 +299,7 @@ case "$ACTION" in
 		[ -x /etc/init.d/u60-ipacm ] && /etc/init.d/u60-ipacm stop >/dev/null 2>&1 || :
 		killall ipacm 2>/dev/null || :
 		pkill -f '/usr/bin/ipacm' 2>/dev/null || :
+		[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl cleanup >/dev/null 2>&1 || :
 		[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh ini >/dev/null 2>&1 || :
 		if [ -d /sys/module/wlan ]; then
 			reload_wlan_driver "0" >/dev/null 2>&1 || :

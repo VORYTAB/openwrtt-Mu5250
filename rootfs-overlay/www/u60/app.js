@@ -2660,9 +2660,9 @@
   // ---------- TAB 3: WI-FI 7 ----------
   function renderWifi() {
     const wf = (state && state.wifi) || {};
-    const r2 = (wf.radios && wf.radios['2g']) || { enabled: true, ssid: 'ZTE_U60Pro', key: '', channel: 11, htmode: 'EHT40', txpower: 23 };
-    const r5 = (wf.radios && wf.radios['5g']) || { enabled: true, ssid: 'ZTE_U60Pro', key: '', channel: 36, htmode: 'EHT80', txpower: 22 };
-    const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'ZTE_U60Pro_6G', key: '', channel: 37, htmode: 'EHT320', txpower: 20 };
+    const r2 = (wf.radios && wf.radios['2g']) || { enabled: true, ssid: 'ZTE_U60Pro', key: '', channel: 11, htmode: 'EHT40', txpower: 30 };
+    const r5 = (wf.radios && wf.radios['5g']) || { enabled: true, ssid: 'ZTE_U60Pro', key: '', channel: 36, htmode: 'EHT80', txpower: 30 };
+    const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'ZTE_U60Pro_6G', key: '', channel: 37, htmode: 'EHT320', txpower: 30 };
     const cc = wf.country_code || 'US';
     const countryOpts = [
       ['US', 'US · 美国 (6 GHz 320 MHz)'],
@@ -2717,7 +2717,7 @@
           <select id="wf-bw-${k}" class="ios-select">
             ${bwList.map(([v, l]) => `<option value="${v}" ${selBw === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
           </select>
-          <input id="wf-tx-${k}" type="number" min="8" max="26" class="ios-input" value="${r.txpower || 20}" placeholder="dBm">
+          <input id="wf-tx-${k}" type="number" min="8" max="30" class="ios-input" value="${r.txpower || 30}" placeholder="dBm">
         </div>
       </section>
       `;
@@ -2867,7 +2867,7 @@
           key !== String(orig.key || '') ||
           channel !== origCh ||
           (origBw && htmode !== origBw) ||
-          txpower !== Number(orig.txpower || 20);
+          txpower !== Number(orig.txpower || 30);
 
         if (enabled || isEdited) {
           const ssidBytes = (typeof TextEncoder === 'function')
@@ -2879,8 +2879,8 @@
           if (encryption !== 'none' && (key.length < 8 || key.length > 63)) {
             return toast(`${bandNames[k]} 密码长度须为 8~63 位字符`, true);
           }
-          if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 26) {
-            return toast(`${bandNames[k]} 发射功率须在 8~26 dBm 之间`, true);
+          if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 30) {
+            return toast(`${bandNames[k]} 发射功率须在 8~30 dBm 之间`, true);
           }
         }
 

@@ -373,10 +373,10 @@ return view.extend({
 						'id': 'u60-wf-txp-' + bandKey,
 						'type': 'number',
 						'min': '8',
-						'max': '26',
+						'max': '30',
 						'class': 'cbi-input-text',
 						'style': 'width:100%;',
-						'value': String(r.txpower || 20)
+						'value': String(r.txpower || 30)
 					})
 				])
 			])
@@ -630,6 +630,11 @@ return view.extend({
 							ui.addNotification(null, E('p', bandShortName(b) + ' 频段无线密码长度至少为 8 位字符'), 'warning');
 							return;
 						}
+						var txpVal = Number(document.getElementById('u60-wf-txp-' + b).value);
+						if (!Number.isFinite(txpVal) || txpVal < 8 || txpVal > 30) {
+							ui.addNotification(null, E('p', bandShortName(b) + ' 频段发射功率需在 8–30 dBm 之间'), 'warning');
+							return;
+						}
 						payload.radios[b] = {
 							enabled: document.getElementById('u60-wf-en-' + b).checked,
 							ssid: ssid,
@@ -637,7 +642,7 @@ return view.extend({
 							encryption: enc,
 							channel: Number(document.getElementById('u60-wf-ch-' + b).value),
 							htmode: document.getElementById('u60-wf-bw-' + b).value,
-							txpower: Number(document.getElementById('u60-wf-txp-' + b).value)
+							txpower: txpVal
 						};
 					}
 

@@ -11,13 +11,23 @@
  *      on br-lan prevents ipacm from learning the real 3GPP 2000::/3 /64 prefix when 5G dials up.
  *      Rewriting fc00::/7 ULA and 2001:2::/48 Fake-IPv6 addresses in NETLINK_ROUTE RTM_NEWADDR /
  *      RTM_DELADDR messages to fe80:: in-place preserves exact nlmsghdr / rtattr byte lengths.
- *   2. Hot-Start NETLINK_ROUTE State Bootstrap:
+ *   2. Kernel IPA NAT / IPv6CT Lifecycle Cleanup & WDI3 WLAN Client Replay:
+ *      In SDX75 ipam.ko, closing /dev/ipa and /dev/ipaNatTable on ipacm exit never frees SRAM/DDR
+ *      ipaNatTable or ipaIpv6CTTable, causing subsequent ipacm starts/respawns to fail in
+ *      ipa_nat_add_ipv4_tbl() ("Memory already allocated") and punt 100% of IPv4 uplink packets to
+ *      the rmnet_data0 software stack while stateless IPv6 uplink continues offloading. In addition,
+ *      stock ipacm never issues IPA_IOC_QUERY_WLAN_CLIENT (ipa3_resend_wlan_msg) on startup, so an
+ *      already-up hostapd AP (wlan2/wlan0) misses AddNatIfaces() and existing Wi-Fi stations miss
+ *      WLAN_CLIENT_CONNECT_EX. The constructor cleans stale kernel NAT/IPv6CT tables before main(),
+ *      and the two-stage hot-start bootstrap replays links/addrs/routes + IPA_IOC_QUERY_WLAN_CLIENT
+ *      first, then delivers fresh RTM_NEWNEIGH after 450 ms once IPACM_Wlan has registered wlan* in
+ *      NatIfaces and TriggerWANUp has allocated ipaNatTable.
+ *   3. Hot-Start NETLINK_ROUTE State Bootstrap:
  *      Stock ipacm opens its NETLINK_ROUTE multicast listener without issuing initial RTM_GETLINK /
- *      RTM_GETADDR / RTM_GETROUTE / RTM_GETNEIGH dumps. If ipacm is started or restarted after
- *      br-lan or rmnet_data0 is already UP, hooking bind() + select() + recvmsg() replays a one-shot
- *      snapshot of live kernel links (ifi_change = ~0U), addresses, main-table routes, and neighbors
- *      without bouncing any interface or dropping active sessions.
- *   3. Process Hygiene:
+ *      RTM_GETADDR / RTM_GETROUTE / RTM_GETNEIGH dumps. Hooking bind() + select() + recvmsg() replays
+ *      live kernel links (ifi_change = ~0U), addresses, main-table routes, and neighbors without
+ *      bouncing any interface or dropping active sessions.
+ *   4. Process Hygiene:
  *      Clears LD_PRELOAD in the constructor so child /bin/sh helpers never inherit LD_PRELOAD, sets
  *      PR_SET_NAME to "ipacm", and records the PID in /var/run/data/ipa/u60-ipacm.pid.
  */
@@ -37,11 +47,39 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
+
+/* Qualcomm SDX75 /dev/ipa UAPI (verified against uapi/linux/msm_ipa.h) */
+#define U60_IPA_IOC_MAGIC                   0xCF
+#define U60_IPA_IOCTL_DEL_NAT_TABLE         54
+#define U60_IPA_IOCTL_DEL_IPV6CT_TABLE      55
+#define U60_IPA_IOCTL_CLEANUP               56
+#define U60_IPA_IOCTL_QUERY_WLAN_CLIENT     57
+
+#define U60_IPA_NAT_MEM_IN_DDR              0
+#define U60_IPA_NAT_MEM_IN_SRAM             1
+
+struct u60_ipa_ioc_nat_ipv6ct_table_del {
+    uint8_t table_index;
+    uint8_t mem_type;
+};
+
+#define U60_IPA_IOC_DEL_NAT_TABLE \
+    _IOWR(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_DEL_NAT_TABLE, \
+          struct u60_ipa_ioc_nat_ipv6ct_table_del *)
+#define U60_IPA_IOC_DEL_IPV6CT_TABLE \
+    _IOWR(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_DEL_IPV6CT_TABLE, \
+          struct u60_ipa_ioc_nat_ipv6ct_table_del *)
+#define U60_IPA_IOC_CLEANUP \
+    _IO(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_CLEANUP)
+#define U60_IPA_IOC_QUERY_WLAN_CLIENT \
+    _IO(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_QUERY_WLAN_CLIENT)
 
 typedef ssize_t (*recvmsg_fn_t)(int, struct msghdr *, int);
 typedef int (*bind_fn_t)(int, const struct sockaddr *, socklen_t);
@@ -66,6 +104,84 @@ static struct boot_nl_item *g_boot_items = NULL;
 static size_t               g_boot_count = 0;
 static size_t               g_boot_cap = 0;
 static size_t               g_boot_idx = 0;
+static int                  g_boot_neigh_pending = 0;
+static uint64_t             g_boot_neigh_ready_ms = 0;
+
+static uint64_t mono_time_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint64_t resolve_neigh_delay_ms(void)
+{
+    const char *ev = getenv("U60_IPACM_SHIM_NEIGH_DELAY_MS");
+    if (ev && *ev) {
+        char *endp = NULL;
+        unsigned long v = strtoul(ev, &endp, 10);
+        if (endp != ev && v <= 5000UL)
+            return (uint64_t)v;
+    }
+    return 450ULL;
+}
+
+static const char *resolve_ipa_dev(void)
+{
+    const char *ev = getenv("U60_IPACM_SHIM_IPA_DEV");
+    return (ev && *ev) ? ev : "/dev/ipa";
+}
+
+static void close_fd_quiet(int fd)
+{
+    if (fd < 0)
+        return;
+    if (g_real_close)
+        g_real_close(fd);
+    else
+        close(fd);
+}
+
+void u60_ipacm_cleanup_stale_tables(void)
+{
+    const char *no_clean = getenv("U60_IPACM_SHIM_NO_CLEANUP");
+    if (no_clean && strcmp(no_clean, "1") == 0)
+        return;
+
+    int ifd = open(resolve_ipa_dev(), O_RDWR | O_CLOEXEC);
+    if (ifd < 0)
+        return;
+
+    (void)ioctl(ifd, U60_IPA_IOC_CLEANUP);
+    static const uint8_t mem_types[2] = {
+        U60_IPA_NAT_MEM_IN_SRAM,
+        U60_IPA_NAT_MEM_IN_DDR,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        struct u60_ipa_ioc_nat_ipv6ct_table_del del;
+        memset(&del, 0, sizeof(del));
+        del.table_index = 0;
+        del.mem_type = mem_types[i];
+        (void)ioctl(ifd, U60_IPA_IOC_DEL_NAT_TABLE, &del);
+
+        memset(&del, 0, sizeof(del));
+        del.table_index = 0;
+        del.mem_type = mem_types[i];
+        (void)ioctl(ifd, U60_IPA_IOC_DEL_IPV6CT_TABLE, &del);
+    }
+
+    close_fd_quiet(ifd);
+}
+
+void u60_ipacm_query_wlan_clients(void)
+{
+    int ifd = open(resolve_ipa_dev(), O_RDWR | O_CLOEXEC);
+    if (ifd < 0)
+        return;
+    (void)ioctl(ifd, U60_IPA_IOC_QUERY_WLAN_CLIENT);
+    close_fd_quiet(ifd);
+}
 
 static void write_pid_marker(void)
 {
@@ -77,10 +193,7 @@ static void write_pid_marker(void)
             ssize_t wr = write(fd, buf, (size_t)n);
             (void)wr;
         }
-        if (g_real_close)
-            g_real_close(fd);
-        else
-            close(fd);
+        close_fd_quiet(fd);
     }
 }
 
@@ -93,6 +206,7 @@ static void u60_ipacm_shim_init(void)
     g_real_select  = (select_fn_t)dlsym(RTLD_NEXT, "select");
     g_real_close   = (close_fn_t)dlsym(RTLD_NEXT, "close");
     (void)prctl(PR_SET_NAME, (unsigned long)"ipacm", 0UL, 0UL, 0UL);
+    u60_ipacm_cleanup_stale_tables();
     write_pid_marker();
 }
 
@@ -153,7 +267,7 @@ void u60_ipacm_scrub_rtnl_ula(void *buf, size_t len)
     }
 }
 
-static void boot_free_locked(void)
+static void boot_clear_items_locked(void)
 {
     if (g_boot_items) {
         for (size_t i = 0; i < g_boot_count; i++)
@@ -164,6 +278,13 @@ static void boot_free_locked(void)
     g_boot_count = 0;
     g_boot_cap = 0;
     g_boot_idx = 0;
+}
+
+static void boot_free_locked(void)
+{
+    boot_clear_items_locked();
+    g_boot_neigh_pending = 0;
+    g_boot_neigh_ready_ms = 0;
     g_boot_fd = -1;
 }
 
@@ -325,6 +446,31 @@ static void boot_dump_query_locked(int qfd, uint16_t nlmsg_type, uint8_t family,
     free(rbuf);
 }
 
+static void boot_snapshot_neigh_locked(void)
+{
+    boot_clear_items_locked();
+    g_boot_neigh_pending = 0;
+    u60_ipacm_query_wlan_clients();
+
+    int qfd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (qfd >= 0) {
+        struct sockaddr_nl laddr;
+        memset(&laddr, 0, sizeof(laddr));
+        laddr.nl_family = AF_NETLINK;
+        if (g_real_bind(qfd, (struct sockaddr *)&laddr, sizeof(laddr)) == 0) {
+            boot_dump_query_locked(qfd, RTM_GETNEIGH, AF_INET,  101, 30);
+            boot_dump_query_locked(qfd, RTM_GETNEIGH, AF_INET6, 102, 31);
+        }
+        close_fd_quiet(qfd);
+    }
+
+    if (g_boot_count > 0) {
+        g_boot_idx = 0;
+    } else {
+        boot_free_locked();
+    }
+}
+
 static void boot_snapshot_rtnl_locked(int target_fd)
 {
     const char *dis = getenv("U60_IPACM_SHIM_NO_BOOTSTRAP");
@@ -349,16 +495,34 @@ static void boot_snapshot_rtnl_locked(int target_fd)
         boot_dump_query_locked(qfd, RTM_GETADDR,  AF_INET6,  seq++, 11);
         boot_dump_query_locked(qfd, RTM_GETROUTE, AF_INET,   seq++, 20);
         boot_dump_query_locked(qfd, RTM_GETROUTE, AF_INET6,  seq++, 21);
-        boot_dump_query_locked(qfd, RTM_GETNEIGH, AF_INET,   seq++, 30);
-        boot_dump_query_locked(qfd, RTM_GETNEIGH, AF_INET6,  seq++, 31);
     }
 
-    if (g_real_close)
-        g_real_close(qfd);
-    else
-        close(qfd);
+    close_fd_quiet(qfd);
 
-    if (g_boot_count > 0) {
+    /* Ask ipam.ko (ipa3_resend_wlan_msg) to replay cached WLAN_AP_CONNECT & WLAN_CLIENT_CONNECT_EX
+     * immediately so IPACM_Wlan calls AddNatIfaces("wlan2") before Stage-2 RTM_NEWNEIGH runs! */
+    u60_ipacm_query_wlan_clients();
+
+    uint64_t delay_ms = resolve_neigh_delay_ms();
+    if (delay_ms == 0) {
+        int nfd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (nfd >= 0) {
+            memset(&laddr, 0, sizeof(laddr));
+            laddr.nl_family = AF_NETLINK;
+            if (g_real_bind(nfd, (struct sockaddr *)&laddr, sizeof(laddr)) == 0) {
+                boot_dump_query_locked(nfd, RTM_GETNEIGH, AF_INET,  101, 30);
+                boot_dump_query_locked(nfd, RTM_GETNEIGH, AF_INET6, 102, 31);
+            }
+            close_fd_quiet(nfd);
+        }
+        g_boot_neigh_pending = 0;
+        g_boot_neigh_ready_ms = 0;
+    } else {
+        g_boot_neigh_pending = 1;
+        g_boot_neigh_ready_ms = mono_time_ms() + delay_ms;
+    }
+
+    if (g_boot_count > 0 || g_boot_neigh_pending) {
         g_boot_idx = 0;
         g_boot_fd = target_fd;
     } else {
@@ -410,12 +574,35 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
 
     int bfd = g_boot_fd;
     if (bfd >= 0 && readfds && bfd < nfds && FD_ISSET(bfd, readfds)) {
-        struct timeval ztv = { .tv_sec = 0, .tv_usec = 0 };
-        int rc = g_real_select(nfds, readfds, writefds, exceptfds, &ztv);
+        struct timeval wtv = { .tv_sec = 0, .tv_usec = 0 };
+        pthread_mutex_lock(&g_boot_mtx);
+        if (g_boot_fd == bfd && g_boot_idx >= g_boot_count && g_boot_neigh_pending) {
+            uint64_t now_ms = mono_time_ms();
+            if (now_ms >= g_boot_neigh_ready_ms) {
+                boot_snapshot_neigh_locked();
+            } else {
+                uint64_t rem_ms = g_boot_neigh_ready_ms - now_ms;
+                wtv.tv_sec = (time_t)(rem_ms / 1000ULL);
+                wtv.tv_usec = (suseconds_t)((rem_ms % 1000ULL) * 1000ULL);
+                if (timeout) {
+                    uint64_t caller_ms = (uint64_t)timeout->tv_sec * 1000ULL +
+                                         (uint64_t)(timeout->tv_usec / 1000L);
+                    if (caller_ms < rem_ms || (timeout->tv_sec == 0 && timeout->tv_usec == 0))
+                        wtv = *timeout;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_boot_mtx);
+
+        int rc = g_real_select(nfds, readfds, writefds, exceptfds, &wtv);
         if (rc < 0)
             return rc;
 
         pthread_mutex_lock(&g_boot_mtx);
+        if (g_boot_fd == bfd && g_boot_idx >= g_boot_count && g_boot_neigh_pending &&
+            mono_time_ms() >= g_boot_neigh_ready_ms) {
+            boot_snapshot_neigh_locked();
+        }
         if (g_boot_fd == bfd && g_boot_idx < g_boot_count) {
             if (!FD_ISSET(bfd, readfds)) {
                 FD_SET(bfd, readfds);
@@ -489,8 +676,16 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
             }
             msg->msg_flags = (rem > 0) ? MSG_TRUNC : 0;
 
-            if (g_boot_idx >= g_boot_count)
-                boot_free_locked();
+            if (g_boot_idx >= g_boot_count) {
+                if (g_boot_neigh_pending) {
+                    boot_clear_items_locked();
+                    u60_ipacm_query_wlan_clients();
+                    if (mono_time_ms() >= g_boot_neigh_ready_ms)
+                        boot_snapshot_neigh_locked();
+                } else {
+                    boot_free_locked();
+                }
+            }
 
             pthread_mutex_unlock(&g_boot_mtx);
             return (ssize_t)copied;

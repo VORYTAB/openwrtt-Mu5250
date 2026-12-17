@@ -78,6 +78,7 @@ class TestIpaAccelOffline(unittest.TestCase):
             REPO_ROOT / "rootfs-overlay" / "etc" / "init.d" / "u60-ipacm",
             REPO_ROOT / "rootfs-overlay" / "usr" / "sbin" / "u60-ipa-accel",
             REPO_ROOT / "rootfs-overlay" / "usr" / "sbin" / "bridge",
+            REPO_ROOT / "rootfs-overlay" / "usr" / "libexec" / "u60-wifi-hapd.sh",
             REPO_ROOT / "rootfs-overlay" / "etc" / "openclash" / "custom" / "openclash_custom_firewall_rules.sh",
         ]
         for s in scripts:
@@ -114,6 +115,12 @@ class TestIpaAccelOffline(unittest.TestCase):
                 self.assertIn(f"gIPAConfig={forced}\n", content)
                 self.assertIn("BandCapability=7\n", content)
                 self.assertIn("TSOEnable=0\n", content)
+                self.assertIn("TxPower2g=30\n", content)
+                self.assertIn("TxPower5g=30\n", content)
+                exp_fisa = "1" if forced != "0" else "0"
+                self.assertIn(f"dp_rx_fisa_enable={exp_fisa}\n", content)
+                self.assertIn(f"dp_rx_fst_in_cmem={exp_fisa}\n", content)
+                self.assertIn(f"dp_rx_fisa_lru_del_enable={exp_fisa}\n", content)
                 self.assertTrue(content.strip().endswith("END"))
 
     def test_03_openclash_firewall_modes_and_ipv6_ipa_notrack_guard(self):
@@ -239,6 +246,8 @@ exit 0
 #include <unistd.h>
 
 extern void u60_ipacm_scrub_rtnl_ula(void *buf, size_t len);
+extern void u60_ipacm_cleanup_stale_tables(void);
+extern void u60_ipacm_query_wlan_clients(void);
 
 struct msg_v6 {
     struct nlmsghdr nlh;
@@ -332,6 +341,10 @@ int main(void)
     }
     close(nlfd);
     assert(got_link >= 1 && got_addr >= 1);
+
+    /* Safe no-op / regular-file ioctl resilience for NAT cleanup & WLAN client replay helpers */
+    u60_ipacm_cleanup_stale_tables();
+    u60_ipacm_query_wlan_clients();
     return 0;
 }
 """,
@@ -373,6 +386,14 @@ int main(void)
             self.assertIn("hw_rx_pkts=24000\n", out)
             self.assertIn("hw_tx_pkts=3000\n", out)
             subprocess.check_call([str(ipa_bin), "hwstats-poll", "0"])
+
+            fake_ipa_dev = tdir / "fake_ipa"
+            fake_ipa_dev.write_text("", encoding="utf-8")
+            clean_env = dict(os.environ, U60_IPA_DEV_PATH=str(fake_ipa_dev))
+            c_out = subprocess.check_output([str(ipa_bin), "cleanup"], env=clean_env, text=True)
+            self.assertIn("ipa_cleanup_ok rc=", c_out)
+            w_out = subprocess.check_output([str(ipa_bin), "sync-wlan"], env=clean_env, text=True)
+            self.assertIn("ipa_sync_wlan_ok rc=", w_out)
 
 
 if __name__ == "__main__":

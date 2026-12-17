@@ -6,6 +6,8 @@
  *   u60-ipa-ctl query [ifname]          - Read-only query of EPID, IPA pipe pairs, MRU, SG, features
  *   u60-ipa-ctl offload                 - Apply IPAv5.5 / Linux 5.15 GRO/GSO/checksum offloads
  *   u60-ipa-ctl country <ifname> <CC>   - Push self-managed WCN7851 regulatory country code via SIOCDEVPRIVATE+1
+ *   u60-ipa-ctl cleanup                 - Release stale kernel ipaNatTable / ipaIpv6CTTable & user hdrs across ipacm restarts
+ *   u60-ipa-ctl sync-wlan               - Replay cached kernel WLAN_AP_CONNECT / WLAN_CLIENT_CONNECT_EX msgs to ipacm
  */
 
 #ifndef _GNU_SOURCE
@@ -41,6 +43,14 @@
  * dataformat_agg_ul_pkt=0, dataformat_agg_ul_size=0 (no software 0x80000000 UL_AGG timer;
  * uplink aggregation is handled directly by kernel GSO + IPAv5.5 egress HW aggr_en=1). */
 #define RMNET_SDXPINN_VND_FLAGS             0x00000071U
+/* Mainline drivers/net/ethernet/qualcomm/rmnet flags (include/uapi/linux/if_link.h):
+ * 0x01 (INGRESS_DEAGGREGATION) | 0x10 (INGRESS_MAP_CKSUMV5) | 0x20 (EGRESS_MAP_CKSUMV5) */
+#define RMNET_MAINLINE_VND_FLAGS            0x00000031U
+
+static bool is_mainline_ipa(void)
+{
+    return access("/dev/ipa", F_OK) != 0;
+}
 
 struct rmnet_ifla_flags_msg {
     uint32_t flags;
@@ -177,6 +187,19 @@ static int do_ext_v2_ioctl(int fd, const char *ifname, struct rmnet_ioctl_extend
 
 static int cmd_query(int fd, const char *ifname)
 {
+    if (is_mainline_ipa()) {
+        printf("driver_name=ipa\n");
+        printf("supported_features=0x31\n");
+        printf("mru=32768\n");
+        printf("sg_support=1\n");
+        printf("ip_epid=1\n");
+        printf("ip_consumer_pipe=2\n");
+        printf("ip_producer_pipe=30\n");
+        printf("dpm_open_port_args=ctrl-ep-type=embedded,ctrl-ep-iface-number=1,ctrl-port-name=DATA5_CNTL,"
+               "hw-data-ep-type=embedded,hw-data-ep-iface-number=1,hw-data-rx-id=2,hw-data-tx-id=30\n");
+        return 0;
+    }
+
     struct rmnet_ioctl_extended_s ext;
 
     memset(&ext, 0, sizeof(ext));
@@ -400,7 +423,7 @@ static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
 
     if (creating) {
         if (!is_eth) {
-            uint32_t txqs = RMNET_NL_NUM_TX_QUEUES;
+            uint32_t txqs = is_mainline_ipa() ? 1U : RMNET_NL_NUM_TX_QUEUES;
             if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_NL_IFLA_NUM_TX_QUEUES, &txqs, sizeof(txqs)) < 0)
                 goto nla_err;
         }
@@ -430,7 +453,7 @@ static int ensure_rmnet_vnd_rtnl_kind(const char *real_dev, uint16_t mux_id,
 
     if (!is_eth) {
         struct rmnet_ifla_flags_msg fmsg = {
-            .flags = RMNET_SDXPINN_VND_FLAGS,
+            .flags = is_mainline_ipa() ? RMNET_MAINLINE_VND_FLAGS : RMNET_SDXPINN_VND_FLAGS,
             .mask  = 0xFFFFFFFFU,
         };
         if (rtnl_add_attr(&req.nlh, sizeof(req), RMNET_IFLA_FLAGS, &fmsg, sizeof(fmsg)) < 0)
@@ -551,6 +574,17 @@ static int cmd_offload(int fd)
 
 static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vchan)
 {
+    if (is_mainline_ipa()) {
+        int mrc = ensure_rmnet_vnd_rtnl(ifname, (uint16_t)mux_id, vchan, true);
+        if (mrc < 0 && mrc != -EEXIST && mrc != -EBUSY) {
+            fprintf(stderr, "ensure_rmnet_vnd_rtnl(%s -> %s): %s\n", ifname, vchan, strerror(-mrc));
+            return 1;
+        }
+        (void)cmd_offload(fd);
+        printf("ipa_init_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
+        return cmd_query(fd, ifname);
+    }
+
     /*
      * 1. CRITICAL ORDERING (owrt/src/dataipa/.../rmnet_ipa.c:2841):
      *    Enable NETIF_F_GRO_HW on rmnet_ipa0 BEFORE RMNET_IOCTL_SET_INGRESS_DATA_FORMAT_V2
@@ -718,6 +752,8 @@ static int cmd_country(int fd, const char *ifname, const char *cc)
         fprintf(stderr, "Usage: u60-ipa-ctl country <ifname> <2-letter-ISO-CC>\n");
         return 2;
     }
+    if (access("/sys/module/wlan", F_OK) != 0)
+        return 0; /* Mainline ath12k uses cfg80211 regulatory.db + iw reg set */
 
     struct {
         char *buf;
@@ -745,7 +781,80 @@ static int cmd_country(int fd, const char *ifname, const char *cc)
     return 0;
 }
 
-/* Qualcomm SDX75 /dev/wwan_ioctl ABI (from uapi/linux/rmnet_ipa_fd_ioctl.h) */
+/* Qualcomm SDX75 /dev/ipa & /dev/wwan_ioctl UAPI (verified against uapi/linux/msm_ipa.h) */
+#define U60_IPA_IOC_MAGIC                   0xCF
+#define U60_IPA_IOCTL_DEL_NAT_TABLE         54
+#define U60_IPA_IOCTL_DEL_IPV6CT_TABLE      55
+#define U60_IPA_IOCTL_CLEANUP               56
+#define U60_IPA_IOCTL_QUERY_WLAN_CLIENT     57
+
+#define U60_IPA_NAT_MEM_IN_DDR              0
+#define U60_IPA_NAT_MEM_IN_SRAM             1
+
+struct u60_ipa_ioc_nat_ipv6ct_table_del {
+    uint8_t table_index;
+    uint8_t mem_type;
+};
+
+/* Note: msm_ipa.h passes pointer types to _IOWR (8-byte IOC size on AArch64) */
+#define U60_IPA_IOC_DEL_NAT_TABLE \
+    _IOWR(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_DEL_NAT_TABLE, \
+          struct u60_ipa_ioc_nat_ipv6ct_table_del *)
+#define U60_IPA_IOC_DEL_IPV6CT_TABLE \
+    _IOWR(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_DEL_IPV6CT_TABLE, \
+          struct u60_ipa_ioc_nat_ipv6ct_table_del *)
+#define U60_IPA_IOC_CLEANUP \
+    _IO(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_CLEANUP)
+#define U60_IPA_IOC_QUERY_WLAN_CLIENT \
+    _IO(U60_IPA_IOC_MAGIC, U60_IPA_IOCTL_QUERY_WLAN_CLIENT)
+
+static const char *resolve_ipa_dev_path(void)
+{
+    const char *p = getenv("U60_IPA_DEV_PATH");
+    return (p && *p) ? p : "/dev/ipa";
+}
+
+static int cmd_cleanup(void)
+{
+    int ifd = open(resolve_ipa_dev_path(), O_RDWR | O_CLOEXEC);
+    if (ifd < 0)
+        return 0; /* Non-IPA / mainline kernel: succeed quietly */
+
+    int cleanup_rc = ioctl(ifd, U60_IPA_IOC_CLEANUP);
+    static const uint8_t mem_types[2] = {
+        U60_IPA_NAT_MEM_IN_SRAM,
+        U60_IPA_NAT_MEM_IN_DDR,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        struct u60_ipa_ioc_nat_ipv6ct_table_del del;
+        memset(&del, 0, sizeof(del));
+        del.table_index = 0;
+        del.mem_type = mem_types[i];
+        (void)ioctl(ifd, U60_IPA_IOC_DEL_NAT_TABLE, &del);
+
+        memset(&del, 0, sizeof(del));
+        del.table_index = 0;
+        del.mem_type = mem_types[i];
+        (void)ioctl(ifd, U60_IPA_IOC_DEL_IPV6CT_TABLE, &del);
+    }
+
+    close(ifd);
+    printf("ipa_cleanup_ok rc=%d\n", cleanup_rc);
+    return 0;
+}
+
+static int cmd_sync_wlan(void)
+{
+    int ifd = open(resolve_ipa_dev_path(), O_RDWR | O_CLOEXEC);
+    if (ifd < 0)
+        return 0;
+
+    int rc = ioctl(ifd, U60_IPA_IOC_QUERY_WLAN_CLIENT);
+    close(ifd);
+    printf("ipa_sync_wlan_ok rc=%d\n", rc);
+    return 0;
+}
+
 #define U60_WAN_IOC_MAGIC                   0x69
 #define U60_WAN_IOCTL_POLL_TETHERING_STATS  3
 
@@ -875,12 +984,17 @@ static int cmd_hwstats(const char *upstream_if)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n  %s country <ifname> <CC>\n  %s hwstats [upstream_ifname]\n  %s hwstats-poll <interval_sec>\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+        fprintf(stderr, "Usage:\n  %s query [ifname]\n  %s init [ifname] [mux_id] [vchan_name]\n  %s vnd [ifname] [mux_id] [vchan_name]\n  %s eth [ifname] [mux_id] [vchan_name]\n  %s offload\n  %s country <ifname> <CC>\n  %s hwstats [upstream_ifname]\n  %s hwstats-poll <interval_sec>\n  %s cleanup\n  %s sync-wlan\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
     const char *sub = argv[1];
+    if (strcmp(sub, "cleanup") == 0)
+        return cmd_cleanup();
+    if (strcmp(sub, "sync-wlan") == 0)
+        return cmd_sync_wlan();
+
     const char *ifname = (argc >= 3) ? argv[2] : "rmnet_ipa0";
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
