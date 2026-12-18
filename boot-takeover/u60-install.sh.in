@@ -423,6 +423,15 @@ mkdir -p "$CUSTOM_BASE/versions" "$CUSTOM_BASE/bin" "$CUSTOM_BASE/boot" "$STATE_
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 tar -xzpf "$SRC_PKG" -C "$STAGE_DIR"
+# Normalize 0770/2770/0660 modes baked by umask-0007/setgid build sandboxes so non-root
+# daemons (e.g. ubusd uid=81) never fail traversal of /sbin or /usr/lib with EACCES.
+find "$STAGE_DIR/rootfs" -type d -perm -2000 -exec chmod g-s {} + 2>/dev/null || :
+find "$STAGE_DIR/rootfs" \( -perm 0770 -o -perm 2770 \) -exec chmod 0755 {} + 2>/dev/null || :
+find "$STAGE_DIR/rootfs" -type f -perm 0660 -exec chmod 0644 {} + 2>/dev/null || :
+for _sdir in bin sbin lib usr usr/bin usr/sbin usr/lib usr/libexec usr/share etc www rom; do
+	[ -d "$STAGE_DIR/rootfs/$_sdir" ] && [ ! -L "$STAGE_DIR/rootfs/$_sdir" ] && \
+		chmod 0755 "$STAGE_DIR/rootfs/$_sdir" 2>/dev/null || :
+done
 [ -n "$LOCAL_FILE" ] || rm -f "$TMP_PKG"
 
 [ -x "$STAGE_DIR/rootfs/sbin/procd" ] || die "解压后的 rootfs 缺少 /sbin/procd，安装中止。"

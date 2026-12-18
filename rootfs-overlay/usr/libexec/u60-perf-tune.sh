@@ -13,7 +13,7 @@ resolve_gipaconfig() {
 	   [ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && [ -c /dev/wwan_ioctl ] && \
 	   { [ -x /usr/bin/ipacm ] || [ -x /proc/1/root/usr/bin/ipacm ]; } && \
 	   { [ -x /data/openwrt-custom/current/etc/init.d/u60-ipacm ] || [ -x /etc/init.d/u60-ipacm ]; }; then
-		printf '0x46d\n'
+		printf '0x6d\n'
 	else
 		printf '0\n'
 	fi
@@ -25,19 +25,18 @@ tune_ini_file() {
 	_ipa_cfg="$(resolve_gipaconfig)"
 	# Single-pass POSIX awk update (preserves inode/mode via cat redirect, works with any BusyBox awk):
 	# - Unlock 6 GHz 320 MHz EHT (oem_6g_support_disable=0, BandCapability=7)
-	# - Enable Qualcomm WCN7851 WDI3 <-> IPAv5.5 HW offload (gIPAConfig=0x46d) when u60-ipacm is active,
-	#   preserving Stock B31 hardware RX FST + FISA aggregation (dp_rx_fisa_enable=1, dp_rx_fst_in_cmem=1),
+	# - Enable Qualcomm WCN7851 WDI3 <-> IPAv5.5 HW offload (gIPAConfig=0x6d, matching Stock qcacld32.sh
+	#   check_ipa_dynamic_ini AP-mode setting without 0x400 two_tx_pipes alt-ring rx_desc starvation)
+	#   when u60-ipacm is active, preserving Stock B31 hardware RX FST + FISA aggregation + SU-Beamformer,
 	#   or automatically fall back to gIPAConfig=0 + dp_rx_fisa_enable=0 when running pure software forwarding
 	# - Unlock full 30 dBm (1000 mW) INI TX power ceiling on 2.4 GHz & 5/6 GHz (TxPower2g=30, TxPower5g=30)
-	# - Expand host TX descriptor rings (512 -> 2048) so Wi-Fi 7 160/320MHz A-MPDU never starves
-	# - Lower packet-rate bus-bandwidth thresholds (600 / 1500) so GRO super-frames vote PCIe Gen3 + high SNOC/DDR
-	# - Pin dp_rx_threads onto CPU1..CPU3 (0xe = 14) away from CPU0
 	awk -v ipa_cfg="$_ipa_cfg" '
 	BEGIN {
 		fisa = (ipa_cfg != "0" && ipa_cfg != "0x0" && ipa_cfg != "") ? "1" : "0"
 		kv["oem_6g_support_disable"] = "0"
 		kv["BandCapability"] = "7"
 		kv["gIPAConfig"] = ipa_cfg
+		kv["gEnableTxSUBeamformer"] = "1"
 		kv["TxPower2g"] = "30"
 		kv["TxPower5g"] = "30"
 		kv["hostArpOffload"] = "0"
@@ -50,46 +49,54 @@ tune_ini_file() {
 		kv["dp_rx_fisa_lru_del_enable"] = fisa
 		kv["dp_rx_refill_buff_pool"] = "1"
 		kv["dp_reo_dst_ring"] = "3584"
-		kv["dp_max_clients"] = "64"
+		kv["dp_max_clients"] = (fisa == "1") ? "16" : "64"
 		kv["cfr_disable"] = "1"
 		kv["spectral_disable"] = "1"
 		kv["gRuntimePM"] = "2"
 		kv["gRuntimePMDelay"] = "500"
-		kv["dp_tx_desc"] = "2048"
-		kv["dp_tx_ext_desc"] = "2048"
-		kv["dp_tx_compl_ring_size"] = "2048"
-		kv["gBusBandwidthHighThreshold"] = "600"
-		kv["gBusBandwidthVeryHighThreshold"] = "1500"
-		kv["RX_THREAD_CPU_AFFINITY_MASK"] = "14"
-		kv["RX_THREAD_UL_CPU_AFFINITY_MASK"] = "14"
+		kv["dp_tx_desc"] = (fisa == "1") ? "512" : "2048"
+		kv["dp_tx_ext_desc"] = (fisa == "1") ? "512" : "2048"
+		kv["dp_tx_compl_ring_size"] = (fisa == "1") ? "512" : "2048"
+		kv["gBusBandwidthVeryHighThreshold"] = (fisa == "1") ? "10000" : "1500"
 		order[1]  = "oem_6g_support_disable"
 		order[2]  = "BandCapability"
 		order[3]  = "gIPAConfig"
-		order[4]  = "TxPower2g"
-		order[5]  = "TxPower5g"
-		order[6]  = "hostArpOffload"
-		order[7]  = "hostNSOffload"
-		order[8]  = "TSOEnable"
-		order[9]  = "GROEnable"
-		order[10] = "dp_rx_fisa_enable"
-		order[11] = "dp_rx_fst_in_cmem"
-		order[12] = "dp_rx_flow_search_table_size"
-		order[13] = "dp_rx_fisa_lru_del_enable"
-		order[14] = "dp_rx_refill_buff_pool"
-		order[15] = "dp_reo_dst_ring"
-		order[16] = "dp_max_clients"
-		order[17] = "cfr_disable"
-		order[18] = "spectral_disable"
-		order[19] = "gRuntimePM"
-		order[20] = "gRuntimePMDelay"
-		order[21] = "dp_tx_desc"
-		order[22] = "dp_tx_ext_desc"
-		order[23] = "dp_tx_compl_ring_size"
-		order[24] = "gBusBandwidthHighThreshold"
+		order[4]  = "gEnableTxSUBeamformer"
+		order[5]  = "TxPower2g"
+		order[6]  = "TxPower5g"
+		order[7]  = "hostArpOffload"
+		order[8]  = "hostNSOffload"
+		order[9]  = "TSOEnable"
+		order[10] = "GROEnable"
+		order[11] = "dp_rx_fisa_enable"
+		order[12] = "dp_rx_fst_in_cmem"
+		order[13] = "dp_rx_flow_search_table_size"
+		order[14] = "dp_rx_fisa_lru_del_enable"
+		order[15] = "dp_rx_refill_buff_pool"
+		order[16] = "dp_reo_dst_ring"
+		order[17] = "dp_max_clients"
+		order[18] = "cfr_disable"
+		order[19] = "spectral_disable"
+		order[20] = "gRuntimePM"
+		order[21] = "gRuntimePMDelay"
+		order[22] = "dp_tx_desc"
+		order[23] = "dp_tx_ext_desc"
+		order[24] = "dp_tx_compl_ring_size"
 		order[25] = "gBusBandwidthVeryHighThreshold"
-		order[26] = "RX_THREAD_CPU_AFFINITY_MASK"
-		order[27] = "RX_THREAD_UL_CPU_AFFINITY_MASK"
-		n_keys = 27
+		n_keys = 25
+		if (fisa == "0") {
+			kv["gBusBandwidthHighThreshold"] = "600"
+			kv["RX_THREAD_CPU_AFFINITY_MASK"] = "14"
+			kv["RX_THREAD_UL_CPU_AFFINITY_MASK"] = "14"
+			order[26] = "gBusBandwidthHighThreshold"
+			order[27] = "RX_THREAD_CPU_AFFINITY_MASK"
+			order[28] = "RX_THREAD_UL_CPU_AFFINITY_MASK"
+			n_keys = 28
+		} else {
+			drop["gBusBandwidthHighThreshold"] = 1
+			drop["RX_THREAD_CPU_AFFINITY_MASK"] = 1
+			drop["RX_THREAD_UL_CPU_AFFINITY_MASK"] = 1
+		}
 		printed_end = 0
 	}
 	{
@@ -111,6 +118,9 @@ tune_ini_file() {
 		if (eq > 1 && substr(line, 1, 1) != "#") {
 			k = substr(line, 1, eq - 1)
 			gsub(/[ \t]+$/, "", k)
+			if (k in drop) {
+				next
+			}
 			if (k in kv) {
 				if (!seen[k]) {
 					print k "=" kv[k]
@@ -227,10 +237,11 @@ tune_runtime() {
 	tune_zram
 	disable_buggy_sfe
 
-	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851 ONLY when all wlan* vdevs are DOWN (PSOC idle)
-	#    (wlan_hdd_main.c:14957 executes pld_set_pcie_gen_speed + pld_idle_restart inside 100ms PSOC idle timer;
-	#     writing while wlan0/wlan2 are UP leaves a deferred restart armed!)
-	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ] && [ ! -f /dev/.u60-wlan-gen3-done ]; then
+	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851 ONLY in pure software forwarding mode (gIPAConfig=0)
+	#    when all wlan* vdevs are DOWN; in WDI3 HW offload mode (0x6d), Stock never writes pcie_gen_speed
+	#    (avoiding back-to-back hdd_trigger_psoc_idle_restart cycles across wlan_ipa_uc_ol_init) and lets
+	#    gIPAForceVotingEnable=1 vote bus bandwidth natively.
+	if [ "$(resolve_gipaconfig)" = "0" ] && [ -w /sys/module/wlan/parameters/pcie_gen_speed ] && [ ! -f /dev/.u60-wlan-gen3-done ]; then
 		_any_wlan_up=0
 		for _wf in /sys/class/net/wlan*/flags; do
 			[ -r "$_wf" ] || continue
@@ -415,24 +426,23 @@ tune_runtime() {
 		done
 	done
 
-	# 5. Balanced 5G + Wi-Fi 7 Low-Latency TCP TSQ / Socket Buffer & NAPI Backlog Tunables
-	#    Keep UDP/QUIC socket ceilings high (4 MB) while bounding TCP autotuning (768 KB rx / 256 KB tx)
-	#    and tcp_notsent_lowat (16 KB) so local transparent-proxy / TPROXY upload flows from fast Wi-Fi 7
-	#    clients (1200+ Mbps) cannot overfill 16-32 MB of router TCP buffers ahead of a 30-150 Mbps 5G
-	#    uplink and trigger 2-4s Zero-Window sawtooth stalls. Direct NAT forwarding does not terminate in
-	#    router TCP sockets and remains full line-rate.
-	sysctl -qw net.core.rmem_max=4194304 2>/dev/null || :
-	sysctl -qw net.core.wmem_max=4194304 2>/dev/null || :
-	sysctl -qw net.core.rmem_default=131072 2>/dev/null || :
-	sysctl -qw net.core.wmem_default=65536 2>/dev/null || :
+	# 5. Multi-Gigabit 5G-A + Wi-Fi 7 TCP Socket Buffer & NAPI Backlog Tunables
+	#    Keep router TCP receive ceiling at 16 MB (matching 99-u60-perf.conf) so multi-Gbps 5G-A local
+	#    speedtests / downloads reach full 1000+ Mbps line rate at 20-35ms cellular RTT, while bounding
+	#    upload socket buffers (4 MB max + tcp_limit_output_bytes=262144 + tcp_notsent_lowat=65536) so
+	#    TPROXY upload flows never overfill RAM ahead of a 5G uplink.
+	sysctl -qw net.core.rmem_max=16777216 2>/dev/null || :
+	sysctl -qw net.core.wmem_max=16777216 2>/dev/null || :
+	sysctl -qw net.core.rmem_default=262144 2>/dev/null || :
+	sysctl -qw net.core.wmem_default=131072 2>/dev/null || :
 	sysctl -qw net.core.optmem_max=65536 2>/dev/null || :
 	sysctl -qw net.core.netdev_max_backlog=16384 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget=600 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget_usecs=8000 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_rmem=4096 87380 786432" 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_wmem=4096 32768 262144" 2>/dev/null || :
-	sysctl -qw net.ipv4.tcp_limit_output_bytes=131072 2>/dev/null || :
-	sysctl -qw net.ipv4.tcp_notsent_lowat=16384 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 16777216" 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_wmem=4096 65536 4194304" 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_limit_output_bytes=262144 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_notsent_lowat=65536 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_mtu_probing=1 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_thin_linear_timeouts=1 2>/dev/null || :

@@ -31,7 +31,7 @@
    - 内置 **90 秒启动健康看门狗**（自动校验网桥、`SSH :22` 与 `Web :80`）、**首次 `once` 安全试运行自动转常驻**、**Reset 复位孔强制回原厂**，以及**机身小屏电源菜单双向一键切换原厂系统 / OpenWrt**。
 2. **满血高通 SDX75 5G-A 数据面、IPAv5.5 + WDI3 硬件转发加速与射频工具链**
    - 基于 `libqmi-glib` + `libqrtr-glib` 的常驻 IPv4/IPv6 双栈拨号守护进程（`src/u60-qmi-wwan.c`），完整保留硬件 `QMAPv5` 上下行校验与聚合卸载。
-   - **原生对接高通 `IPAv5.5` + `WCN7851 WDI3`（`0x46d`）硬件级数据面卸载与 OpenClash 透明分流共存**（`rootfs-overlay/etc/init.d/u60-ipacm`、`rootfs-overlay/usr/sbin/u60-ipa-accel`、`src/u60-ipacm-shim.c`）：国内直连 IPv4 NAT 与 IPv6 `/64` 流量（含 `oc-cn-domain.mrs` Real-IP 解析与 `@china_ip_route` / `@china_ip6_route` 分流）直接由 IPAv5.5 协处理器与 Wi-Fi 7 硬件环形队列零拷贝直通转发，海外代理流量自动经 `nftables` `raw notrack` 隔离与 `TPROXY` 分流至 Mihomo，互不抢占，并支持网页端免重启热切换硬件加速 / 纯软件转发与硬件直通流量实时汇总。
+   - **原生对接高通 `IPAv5.5` + `WCN7851 WDI3`（`0x6d`）硬件级数据面卸载与 OpenClash 透明分流共存**（`rootfs-overlay/etc/init.d/u60-ipacm`、`rootfs-overlay/usr/sbin/u60-ipa-accel`、`src/u60-ipacm-shim.c`）：国内直连 IPv4 NAT 与 IPv6 `/64` 流量（含 `oc-cn-domain.mrs` Real-IP 解析与 `@china_ip_route` / `@china_ip6_route` 分流）直接由 IPAv5.5 协处理器与 Wi-Fi 7 硬件环形队列零拷贝直通转发，海外代理流量自动经 `nftables` `raw notrack` 隔离与 `TPROXY` 分流至 Mihomo，互不抢占，并支持网页端免重启热切换硬件加速 / 纯软件转发与硬件直通流量实时汇总。
    - 支持 **5G/4G 制式切换、周边运营商搜网手动锁定与失败自动回滚、会话级自定义 APN（不覆写基带 IMS/SOS 专用 Profile）与单双栈承载控制**（`src/u60-nas-ctl.c`、`src/u60-qmi-wwan.c`）。
    - 基于 `libdiag` 内存回调流的**零磁盘写入实时 4G/5G 邻区监测**、**NR/LTE 实时 RRC/NAS 信令采集与 ASN.1 解码时序分析**、物理小区锁定（`PCI + ARFCN`）、载波聚合明细及 `5QI / Session-AMBR` 签约速率读取（`src/u60-qmi-diag.c`、`rootfs-overlay/usr/libexec/u60-signaling-decode.py`）。
    - **内置外插实体 eUICC (eSIM) 写卡管理**：通过 `AF_QIPCRTR` UIM 逻辑通道直连外插卡槽 `Slot 1`（`src/u60-lpac-qmi-qrtr.c` + `src/u60-lpac-http-openssl.c`），开箱即用支持 Profile 列表、下载安装、启用/停用/删除、备注修改、通知同步、四套 SM-DP+ 根证书链校验（GSMA / 中国泰尔·移动·联通 / Entrust / 系统公共 CA）、EID 厂商与卡片内置 CI 公钥识别，以及浏览器本地离线二维码图片解析（`jsQR`）。
@@ -141,7 +141,7 @@ cd openwrt-Mu5250
 
 ### 6. 常见问题：为什么 Wi-Fi 7 走 IPAv5.5 硬件加速，而 USB 有线共享默认走内核软件转发？
 这是针对高通 SDX75 底层 `f_gsi` 硬件驱动协议边界与跨平台吞吐/兼容性做出的工程取舍：
-- **Wi-Fi 7（`wlan0` / `wlan2`）已默认启用 `WCN7851 WDI3 (0x46d) <-> IPAv5.5` 硬件加速**：无线客户端的国内直连双栈流量在完成前 5 个包连接跟踪握手后，直接由 Wi-Fi 7 硬件环形队列与 IPAv5.5 协处理器零拷贝转发。
+- **Wi-Fi 7（`wlan0` / `wlan2`）已默认启用 `WCN7851 WDI3 (0x6d) <-> IPAv5.5` 硬件加速**：无线客户端的国内直连双栈流量在完成前 5 个包连接跟踪握手后，直接由 Wi-Fi 7 硬件环形队列与 IPAv5.5 协处理器零拷贝转发。
 - **高通 SDX75 原厂内核没有硬件 `gsi.ncm`**：原厂 `5.15.194-perf` 内核的 `CONFIG_USB_F_GSI=y` 硬件 GSI 管道仅支持 `gsi.rndis`（`rndisipam`）与 `gsi.ecm`（`ecmipam`）（以及直通基带的 `gsi.mbim` / `gsi.rmnet`），**不支持 `CDC-NCM`**。
 - **跨平台单配置免驱与速率权衡**：
   - **当前默认软件 `CDC-NCM`（`functions/ncm.0` -> `usb0` -> `br-lan`）**：唯一能在 **macOS / iOS / iPadOS / Windows 11 / Android 12+ / Linux** 全平台单配置原生免驱的协议，支持 `16 KB` NTB 多包帧聚合与 `qmult=32`，依靠 SDX75 四核 Cortex-A55 软转发实测同样可稳定跑满 **1.2+ Gbps**。

@@ -4529,7 +4529,7 @@
           ${!ipa.supported
             ? '当前运行内核未暴露 /dev/ipa 接口，系统自动运行于标准 Linux 软件转发模式。'
             : (ipa.active
-                ? `国内直连 IPv4/IPv6 流量由 SDX75 IPAv5.5 与 WCN7851 WDI3 (${esc(ipa.wdi3_config || '0x46d')}) 硬件直通卸载，海外流量继续经 OpenClash TPROXY (${esc((prx.mode || 'rule').toUpperCase())}) 透明分流。`
+                ? `国内直连 IPv4/IPv6 流量由 SDX75 IPAv5.5 与 WCN7851 WDI3 (${esc(ipa.wdi3_config || '0x6d')}) 硬件直通卸载，海外流量继续经 OpenClash TPROXY (${esc((prx.mode || 'rule').toUpperCase())}) 透明分流。`
                 : '已切换至 Linux 内核软件网桥转发模式 (gIPAConfig=0)。')}
         </div>
         ${ipa.supported ? `

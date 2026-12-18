@@ -9,6 +9,7 @@
 #   OPENWRT_DIR=/path/to/openwrt ./scripts/build-from-source.sh
 # ==============================================================================
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${WORK_DIR:-}" ]; then

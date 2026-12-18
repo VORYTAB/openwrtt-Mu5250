@@ -4,7 +4,7 @@
 Offline regression test suite for Qualcomm SDX75 IPAv5.5 + WCN7851 WDI3 hardware acceleration
 and OpenClash / Mihomo TPROXY coexistence:
   1. XML & config validation for /etc/data/ipa/* and /etc/config/openclash
-  2. POSIX sh syntax + WCNSS_qcom_cfg.ini gIPAConfig=0x46d / 0 inode-preserving rewrite test
+  2. POSIX sh syntax + WCNSS_qcom_cfg.ini gIPAConfig=0x6d / 0 inode-preserving rewrite test
   3. Mock nft/uci firewall verification of openclash_custom_firewall_rules.sh across Rule / Direct / Global modes
   4. Linux C11 ASan/UBSan test of src/u60-ipacm-shim.c (RTM_NEWADDR ULA scrubbing) & src/u60-ipa-ctl.c (hwstats ABI)
 """
@@ -97,7 +97,7 @@ class TestIpaAccelOffline(unittest.TestCase):
             orig_ino = ini.stat().st_ino
             tune_sh = REPO_ROOT / "rootfs-overlay" / "usr" / "libexec" / "u60-perf-tune.sh"
 
-            for forced in ("0x46d", "0"):
+            for forced in ("0", "0x6d", "0"):
                 cmd = f'. "{tune_sh}" none >/dev/null 2>&1 || true; U60_FORCE_GIPACONFIG="{forced}" tune_ini_file "{ini}"'
                 # Run tune_ini_file directly by sourcing up to tune_ini_all
                 src_lines = []
@@ -113,6 +113,7 @@ class TestIpaAccelOffline(unittest.TestCase):
                 self.assertEqual(ini.stat().st_ino, orig_ino, "tune_ini_file must preserve bind-mounted inode")
                 content = ini.read_text(encoding="utf-8")
                 self.assertIn(f"gIPAConfig={forced}\n", content)
+                self.assertIn("gEnableTxSUBeamformer=1\n", content)
                 self.assertIn("BandCapability=7\n", content)
                 self.assertIn("TSOEnable=0\n", content)
                 self.assertIn("TxPower2g=30\n", content)
@@ -121,6 +122,15 @@ class TestIpaAccelOffline(unittest.TestCase):
                 self.assertIn(f"dp_rx_fisa_enable={exp_fisa}\n", content)
                 self.assertIn(f"dp_rx_fst_in_cmem={exp_fisa}\n", content)
                 self.assertIn(f"dp_rx_fisa_lru_del_enable={exp_fisa}\n", content)
+                if forced != "0":
+                    self.assertIn("dp_tx_desc=512\n", content)
+                    self.assertIn("dp_max_clients=16\n", content)
+                    self.assertNotIn("RX_THREAD_CPU_AFFINITY_MASK=", content)
+                    self.assertNotIn("gBusBandwidthHighThreshold=", content)
+                else:
+                    self.assertIn("dp_tx_desc=2048\n", content)
+                    self.assertIn("dp_max_clients=64\n", content)
+                    self.assertIn("RX_THREAD_CPU_AFFINITY_MASK=14\n", content)
                 self.assertTrue(content.strip().endswith("END"))
 
     def test_03_openclash_firewall_modes_and_ipv6_ipa_notrack_guard(self):

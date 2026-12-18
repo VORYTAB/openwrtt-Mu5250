@@ -365,6 +365,20 @@ def main():
                 if mc.islnk():
                     lnk = mc.linkname.removeprefix("./")
                     mc.linkname = f"./rootfs/{lnk}"
+                if not mc.issym():
+                    perm = mc.mode & 0o777
+                    if mc.isdir():
+                        mc.mode &= ~0o2000
+                        if perm == 0o770 or rel in {
+                            "bin", "sbin", "lib", "usr", "usr/bin", "usr/sbin",
+                            "usr/lib", "usr/libexec", "usr/share", "etc", "www", "rom",
+                        }:
+                            mc.mode = (mc.mode & ~0o777) | 0o755
+                    elif mc.isfile():
+                        if perm == 0o770:
+                            mc.mode = (mc.mode & ~0o777) | 0o755
+                        elif perm == 0o660:
+                            mc.mode = (mc.mode & ~0o777) | 0o644
                 if mc.isdir():
                     seen_rootfs_dirs.add(rel)
                 if mc.isfile():

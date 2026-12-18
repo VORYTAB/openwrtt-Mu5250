@@ -69,7 +69,10 @@ fallback_to_stock() {
 			printf '  %s [wchan=%s] %s\n' "$_dpid" "${_dwch:-?}" "${_dcmd:-<kernel>}"
 		done
 		echo "--- rootfs & runtime dir permissions ---"
-		ls -ld /data "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$ROOTFS" "$ROOTFS/tmp" "$ROOTFS/tmp/run" "$ROOTFS/tmp/run/ubus" "$ROOTFS/var" 2>&1 || :
+		_rb_cpid="$(cat /tmp/.u60-custom-procd.pid 2>/dev/null || :)"
+		ls -ld /data "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$ROOTFS" \
+			"$ROOTFS/sbin" "$ROOTFS/bin" "$ROOTFS/lib" "$ROOTFS/usr" "$ROOTFS/usr/lib" "$ROOTFS/var" \
+			${_rb_cpid:+"/proc/$_rb_cpid/root/tmp" "/proc/$_rb_cpid/root/tmp/run" "/proc/$_rb_cpid/root/tmp/run/ubus"} 2>&1 || :
 		echo "--- kernel dmesg (procd / ubus / hotplug / u60 / avc) ---"
 		dmesg 2>/dev/null | grep -iE "procd|ubus|hotplug|u60|avc:" | tail -n 80 || :
 		echo "--- tail boot.log ---"
@@ -399,8 +402,14 @@ elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	_fb_fisa="0"
 	if [ ! -f "$STATE_DIR/ipa-accel.disabled" ] && [ -c /dev/ipa ] && [ -c /dev/ipaNatTable ] && \
 	   [ -c /dev/wwan_ioctl ] && [ -x /usr/bin/ipacm ] && [ -x "$ROOTFS/etc/init.d/u60-ipacm" ]; then
-		_fb_ipa="0x46d"
+		_fb_ipa="0x6d"
 		_fb_fisa="1"
+	fi
+	_fb_txd="2048"
+	_fb_mcl="64"
+	if [ "$_fb_fisa" = "1" ]; then
+		_fb_txd="512"
+		_fb_mcl="16"
 	fi
 	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
 	       -e 's/^BandCapability=.*/BandCapability=7/' \
@@ -410,13 +419,13 @@ elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
 	       -e 's/^TSOEnable=.*/TSOEnable=0/' \
 	       -e "s/^dp_rx_fisa_enable=.*/dp_rx_fisa_enable=${_fb_fisa}/" \
 	       -e 's/^dp_reo_dst_ring=.*/dp_reo_dst_ring=3584/' \
-	       -e 's/^dp_max_clients=.*/dp_max_clients=64/' \
+	       -e "s/^dp_max_clients=.*/dp_max_clients=${_fb_mcl}/" \
 	       -e "s/^dp_rx_fst_in_cmem=.*/dp_rx_fst_in_cmem=${_fb_fisa}/" \
 	       -e "s/^dp_rx_fisa_lru_del_enable=.*/dp_rx_fisa_lru_del_enable=${_fb_fisa}/" \
 	       -e 's/^dp_rx_refill_buff_pool=.*/dp_rx_refill_buff_pool=1/' \
-	       -e 's/^dp_tx_desc=.*/dp_tx_desc=2048/' \
-	       -e 's/^dp_tx_ext_desc=.*/dp_tx_ext_desc=2048/' \
-	       -e 's/^dp_tx_compl_ring_size=.*/dp_tx_compl_ring_size=2048/' "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+	       -e "s/^dp_tx_desc=.*/dp_tx_desc=${_fb_txd}/" \
+	       -e "s/^dp_tx_ext_desc=.*/dp_tx_ext_desc=${_fb_txd}/" \
+	       -e "s/^dp_tx_compl_ring_size=.*/dp_tx_compl_ring_size=${_fb_txd}/" "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
 fi
 # One-time upgrade of legacy factory-40% (14 dBm) / pre-30dBm default txpower in u60_wifi to 30 dBm (1000 mW ceiling)
 if [ ! -f "$STATE_DIR/wifi-txpower-30dbm.migrated" ] && [ -f "$ROOTFS/etc/config/u60_wifi" ]; then
@@ -482,9 +491,9 @@ done
 
 if [ -d /sys/class/net/wlan0 ]; then
 	ip link set dev wlan0 down 2>/dev/null || :
-	# Trigger PCIe Gen3 (8.0 GT/s) speed upgrade while wlan0 is DOWN (PSOC idle) and wait 300ms
-	# so hdd_psoc_idle_timeout_callback (100ms) completes pld_set_pcie_gen_speed + pld_idle_restart cleanly!
-	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
+	# Trigger PCIe Gen3 (8.0 GT/s) speed upgrade ONLY in pure software mode (gIPAConfig=0);
+	# in WDI3 HW offload mode (0x6d), Stock avoids psoc_idle_restart and uses gIPAForceVotingEnable=1.
+	if [ "${_loaded_ipa_cfg:-0}" = "0" ] && [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
 		echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null && \
 			echo 1 > /dev/.u60-wlan-gen3-done 2>/dev/null || :
 		usleep 300000 2>/dev/null || sleep 1

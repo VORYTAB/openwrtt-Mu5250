@@ -121,7 +121,7 @@ reload_wlan_driver() {
 
 	if [ -d /sys/class/net/wlan0 ]; then
 		ip link set dev wlan0 down 2>/dev/null || :
-		if [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
+		if [ "$_target_ipa" = "0" ] && [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
 			echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null && \
 				echo 1 > /dev/.u60-wlan-gen3-done 2>/dev/null || :
 			ucode -e 'sleep(300)' 2>/dev/null || sleep 1
@@ -278,7 +278,7 @@ case "$ACTION" in
 			/etc/init.d/u60-ipacm start >/dev/null 2>&1 || :
 		fi
 		sleep 1
-		if ! reload_wlan_driver "0x46d"; then
+		if ! reload_wlan_driver "0x6d"; then
 			print_status false "热重载 WCN7851 Wi-Fi 7 WDI3 硬件管道失败，请重启设备生效"
 			exit 1
 		fi
