@@ -1688,7 +1688,7 @@
           ${window.U60SignalFlow ? `<div class="sig-meta-cell"><small>来源 / 证据</small><span>${esc(window.U60SignalFlow.evidence({...rec,...det}))}</span></div>` : ''}
           ${det.rrc_tx != null ? `<div class="sig-meta-cell"><small>RRC 事务 ID</small><span>${esc(String(det.rrc_tx))}</span></div>` : ''}
           ${(det.cause_code ?? rec.cause_code) != null ? `<div class="sig-meta-cell"><small>NAS 原因码</small><span>#${esc(String(det.cause_code ?? rec.cause_code))} ${esc(det.cause_text || rec.cause_text || '未知原因')}</span></div>` : ''}
-          ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调毫秒）</small><span>${esc(String(rec.recv_mono_ms))}</span></div>` : ''}
+          ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调）</small><span>${esc(rec.recv_mono_us != null ? rec.recv_mono_us + ' µs' : rec.recv_mono_ms + ' ms')}</span></div>` : ''}
           <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
           ${shtLabel ? `<div class="sig-meta-cell"><small>NAS 安全头 (SHT)</small><span>${esc(shtLabel)}</span></div>` : ''}
@@ -2635,6 +2635,21 @@
           <button class="btn-danger full" id="im-restore">恢复出厂 IMEI</button>
           <p class="muted" style="margin-top:10px;">说明：写入 NV 完成后，请重启设备以重新向核心网注册生效。</p>
         </section>
+        <section class="card" style="margin-top:12px;">
+          <h3 class="sec-title">第二卡槽 IMEI (IMEI2)</h3>
+          <div class="muted" style="margin-bottom:4px;">当前 IMEI2：<b style="color:#fff;font-family:monospace;">${esc(m.imei2 || '--')}</b></div>
+          <div class="muted" style="margin-bottom:12px;">出厂备份 IMEI2：<b style="color:#34d399;font-family:monospace;">${esc(m.original_imei2 || m.imei2 || '--')}</b></div>
+          <input id="im2-val" type="text" maxlength="15" class="ios-input" style="font-family:monospace;margin-bottom:10px;" placeholder="输入 14 位或 15 位数字 IMEI2">
+          <div class="grid-2" style="margin-bottom:10px;">
+            <button class="btn-soft" id="im2-gen">随机生成 / 校验位</button>
+            <button class="btn-primary" id="im2-save">写入 IMEI2</button>
+          </div>
+          <div class="grid-2">
+            <button class="btn-soft" id="im2-read">重读 IMEI2</button>
+            <button class="btn-danger" id="im2-restore">恢复出厂</button>
+          </div>
+          <p class="muted" style="margin-top:10px;">说明：写入 [NV_EFS0] filepath=/nvm/context1/550，与卡槽1互不影响；重启生效。</p>
+        </section>
       `;
       document.getElementById('im-gen').onclick = () => {
         let base = '86824507';
@@ -2651,6 +2666,35 @@
       document.getElementById('im-restore').onclick = async () => {
         const r = await api('restore_imei', {});
         toast(r.ok ? '已恢复原机备份 IMEI' : (r.error || '恢复失败'));
+      };
+      const im2El = document.getElementById('im2-val');
+      if (im2El && m.imei2) im2El.value = m.imei2;
+      document.getElementById('im2-gen').onclick = () => {
+        let base = '86824507';
+        for (let i = 0; i < 6; i++) base += Math.floor(Math.random() * 10);
+        im2El.value = base + calcLuhn(base);
+      };
+      document.getElementById('im2-save').onclick = async () => {
+        let v = im2El.value.replace(/\D/g, '');
+        if (v.length === 14) v += calcLuhn(v);
+        if (v.length !== 15 || calcLuhn(v.slice(0, 14)) !== v[14]) return toast('IMEI2 校验位不合法');
+        if (v === ((state && state.modem && state.modem.imei) || '')) return toast('IMEI2 不能与 IMEI1 相同');
+        const r = await api('set_imei2', { imei: v });
+        toast(r.ok ? 'IMEI2 写入成功，重启后生效' : ('写入失败: ' + ((r && r.error) || '')));
+      };
+      document.getElementById('im2-read').onclick = async () => {
+        const r = await api('get_imei2', {});
+        if (r && r.ok && r.imei2) {
+          im2El.value = r.imei2;
+          if (state && state.modem) state.modem.imei2 = r.imei2;
+          toast('IMEI2：' + r.imei2);
+        } else {
+          toast((r && r.error) || '未读到 IMEI2', true);
+        }
+      };
+      document.getElementById('im2-restore').onclick = async () => {
+        const r = await api('restore_imei2', {});
+        toast(r.ok ? '已恢复原机备份 IMEI2' : (r.error || '恢复失败'));
       };
     }
 

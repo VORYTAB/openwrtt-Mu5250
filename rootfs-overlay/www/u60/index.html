@@ -22,6 +22,9 @@
         return !!window.navigator.standalone ||
           (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
       }
+      var baseWinH = 0;
+      var lastLand = null;
+      var hasTouch = ('ontouchstart' in window) || ((navigator && navigator.maxTouchPoints) > 0);
       function syncViewport() {
         var isStandalone = checkStandalone();
         root.classList.toggle('ios-pwa', isStandalone);
@@ -32,11 +35,22 @@
         var scr = window.screen;
         var isLand = (window.matchMedia && window.matchMedia('(orientation: landscape)').matches) ||
           Math.abs(window.orientation || 0) === 90;
+        if (lastLand !== isLand) {
+          baseWinH = winH;
+          lastLand = isLand;
+        }
         var sMin = scr ? Math.min(scr.width || 0, scr.height || 0) : 0;
         var sMax = scr ? Math.max(scr.width || 0, scr.height || 0) : 0;
         var scrH = isLand ? sMin : sMax;
         var effH = vvH || winH;
-        var kbOpen = scrH > 0 && effH > 0 && (scrH - effH) > 140;
+        var active = document.activeElement;
+        var editing = !!(active && (active.isContentEditable ||
+          /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '')));
+        if (!editing && winH > 0) {
+          baseWinH = hasTouch ? Math.max(baseWinH, winH) : winH;
+        }
+        var refH = Math.max(winH, baseWinH);
+        var kbOpen = editing && refH > 0 && effH > 0 && (refH - effH) > 100;
         root.classList.toggle('kb-open', kbOpen);
 
         if (isStandalone && !kbOpen && scrH > 0 && winH > 0 && (scrH - winH) >= 0 && (scrH - winH) <= 110) {
@@ -54,6 +68,8 @@
       }
       window.addEventListener('orientationchange', function () { setTimeout(syncViewport, 80); });
       window.addEventListener('pageshow', syncViewport);
+      document.addEventListener('focusin', syncViewport);
+      document.addEventListener('focusout', function () { setTimeout(syncViewport, 100); });
     })();
   </script>
 </head>
@@ -128,7 +144,7 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/u60/sig-flow.js?v=20261216-ipa1"></script>
-  <script src="/u60/app.js?v=20261216-ipa1"></script>
+  <script src="/u60/sig-flow.js?v=20261217-cell1"></script>
+  <script src="/u60/app.js?v=20261219-imei2"></script>
 </body>
 </html>

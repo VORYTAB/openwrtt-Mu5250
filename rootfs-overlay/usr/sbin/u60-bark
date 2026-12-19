@@ -5,17 +5,25 @@
 
 import * as fs from 'fs';
 
-const CFG_FILE    = '/data/openwrt-custom/state/bark.json';
-const SEEN_FILE   = '/data/openwrt-custom/state/bark-seen.json';
-const HIST_FILE   = '/data/openwrt-custom/state/bark-history.json';
-const LEGACY_HIST = '/tmp/u60-bark-history.json';
-const IDX_CACHE   = '/tmp/u60-bark-idx.txt';
-const WAIT_FILE   = '/tmp/u60-bark-multipart-wait.json';
-const WOKEN_FILE  = '/tmp/u60-bark-woken.json';
-const RETRY_FILE  = '/tmp/u60-bark-retries.json';
-const DISM_FILE   = '/data/openwrt-custom/state/dismissed_notifs.dat';
-const VOICE_HIST  = '/data/openwrt-custom/state/voice-history.json';
-const MC_INFLIGHT = '/tmp/.u60-bark-mc-inflight';
+const STATE_DIR     = getenv('U60_STATE_DIR') || '/data/openwrt-custom/state';
+const TMP_DIR       = getenv('U60_TMP_DIR') || '/tmp';
+const CTL_BIN       = getenv('U60_CTL_BIN') || '/usr/bin/u60-ctl';
+const NAS_CTL_BIN   = getenv('U60_NAS_CTL_BIN') || '/usr/sbin/u60-nas-ctl';
+const SMTP_SEND_BIN = getenv('U60_SMTP_SEND_BIN') || '/usr/libexec/u60-smtp-send';
+const CURL_BIN      = getenv('U60_CURL_BIN') || 'curl';
+const CFG_FILE      = `${STATE_DIR}/bark.json`;
+const SEEN_FILE     = `${STATE_DIR}/bark-seen.json`;
+const PARTIAL_FILE  = `${STATE_DIR}/bark-partial.json`;
+const HIST_FILE     = `${STATE_DIR}/bark-history.json`;
+const LEGACY_HIST   = `${TMP_DIR}/u60-bark-history.json`;
+const IDX_CACHE     = `${TMP_DIR}/u60-bark-idx.txt`;
+const WAIT_FILE     = `${TMP_DIR}/u60-bark-multipart-wait.json`;
+const WOKEN_FILE    = `${TMP_DIR}/u60-bark-woken.json`;
+const RETRY_FILE    = `${TMP_DIR}/u60-bark-retries.json`;
+const DISM_FILE     = `${STATE_DIR}/dismissed_notifs.dat`;
+const VOICE_HIST    = `${STATE_DIR}/voice-history.json`;
+const MC_INFLIGHT   = `${TMP_DIR}/.u60-bark-mc-inflight`;
+const BOOT_ID       = getenv('U60_BARK_BOOT_ID') || trim(fs.readfile('/proc/sys/kernel/random/boot_id') || 'boot');
 
 let g_req_seq = 0;
 
@@ -548,7 +556,7 @@ function channel_display_label(chs) {
 function append_dismissed_keys(new_keys) {
 	if (type(new_keys) != 'array' || length(new_keys) == 0)
 		return;
-	fs.mkdir('/data/openwrt-custom/state');
+	fs.mkdir(STATE_DIR);
 	let raw = fs.readfile(DISM_FILE) || '';
 	let arr = [];
 	for (let ln in split(replace(raw, /\r/g, ''), '\n')) {
@@ -577,7 +585,7 @@ function mark_sms_read_local(m) {
 	if (!m) return;
 	let id = '' + (m.id || '0');
 	let tm = '' + (m.time || '');
-	sh(`/usr/bin/u60-ctl sms-read ${sq(id)} ${sq(tm)}`);
+	sh(`${CTL_BIN} sms-read ${sq(id)} ${sq(tm)}`);
 	if (length(tm) > 0)
 		append_dismissed_keys([ `sms_lat:${tm}` ]);
 }
@@ -603,7 +611,7 @@ function mark_missed_call_read_local(num, call_ts) {
 }
 
 function save_cfg(c) {
-	fs.mkdir('/data/openwrt-custom/state');
+	fs.mkdir(STATE_DIR);
 	fs.writefile(CFG_FILE + '.tmp', sprintf('%J\n', c));
 	fs.rename(CFG_FILE + '.tmp', CFG_FILE);
 }
@@ -638,9 +646,55 @@ function save_seen(seen) {
 		for (let i = 0; i < 150; i++) trimmed[ks[i]] = seen[ks[i]];
 		seen = trimmed;
 	}
-	fs.mkdir('/data/openwrt-custom/state');
+	fs.mkdir(STATE_DIR);
 	fs.writefile(SEEN_FILE + '.tmp', sprintf('%J\n', seen));
 	fs.rename(SEEN_FILE + '.tmp', SEEN_FILE);
+}
+
+function load_partial() {
+	let j = safe_json(fs.readfile(PARTIAL_FILE) || '{}', {});
+	return (type(j) == 'object') ? j : {};
+}
+
+function save_partial(pmap) {
+	let ks = keys(pmap);
+	if (length(ks) == 0) {
+		fs.unlink(PARTIAL_FILE);
+		return;
+	}
+	if (length(ks) > 200) {
+		sort(ks, (a, b) => int(pmap[b]?.updated || 0) - int(pmap[a]?.updated || 0));
+		let trimmed = {};
+		for (let i = 0; i < 150; i++) trimmed[ks[i]] = pmap[ks[i]];
+		pmap = trimmed;
+	}
+	fs.mkdir(STATE_DIR);
+	fs.writefile(PARTIAL_FILE + '.tmp', sprintf('%J\n', pmap));
+	fs.rename(PARTIAL_FILE + '.tmp', PARTIAL_FILE);
+}
+
+function channel_dest_sig(cfg, ch) {
+	if (ch == 'wecom') return `wecom:${cfg.wecom_webhook || ''}`;
+	if (ch == 'tg') return `tg:${cfg.tg_api_base || 'https://api.telegram.org'}|${cfg.tg_chat_id || ''}`;
+	if (ch == 'email') return `email:${cfg.email_smtp_host || ''}:${int(cfg.email_smtp_port || 0)}|${cfg.email_to || ''}`;
+	if (ch == 'webhook') return `webhook:${uc(cfg.webhook_method || 'POST')}|${cfg.webhook_url || ''}`;
+	return `bark:${cfg.server || 'https://api.day.app'}|${cfg.device_key || ''}`;
+}
+
+function active_targets_key(cfg, chs) {
+	let sigs = [];
+	for (let ch in chs) push(sigs, channel_dest_sig(cfg, ch));
+	return join('\n', sigs);
+}
+
+function is_push_retryable(ch, r) {
+	if (!r || r.ok) return false;
+	let code = int(r.http_code || 0);
+	if (ch == 'email')
+		return (code == 0 || (code >= 400 && code < 500));
+	if (ch == 'wecom' && r.errcode != null && r.errcode != 0)
+		return (r.errcode == -1 || r.errcode == 45009);
+	return (code == 0 || code == 408 || code == 429 || code >= 500);
 }
 
 function sanitize_utf8(s) {
@@ -699,7 +753,7 @@ function push_hist_entry(entry) {
 	for (let it in load_hist()) {
 		if (length(arr) < 20) push(arr, it);
 	}
-	fs.mkdir('/data/openwrt-custom/state');
+	fs.mkdir(STATE_DIR);
 	fs.writefile(HIST_FILE + '.tmp', sprintf('%J\n', arr));
 	fs.rename(HIST_FILE + '.tmp', HIST_FILE);
 }
@@ -724,7 +778,7 @@ function exec_curl_req(method, url, headers_list, body_str, prefer_proxy) {
 	g_req_seq++;
 	let req_path = '';
 	let cmd_parts = [
-		'curl', '-sS', '-L', '--connect-timeout', '5', '-m', '10',
+		CURL_BIN, '-sS', '-L', '--connect-timeout', '5', '-m', '10',
 		'-w', sq('\n__HTTP_CODE__:%{http_code}'),
 		'-X', sq(method || 'POST')
 	];
@@ -736,7 +790,7 @@ function exec_curl_req(method, url, headers_list, body_str, prefer_proxy) {
 		}
 	}
 	if (body_str != null && method != 'GET') {
-		req_path = `/tmp/.u60-push-req-${time()}-${g_req_seq}.dat`;
+		req_path = `${TMP_DIR}/.u60-push-req-${time()}-${g_req_seq}.dat`;
 		fs.writefile(req_path, '' + body_str);
 		push(cmd_parts, '--data-binary');
 		push(cmd_parts, sq('@' + req_path));
@@ -859,10 +913,10 @@ function send_wecom_push(cfg, title, subtitle, body, otp_code) {
 	let ok = (r.http_code == 200 && (rj.errcode == 0 || rj.errcode == null));
 	if (rj.errcode != null && rj.errcode != 0) ok = false;
 	let detail = ok ? 'pushed' : (rj.errmsg || (r.http_code == 0 ? '连接企业微信接口超时' : `HTTP ${r.http_code}`));
-	return { ok, http_code: r.http_code, message: detail };
+	return { ok, http_code: r.http_code, errcode: rj.errcode, message: detail };
 }
 
-function send_tg_push(cfg, title, subtitle, body, otp_code) {
+function send_tg_push(cfg, title, subtitle, body, otp_code, done_chats) {
 	if (!cfg.tg_bot_token || !cfg.tg_chat_id)
 		return { ok: false, http_code: 0, message: '未填写完整的 Telegram Bot Token 或 Chat ID' };
 
@@ -888,10 +942,21 @@ function send_tg_push(cfg, title, subtitle, body, otp_code) {
 	let is_official_tg = (index(lc(api_base), 'api.telegram.org') >= 0);
 	let url = `${api_base}/bot${cfg.tg_bot_token}/sendMessage`;
 
+	let all_chats_ok = true;
 	let any_ok = false;
 	let last_code = 0;
 	let last_msg = '';
+	let retry_after = 0;
+	let chat_done = {};
+	if (type(done_chats) == 'object') {
+		for (let k in keys(done_chats)) if (done_chats[k]) chat_done[k] = true;
+	}
 	for (let cid in chat_ids) {
+		if (chat_done[cid]) {
+			any_ok = true;
+			if (!last_msg) last_msg = 'pushed';
+			continue;
+		}
 		let payload = {
 			chat_id: cid,
 			text: html_text,
@@ -910,12 +975,20 @@ function send_tg_push(cfg, title, subtitle, body, otp_code) {
 		if (type(rj) != 'object') rj = {};
 		if (r.http_code == 200 && rj.ok === true) {
 			any_ok = true;
-			last_msg = 'pushed';
+			chat_done[cid] = true;
+			if (all_chats_ok) last_msg = 'pushed';
 		} else {
+			all_chats_ok = false;
+			let ra = int((type(rj.parameters) == 'object' ? rj.parameters.retry_after : 0) || 0);
+			if (ra <= 0 && r.http_code == 429) {
+				let rm = match('' + (rj.description || ''), /retry after[ \t]+([0-9]+)/i);
+				if (rm) ra = int(rm[1]);
+			}
+			if (ra > retry_after) retry_after = ra;
 			last_msg = rj.description || (r.http_code == 0 ? '连接 Telegram API 超时（请检查代理或反代域名）' : `HTTP ${r.http_code}`);
 		}
 	}
-	return { ok: any_ok, http_code: last_code, message: last_msg };
+	return { ok: all_chats_ok, any_ok, http_code: last_code, retry_after, chat_done, message: all_chats_ok ? 'pushed' : last_msg };
 }
 
 function apply_tpl_vars(tpl, vars, mode) {
@@ -1056,14 +1129,14 @@ function send_email_push(cfg, title, subtitle, body, otp_code, extra_opts) {
 	};
 
 	g_req_seq++;
-	let req_path = `/tmp/.u60-smtp-req-${time()}-${g_req_seq}.json`;
+	let req_path = `${TMP_DIR}/.u60-smtp-req-${time()}-${g_req_seq}.json`;
 	let fh = fs.open(req_path, 'w', 0600);
 	if (!fh)
 		return { ok: false, http_code: 0, message: '无法创建临时邮件请求文件' };
 	fh.write(sprintf('%J', req_obj));
 	fh.close();
 
-	let raw = sh(`/usr/libexec/u60-smtp-send ${sq(req_path)}`);
+	let raw = sh(`${SMTP_SEND_BIN} ${sq(req_path)}`);
 	fs.unlink(req_path);
 
 	let rj = safe_json(raw, null);
@@ -1076,64 +1149,110 @@ function send_email_push(cfg, title, subtitle, body, otp_code, extra_opts) {
 	};
 }
 
-function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts) {
+function send_all_pushes(cfg, title, subtitle, body, otp_code, extra_opts, prev_state) {
 	let chs = active_channel_list(cfg);
 	if (length(chs) == 0) {
 		return {
 			ok: false,
+			any_ok: false,
+			all_ok: false,
+			retryable: false,
+			retry_after: 0,
 			http_code: 0,
 			channel: '未配置',
 			message: '未启用或未填写任何推送通道（企业微信 / Telegram / 邮件 / Webhook / Bark）',
-			results: {}
+			results: {},
+			newly_done: {},
+			perm_failed: {},
+			tg_chats_done: {}
 		};
 	}
 
+	let prev_done = (type(prev_state) == 'object' && type(prev_state.done) == 'object') ? prev_state.done : {};
+	let prev_perm = (type(prev_state) == 'object' && type(prev_state.perm_failed) == 'object') ? prev_state.perm_failed : {};
+	let prev_tg   = (type(prev_state) == 'object' && type(prev_state.tg_chats) == 'object') ? prev_state.tg_chats : {};
+
 	let results = {};
+	let newly_done = {};
+	let perm_failed = {};
+	let tg_chats_done = {};
 	let any_ok = false;
+	let all_ok = true;
+	let any_retryable = false;
+	let max_retry_after = 0;
 	let last_code = 0;
 	let msg_parts = [];
 
 	for (let ch in chs) {
+		let cname = (ch == 'wecom') ? '企微' : ((ch == 'tg') ? 'TG' : ((ch == 'email') ? '邮件' : ((ch == 'webhook') ? 'Webhook' : 'Bark')));
+		let dsig = channel_dest_sig(cfg, ch);
+		if (prev_done[dsig] === true) {
+			any_ok = true;
+			results[ch] = { ok: true, skipped: true, http_code: 200, message: 'already_pushed' };
+			push(msg_parts, length(chs) > 1 ? `${cname}:OK` : 'pushed');
+			continue;
+		}
+		if (prev_perm[dsig]) {
+			all_ok = false;
+			results[ch] = { ok: false, skipped: true, http_code: 0, message: '' + prev_perm[dsig] };
+			push(msg_parts, length(chs) > 1 ? `${cname}:${prev_perm[dsig]}` : ('' + prev_perm[dsig]));
+			continue;
+		}
+
 		let r;
-		let cname;
 		if (ch == 'wecom') {
-			cname = '企微';
 			r = send_wecom_push(cfg, title, subtitle, body, otp_code);
 		} else if (ch == 'tg') {
-			cname = 'TG';
-			r = send_tg_push(cfg, title, subtitle, body, otp_code);
+			r = send_tg_push(cfg, title, subtitle, body, otp_code, prev_tg);
 		} else if (ch == 'email') {
-			cname = '邮件';
 			r = send_email_push(cfg, title, subtitle, body, otp_code, extra_opts);
 		} else if (ch == 'webhook') {
-			cname = 'Webhook';
 			r = send_webhook_push(cfg, title, subtitle, body, otp_code, extra_opts);
 		} else {
-			cname = 'Bark';
 			r = send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts);
 		}
 		results[ch] = r;
 		if (r.http_code > 0) last_code = r.http_code;
+		if (ch == 'tg' && type(r.chat_done) == 'object') {
+			for (let ck in keys(r.chat_done)) if (r.chat_done[ck]) tg_chats_done[ck] = true;
+		}
 		if (r.ok) {
 			any_ok = true;
+			newly_done[dsig] = true;
 			push(msg_parts, length(chs) > 1 ? `${cname}:OK` : 'pushed');
 		} else {
+			all_ok = false;
+			if (r.any_ok) any_ok = true;
+			if (is_push_retryable(ch, r)) {
+				any_retryable = true;
+				if (int(r.retry_after || 0) > max_retry_after)
+					max_retry_after = int(r.retry_after || 0);
+			} else {
+				perm_failed[dsig] = r.message || `HTTP ${r.http_code}`;
+			}
 			push(msg_parts, length(chs) > 1 ? `${cname}:${r.message}` : r.message);
 		}
 	}
 
 	return {
-		ok: any_ok,
-		http_code: last_code || (any_ok ? 200 : 0),
+		ok: all_ok,
+		any_ok,
+		all_ok,
+		retryable: (!all_ok && any_retryable),
+		retry_after: max_retry_after,
+		http_code: last_code || (all_ok ? 200 : 0),
 		channel: channel_display_label(chs),
 		message: join(' · ', msg_parts),
-		results
+		results,
+		newly_done,
+		perm_failed,
+		tg_chats_done
 	};
 }
 
 function get_wms_index_sig() {
 	let parts = [];
-	let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw') || '{}', {});
+	let rj = safe_json(sh(`${NAS_CTL_BIN} sms-list-raw`) || '{}', {});
 	for (let it in (rj.items || [])) {
 		if (it && it.storage != null && it.index != null)
 			push(parts, `${it.storage}:${it.index}`);
@@ -1142,7 +1261,7 @@ function get_wms_index_sig() {
 }
 
 function seed_existing_as_seen() {
-	let sms_res = safe_json(sh('/usr/bin/u60-ctl sms-list') || '{}', {});
+	let sms_res = safe_json(sh(`${CTL_BIN} sms-list --readonly`) || '{}', {});
 	let seen = load_seen();
 	let woken = load_woken();
 	let now = time();
@@ -1156,7 +1275,7 @@ function seed_existing_as_seen() {
 	fs.writefile(IDX_CACHE, get_wms_index_sig());
 }
 
-function push_sms_item(cfg, m, record_hist) {
+function push_sms_item(cfg, m, record_hist, prev_state) {
 	let sender = m.sender || '未知号码';
 	let code   = m.code || '';
 	let title  = code ? `🔑 验证码 ${code} · ${sender}` : `📩 短信 · ${sender}`;
@@ -1168,7 +1287,7 @@ function push_sms_item(cfg, m, record_hist) {
 	let res = send_all_pushes(cfg, title, sub, m.text || '(空内容)', code, {
 		sender,
 		msg_time: m.time || ''
-	});
+	}, prev_state);
 	if (record_hist !== false) {
 		let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
 		push_hist_entry({
@@ -1178,7 +1297,7 @@ function push_sms_item(cfg, m, record_hist) {
 			sms_time: m.time || '',
 			code,
 			preview: utf8_trunc(m.text || '', 90),
-			ok: res.ok,
+			ok: res.all_ok,
 			http_code: res.http_code,
 			detail: res.message
 		});
@@ -1269,10 +1388,15 @@ if (cmd == 'status') {
 		exit(1);
 	}
 	let res = push_sms_item(cfg, m);
-	if (res.ok) {
+	if (res.all_ok) {
 		let seen = load_seen();
 		seen[msg_fingerprint(m)] = time();
 		save_seen(seen);
+		let partial = load_partial();
+		if (partial[msg_fingerprint(m)]) {
+			delete partial[msg_fingerprint(m)];
+			save_partial(partial);
+		}
 		if (cfg.auto_read_sms && m.id)
 			mark_sms_read_local(m);
 	}
@@ -1344,23 +1468,35 @@ if (cmd == 'status') {
 	if (cur_idx_sig == prev_idx_sig && !has_waiting) {
 		exit(0);
 	}
-	if (cur_idx_sig == '') {
+	if (cur_idx_sig == '' && !has_waiting) {
 		fs.writefile(IDX_CACHE, '');
 		fs.unlink(RETRY_FILE);
 		exit(0);
 	}
 
-	let sms_res = safe_json(sh('/usr/bin/u60-ctl sms-list') || '{}', {});
+	let sms_res = safe_json(sh(`${CTL_BIN} sms-list --readonly`) || '{}', {});
 	let msgs = sms_res.messages || [];
 	let seen = load_seen();
+	let partial = load_partial();
 	let woken = load_woken();
 	let seen_dirty = false;
+	let partial_dirty = false;
 	let all_settled = true;
 	let next_wait = {};
 	let next_retry = {};
 	let now = time();
 	let pushed_cnt = 0;
+	let cur_targets_key = active_targets_key(cfg, chs);
 	const BACKOFF_SEC = [ 12, 30, 60, 150, 300 ];
+
+	let wake_screen_once = function(fp) {
+		if (woken[fp]) return;
+		woken[fp] = now;
+		save_woken(woken);
+		system(`(${CTL_BIN} sms-list --readonly > ${TMP_DIR}/u60-scr-sms.json.tmp 2>/dev/null && mv ${TMP_DIR}/u60-scr-sms.json.tmp ${TMP_DIR}/u60-scr-sms.json) 3>&-`);
+		fs.writefile(`${TMP_DIR}/u60-wake-sms`, fp + '\n');
+		system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
+	};
 
 	// Process oldest-to-newest so chronological order on phone/IM is natural
 	for (let i = length(msgs) - 1; i >= 0; i--) {
@@ -1379,6 +1515,30 @@ if (cmd == 'status') {
 		let fp = msg_fingerprint(m);
 		if (seen[fp]) continue;
 
+		let pt = (type(partial[fp]) == 'object') ? partial[fp] : null;
+		if (pt) {
+			if (pt.halted) continue;
+			if (pt.inflight) {
+				pt.inflight = false;
+				pt.halted = 'unknown_inflight';
+				pt.updated = now;
+				partial_dirty = true;
+				continue;
+			}
+			if (pt.targets_key && pt.targets_key != cur_targets_key) {
+				pt.halted = 'dest_changed';
+				pt.updated = now;
+				partial_dirty = true;
+				continue;
+			}
+			if (pt.boot_id && pt.boot_id != BOOT_ID) {
+				pt.halted = 'reboot_partial';
+				pt.updated = now;
+				partial_dirty = true;
+				continue;
+			}
+		}
+
 		let rt = (type(retry_map[fp]) == 'object') ? retry_map[fp] : { tries: 0, next_ts: 0 };
 		if (rt.next_ts > now) {
 			next_retry[fp] = rt;
@@ -1386,8 +1546,32 @@ if (cmd == 'status') {
 			continue;
 		}
 
-		let r = push_sms_item(cfg, m, rt.tries == 0);
-		if (r.ok) {
+		if (!pt) {
+			pt = {
+				boot_id: BOOT_ID,
+				targets_key: cur_targets_key,
+				done: {},
+				perm_failed: {},
+				tg_chats: {},
+				inflight: true,
+				updated: now
+			};
+			partial[fp] = pt;
+		} else {
+			pt.inflight = true;
+			pt.updated = now;
+		}
+		save_partial(partial);
+
+		let r = push_sms_item(cfg, m, rt.tries == 0, pt);
+		pt.inflight = false;
+		pt.updated = now;
+		for (let dk in keys(r.newly_done || {})) if (r.newly_done[dk]) pt.done[dk] = true;
+		for (let pk in keys(r.perm_failed || {})) pt.perm_failed[pk] = r.perm_failed[pk];
+		for (let tk in keys(r.tg_chats_done || {})) if (r.tg_chats_done[tk]) pt.tg_chats[tk] = true;
+		partial_dirty = true;
+
+		if (r.all_ok) {
 			if (rt.tries > 0) {
 				let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
 				push_hist_entry({
@@ -1402,40 +1586,38 @@ if (cmd == 'status') {
 					detail: 'pushed (retry)'
 				});
 			}
+			delete partial[fp];
 			seen[fp] = now;
 			seen_dirty = true;
 			pushed_cnt++;
 			if (cfg.auto_delete_pushed && m.ids && length(m.ids) > 0) {
-				let csv = join(',', m.ids);
-				sh(`/usr/bin/u60-ctl sms-delete '${replace(csv, /[^0-9a-z:,]/g, '')}'`);
-				cur_idx_sig = get_wms_index_sig();
-				woken[fp] = now;
-				save_woken(woken);
+				let clean_csv = replace(join(',', m.ids), /[^0-9a-z:,]/g, '');
+				let del_j = safe_json(sh(`${CTL_BIN} sms-delete ${sq(clean_csv)} ${sq(fp)}`), null);
+				if (type(del_j) == 'object' && del_j.ok === true) {
+					cur_idx_sig = get_wms_index_sig();
+					woken[fp] = now;
+					save_woken(woken);
+				} else {
+					all_settled = false;
+					wake_screen_once(fp);
+				}
 			} else if (cfg.auto_read_sms) {
 				mark_sms_read_local(m);
 				woken[fp] = now;
 				save_woken(woken);
-			} else if (!woken[fp]) {
-				woken[fp] = now;
-				save_woken(woken);
-				system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
-				fs.writefile('/tmp/u60-wake-sms', fp + '\n');
-				system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
+			} else {
+				wake_screen_once(fp);
 			}
 		} else {
-			if (!woken[fp]) {
-				woken[fp] = now;
-				save_woken(woken);
-				system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
-				fs.writefile('/tmp/u60-wake-sms', fp + '\n');
-				system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
-			}
+			wake_screen_once(fp);
 			let ntries = int(rt.tries || 0) + 1;
-			if (ntries >= 6) {
-				seen[fp] = now;
-				seen_dirty = true;
+			if (!r.retryable || ntries >= 6) {
+				pt.halted = !r.retryable ? 'non_retryable' : 'max_retries';
+				partial_dirty = true;
 			} else {
 				let delay_s = BACKOFF_SEC[ntries - 1] || 300;
+				let ra = int(r.retry_after || 0);
+				if (ra > delay_s) delay_s = (ra > 600) ? 600 : ra;
 				next_retry[fp] = { tries: ntries, next_ts: now + delay_s };
 				all_settled = false;
 			}
@@ -1443,6 +1625,7 @@ if (cmd == 'status') {
 	}
 
 	if (seen_dirty) save_seen(seen);
+	if (partial_dirty) save_partial(partial);
 	if (length(keys(next_wait)) > 0) fs.writefile(WAIT_FILE, sprintf('%J', next_wait));
 	else fs.unlink(WAIT_FILE);
 	if (length(keys(next_retry)) > 0) fs.writefile(RETRY_FILE, sprintf('%J', next_retry));

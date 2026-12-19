@@ -18,6 +18,7 @@ import time
 import warnings
 import stat
 import tempfile
+import subprocess
 import threading
 from queue import PriorityQueue
 from itertools import count
@@ -672,12 +673,135 @@ def _rrc_tx(value):
             return tx
 
 
+def extract_qfis(detail):
+    """Only use explicit QoS Flow Identifiers; never derive QFI from 5QI."""
+    if not detail.get('decoded') or detail.get('nas_encrypted'):
+        return []
+    values, pending = set(), [detail.get('value')]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get('name') == 'QFI':
+            value = str(node.get('value', ''))
+            if re.fullmatch('[0-9]{1,2}', value) and 1 <= int(value) <= 63:
+                values.add(int(value))
+        pending.extend(node.get('children') or ())
+    return sorted(values)
+
+
+def link_bearers(records, metadata):
+    """Join positive, capture-local evidence; never assign a default LCID.
+    Reconfiguration describes commanded edges, not successful activation.
+    Each edge retains its own record number; an absent identifier is unknown.
+    """
+    states, contexts = {}, {}
+    for seq, r in records.items():
+        cell = metadata.get(str(seq), {}).get('radio_context')
+        if cell:
+            contexts.setdefault(r.get('capture_id'), set()).add(cell['index'])
+    for seq in sorted(records):
+        r, m = records[seq], metadata.get(str(seq))
+        cid = r.get('capture_id')
+        if not m or not cid or r.get('rat') != 'NR':
+            continue
+        m.pop('bearer_chain', None)
+        # In a mixed-cell window do not attach unscoped NAS to whichever
+        # cell arrived last. Only an exact copy inherits its parent context.
+        if len(contexts.get(cid, ())) > 1:
+            context = m.get('radio_context') or metadata.get(str(m.get('parent_seq')), {}).get('radio_context')
+            cid = (cid, context.get('index') if context else None)
+        name = (m.get('rrc_name') or m.get('outer_name') or m.get('name') or r.get('name') or '').lower()
+        radio = m.get('radio') or {}
+        if name in ('rrcsetup','rrcreestablishment','rrcrelease','rrcresume') or radio.get('reset'):
+            states.pop(cid, None)
+        if (not m.get('decoded') or r.get('opaque') or r.get('diag_observed') or r.get('truncated')
+                or r.get('incomplete_segments') or m.get('qxdm_backstep') and r.get('layer') == 'RRC'):
+            if r.get('channel') == 'DL_DCCH' or 'reconfig' in name:
+                states.pop(cid, None)
+            continue
+        nas, drbs, channels = states.setdefault(cid, ({}, {}, {}))
+        changed, flows = set(), set()
+
+        def release(drb):
+            drbs.pop(drb, None)
+            for key, (mapped, _) in list(channels.items()):
+                if mapped == drb:
+                    channels.pop(key)
+
+        for n in (m.get('embedded_nas') or []) if r.get('layer') == 'RRC' else [m]:
+            if not n.get('decoded') or n.get('nas_encrypted'):
+                continue
+            psi = n.get('psi')
+            if type(psi) is not int or not 1 <= psi <= 15:
+                continue
+            label = str(n.get('inner_name') or n.get('name') or name).lower()
+            if 'pdu session release complete' in label or 'pdu session establishment request' in label:
+                for key in list(nas):
+                    if key[0] == psi:
+                        nas.pop(key)
+                for drb, (p, _) in list(drbs.items()):
+                    if p == psi:
+                        release(drb)
+                continue
+            for qfi in n.get('qfis') or ():
+                if type(qfi) is int and 1 <= qfi <= 63:
+                    nas[psi, qfi] = seq
+                    flows.add((psi, qfi))
+        if r.get('layer') == 'RRC' and r.get('direction') == 'downlink':
+            for drb in radio.get('release_drb', []):
+                release(drb)
+            for b in radio.get('bearers', []):
+                drb, psi = b.get('id'), b.get('psi')
+                if type(drb) is not int or not 1 <= drb <= 32:
+                    continue
+                if psi is not None and drb in drbs and drbs[drb][0] != psi:
+                    release(drb)
+                if type(psi) is int and 1 <= psi <= 15:
+                    drbs.setdefault(drb, (psi, {}))
+                if drb not in drbs:
+                    continue
+                psi, edges = drbs[drb]
+                for qfi in b.get('qfi_release', []):
+                    edges.pop(qfi, None)
+                for qfi in b.get('qfi_add', []):
+                    if type(qfi) is int and 1 <= qfi <= 63:
+                        edges[qfi] = seq
+                changed.add(drb)
+            for g in radio.get('groups', []):
+                gid = g.get('group_id')
+                if type(gid) is not int:
+                    continue
+                for lcid in g.get('release_lcid', []):
+                    channels.pop((gid, lcid), None)
+                for ch in g.get('logical_channels', []):
+                    channels[gid, ch['lcid']] = (ch['drb'], seq)
+                    changed.add(ch['drb'])
+        links = []
+        for drb, (psi, mapping) in drbs.items():
+            for qfi, drb_seq in mapping.items():
+                if drb not in changed and (psi,qfi) not in flows:
+                    continue
+                for (gid, lcid), (mapped, lseq) in channels.items():
+                    if mapped != drb:
+                        continue
+                    edge = dict(psi=psi, qfi=qfi, drb=drb, drb_seq=drb_seq,
+                                group_id=gid, lcid=lcid, lcid_seq=lseq)
+                    if (psi, qfi) in nas:
+                        edge['qfi_seq'] = nas[psi,qfi]
+                    links.append(edge)
+        if links:
+            m['bearer_chain'] = links[:32]
+
+
 def _nas_summary(detail, rat, payload):
     """Compact protocol metadata. No raw octets or subscriber identities."""
     out = {k: detail[k] for k in ('name', 'decoded', 'psi', 'pti', 'cause_code', 'cause_text',
                                   'security_header_type', 'security_header_label', 'outer_name', 'inner_name')
            if detail.get(k) is not None}
-    out.update(nas_encrypted=bool(detail.get('nas_encrypted')),
+    if rat == 'NR' and (qfis := extract_qfis(detail)):
+        out['qfis'] = qfis
+    out.update(nas_bytes=len(payload), nas_encrypted=bool(detail.get('nas_encrypted')),
                nas_decrypted=bool(detail.get('nas_decrypted')))
     if payload:
         if rat == 'NR':
@@ -685,6 +809,399 @@ def _nas_summary(detail, rat, payload):
         else:
             out['protocol'] = {7: 'EMM', 2: 'ESM'}.get(payload[0] & 15, 'NAS')
     return out
+
+
+def _radio_choice(encoded):
+    if isinstance(encoded, dict):
+        return encoded.get('choice'), encoded.get('value')
+    return None, None
+
+
+def _radio_fields(src, fields):
+    return {dest: src[k] for k, dest in fields.items() if type(src.get(k)) in (int, bool, str)}
+
+
+def _radio_report_rule(rule):
+    _, report = _radio_choice(rule.get('reportConfig'))
+    out = {'id': rule['reportConfigId']}
+    if not isinstance(report, dict):
+        return out
+    trigger, body = _radio_choice(report.get('reportType') or report.get('triggerType'))
+    if not isinstance(body, dict):
+        return out
+    if trigger in ('periodical', 'periodic'):
+        out['event'] = 'periodical'
+    interval = re.fullmatch(r'(ms|min)(\d+)', str(body.get('reportInterval', '')))
+    if interval:
+        out['interval_ms'] = int(interval[2]) * (60000 if interval[1] == 'min' else 1)
+    if re.fullmatch(r'r\d+|infinity', str(body.get('reportAmount', ''))):
+        out['amount'] = body['reportAmount']
+    event, params = _radio_choice(body.get('eventId'))
+    if not isinstance(params, dict):
+        return out
+    m = re.fullmatch(r'event([AB][1-6])(?:-r\d+)?', event or '')
+    if not m:
+        return out
+    out['event'] = m[1]
+    # NR puts these in the event choice, LTE in its parent SEQUENCE.
+    ttt = params.get('timeToTrigger', body.get('timeToTrigger'))
+    hyst = params.get('hysteresis', body.get('hysteresis'))
+    if isinstance(ttt, str) and re.fullmatch('ms[0-9]{1,5}', ttt):
+        out['ttt_ms'] = int(ttt[2:])
+    if type(hyst) is int:
+        out['hysteresis_db'] = hyst / 2
+    for key, v in params.items():
+        if '-Threshold' not in key and '-Offset' not in key:
+            continue
+        label, raw = _radio_choice(v)
+        if type(v) is int:
+            raw = v
+        if type(raw) is not int:
+            continue
+        if '-Offset' in key:
+            out['offset_db'] = raw / 2
+            if label:
+                out['offset_quantity'] = label
+        else:
+            # Configuration thresholds are not measurement result bins.
+            out.setdefault('thresholds', []).append({'field': key, 'quantity': label, 'raw': raw})
+    return out
+
+
+def _radio_config(cfg):
+    out = {}
+    for field, label in (('measObject', 'objects'), ('reportConfig', 'reports'), ('measId', 'links')):
+        removed = cfg.get(field + 'ToRemoveList')
+        if removed:
+            out['remove_' + label] = list(removed)
+        for row in cfg.get(field + 'ToAddModList', []):
+            if label == 'objects':
+                kind, obj = _radio_choice(row.get('measObject'))
+                item = {'id': row['measObjectId']}
+                if kind in ('measObjectNR', 'measObjectNR-r15', 'measObjectEUTRA'):
+                    item['rat'] = 'LTE' if kind == 'measObjectEUTRA' else 'NR'
+                    item.update(_radio_fields(obj, {'ssbFrequency':'arfcn', 'carrierFreq':'arfcn',
+                                                     'carrierFreq-r15':'arfcn', 'carrierFreq-r13':'arfcn',
+                                                     'refFreqCSI-RS':'csi_arfcn', 'ssbSubcarrierSpacing':'scs'}))
+            elif label == 'reports':
+                item = _radio_report_rule(row)
+            else:
+                item = {'id': row['measId'], 'object_id': row['measObjectId'], 'report_id': row['reportConfigId']}
+            out.setdefault(label, []).append(item)
+    return out
+
+
+def _radio_quantities(values, rat):
+    # TS 38.133 / 36.133: indices represent intervals. Do not treat a
+    # saturation bin or an event configuration threshold as a point sample.
+    if rat == 'NR':
+        bins = {'rsrp': (-156, 1, 127), 'rsrq': (-43, .5, 127), 'sinr': (-23, .5, 127)}
+    else:
+        bins = {'rsrp': (-140, 1, 97), 'rsrq': (-19.5, .5, 34), 'sinr': (-23, .5, 127)}
+    out = {}
+    for key, raw in values.items():
+        metric = {'rsrpResult':'rsrp', 'rsrqResult':'rsrq', 'rs-sinr-Result-r13':'sinr',
+                  'rsrpResult-r15':'rsrp', 'rsrqResult-r15':'rsrq', 'rs-sinr-Result-r15':'sinr'}.get(key, key)
+        if metric not in bins or type(raw) is not int:
+            continue
+        low, step, last = bins[metric]
+        if not 0 <= raw <= last:
+            continue
+        start = low + (raw - 1) * step
+        unit = ' dBm' if metric == 'rsrp' else ' dB'
+        bound = '<%g' % low if not raw else '>=%g' % start if raw == last else '[%g,%g)' % (start, start + step)
+        out[metric] = raw
+        out[metric + '_range'] = bound + unit
+    return out
+
+
+def _radio_measurements(results, rat):
+    cells = []
+    out = {'id': results.get('measId-v1250', results['measId']), 'cells': cells}
+
+    def append_cell(role, tech, ref, pci, quantity, beams=(), serving=None):
+        if len(cells) >= 12:
+            out['partial'] = True
+            return
+        x = {'role': role, 'rat': tech, 'ref': ref}
+        if type(pci) is int:
+            x['pci'] = pci
+        if serving is not None:
+            x['serv_cell_id'] = serving
+        x.update(_radio_quantities(quantity, tech))
+        if beams:
+            x['beams'] = []
+            for beam in beams[:4]:
+                b = _radio_fields(beam, {'ssb-Index':'index', 'csi-RS-Index':'index', 'ssb-Index-r15':'index'})
+                b.update(_radio_quantities(beam.get('ssb-Results') or beam.get('csi-RS-Results')
+                                            or beam.get('measResultSSB-Index-r15') or {}, tech))
+                x['beams'].append(b)
+            if len(beams) > 4:
+                x['omitted_beams'] = len(beams) - 4
+                out['partial'] = True
+        cells.append(x)
+
+    def nr(role, cell, serving=None):
+        detail = cell['measResult']
+        for ref in ('SSB', 'CSI-RS'):
+            q = detail.get('cellResults', {}).get('results' + ref + '-Cell')
+            beams = detail.get('rsIndexResults', {}).get('results' + ref + '-Indexes')
+            if q is not None or beams:
+                append_cell(role, 'NR', ref, cell.get('physCellId'), q or {}, beams, serving)
+
+    if rat == 'NR':
+        for row in results.get('measResultServingMOList', []):
+            nr('serving', row['measResultServingCell'], row.get('servCellId'))
+            if 'measResultBestNeighCell' in row:
+                nr('best', row['measResultBestNeighCell'], row.get('servCellId'))
+    elif 'measResultPCell' in results:
+        append_cell('serving', 'LTE', 'CRS', None, results['measResultPCell'])
+    kind, items = _radio_choice(results.get('measResultNeighCells'))
+    for cell in items or []:
+        if kind == 'measResultListNR':
+            nr('neighbor', cell)
+        elif kind == 'measResultListEUTRA':
+            append_cell('neighbor', 'LTE', 'CRS', cell.get('physCellId', cell.get('eutra-PhysCellId')), cell['measResult'])
+        elif kind == 'measResultNeighCellListNR-r15':
+            append_cell('neighbor', 'NR', 'SSB', cell.get('pci-r15'), cell.get('measResultCell-r15', {}),
+                        cell.get('measResultRS-IndexList-r15', []))
+    return out
+
+
+def _radio_cell_info(common, dedicated):
+    x = _radio_fields(common, {'physCellId':'pci'})
+    dl = common.get('downlinkConfigCommon', {}).get('frequencyInfoDL', {})
+    x.update(_radio_fields(dl, {'absoluteFrequencySSB':'arfcn', 'absoluteFrequencyPointA':'point_a'}))
+    x.update(_radio_fields(dedicated, {'firstActiveDownlinkBWP-Id':'dl_bwp', 'defaultDownlinkBWP-Id':'default_dl_bwp'}))
+    uplink = dedicated.get('uplinkConfig', {})
+    x.update(_radio_fields(uplink, {'firstActiveUplinkBWP-Id':'ul_bwp'}))
+    for config, key, label in ((dedicated, 'downlinkBWP', 'dl'), (uplink, 'uplinkBWP', 'ul')):
+        if config.get(key + '-ToAddModList'):
+            x[label + '_bwp_ids'] = [v['bwp-Id'] for v in config[key + '-ToAddModList']]
+        if config.get(key + '-ToReleaseList'):
+            x[label + '_bwp_release'] = list(config[key + '-ToReleaseList'])
+    return x
+
+
+def _radio_group(g):
+    sp = g.get('spCellConfig', {})
+    sync = sp.get('reconfigurationWithSync', {})
+    x = _radio_cell_info(sync.get('spCellConfigCommon', {}), sp.get('spCellConfigDedicated', {}))
+    x['group_id'] = g['cellGroupId']
+    if sync:
+        x['sync'] = True
+        x.update(_radio_fields(sync, {'t304':'t304'}))
+    for row in g.get('sCellToAddModList', []):
+        c = _radio_cell_info(row.get('sCellConfigCommon', {}), row.get('sCellConfigDedicated', {}))
+        c['index'] = row['sCellIndex']
+        x.setdefault('scells', []).append(c)
+    if g.get('sCellToReleaseList'):
+        x['release_scells'] = list(g['sCellToReleaseList'])
+    if g.get('rlc-BearerToReleaseList'):
+        x['release_lcid'] = list(g['rlc-BearerToReleaseList'])
+    for row in g.get('rlc-BearerToAddModList', []):
+        kind, ident = _radio_choice(row.get('servedRadioBearer'))
+        if kind == 'srb-Identity':
+            x.setdefault('release_lcid', []).append(row['logicalChannelIdentity'])
+        if kind == 'drb-Identity':
+            x.setdefault('logical_channels', []).append({'lcid': row['logicalChannelIdentity'], 'drb': ident})
+    return x
+
+
+def _radio_label(data):
+    parts = []
+    cfg = data.get('config') or {}
+    if cfg:
+        parts.append('测量配置：对象 %d / 规则 %d / 映射 %d' % tuple(len(cfg.get(k, ())) for k in ('objects', 'reports', 'links')))
+        removed = sum(len(cfg.get('remove_' + k, ())) for k in ('objects', 'reports', 'links'))
+        if removed:
+            parts.append('删除 %d' % removed)
+        labels = sorted({v['event'] for v in cfg.get('reports', ()) if v.get('event')})
+        parts.extend(labels)
+    if data.get('bearers'):
+        parts.append('DRB ' + ','.join(str(b['id']) for b in data['bearers']))
+        for b in data['bearers'][:2]:
+            if 'psi' in b:
+                parts.append('DRB %d → PDU %d' % (b['id'], b['psi']) +
+                             (' QFI ' + ','.join(map(str, b['qfi_add'][:6])) if b.get('qfi_add') else ''))
+    if data.get('release_drb'):
+        parts.append('释放 DRB ' + ','.join(map(str, data['release_drb'])))
+    for g in data.get('groups', ()):
+        if g.get('sync'):
+            parts.append('同步重配置')
+        if g.get('group_id') is not None:
+            parts.append('CellGroup %s' % g['group_id'])
+        for key, label in [('pci','PCI'), ('arfcn','ARFCN'), ('dl_bwp','DL BWP'), ('ul_bwp','UL BWP')]:
+            if key in g:
+                parts.append('%s %s' % (label, g[key]))
+        for key, label in [('dl_bwp_ids','DL BWP 配置'), ('ul_bwp_ids','UL BWP 配置')]:
+            if key in g:
+                parts.append(label + ' ' + ','.join(map(str, g[key])))
+        if g.get('scells'):
+            parts.append('SCell 配置 %d' % len(g['scells']))
+    if data.get('measurement'):
+        m = data['measurement']
+        parts.append('measId %d' % m['id'])
+        link = data.get('match', {})
+        if link:
+            parts.append('按配置关联 #%d' % link['link_seq'])
+            if link.get('event'):
+                parts.append(link['event'])
+            if 'ttt_ms' in link:
+                parts.append('TTT %d ms' % link['ttt_ms'])
+            if link.get('event') == 'periodical' and link.get('interval_ms'):
+                parts.append('周期 %d ms' % link['interval_ms'])
+            if 'arfcn' in link:
+                parts.append('ARFCN %d' % link['arfcn'])
+        for c in m['cells'][:2]:
+            parts.append('%s %s%s%s' % ({'serving':'服务', 'neighbor':'邻区', 'best':'最佳邻区'}[c['role']],
+                         c['ref'], ' PCI %s' % c['pci'] if 'pci' in c else '',
+                         ' RSRP ' + c['rsrp_range'] if 'rsrp_range' in c else ''))
+    if data.get('reset'):
+        parts.append('重置测量上下文')
+    return ' · '.join(parts)
+
+
+def radio_summary(value, rat, name):
+    """Extract whitelisted fields from decoded ASN.1 only. No byte searching.
+
+    pycrate resolves OCTET STRING (CONTAINING CellGroupConfig) into a named
+    choice. Unresolved blobs, NAS, security keys and subscriber IDs stay out.
+    """
+    if rat not in ('NR', 'LTE') or not name:
+        return {}
+    msg = name.lower().split(' / ')[0].split('-r')[0].replace('_', '')
+    if msg not in ('rrcreconfiguration','rrcconnectionreconfiguration','measurementreport',
+                   'rrcsetup','rrcconnectionsetup','cellgroupconfig','radiobearerconfig'):
+        return {}
+    try:
+        if not isinstance(value, dict):
+            return {}
+        node = value if isinstance(value.get('message'), dict) else json_value(value)
+        if 'message' in node:
+            node = node['message']
+        for _ in range(6):
+            if 'choice' in node:
+                node = node['value']
+            elif 'criticalExtensions' in node:
+                node = node['criticalExtensions']
+            else:
+                break
+        data = {}
+        for _ in range(24):
+            if not isinstance(node, dict):
+                break
+            if 'fullConfig' in node or 'fullConfig-r9' in node:
+                data['reset'] = True
+            if 'measConfig' in node:
+                cfg = _radio_config(node['measConfig'])
+                if cfg:
+                    data['config'] = cfg
+            if 'measResults' in node:
+                data['measurement'] = _radio_measurements(node['measResults'], rat)
+            bearer = node.get('radioBearerConfig') or node.get('radioResourceConfigDedicated') or node
+            for row in bearer.get('drb-ToAddModList', []):
+                b = _radio_fields(row, {'drb-Identity':'id','eps-BearerIdentity':'ebi','logicalChannelIdentity':'lcid'})
+                kind, cn = _radio_choice(row.get('cnAssociation'))
+                if kind == 'sdap-Config':
+                    b.update(_radio_fields(cn, {'pdu-Session':'psi','defaultDRB':'default'}))
+                    for k, label in (('mappedQoS-FlowsToAdd','qfi_add'),('mappedQoS-FlowsToRelease','qfi_release')):
+                        if k in cn:
+                            b[label] = list(cn[k])
+                elif kind == 'eps-BearerIdentity':
+                    b['ebi'] = cn
+                data.setdefault('bearers', []).append(b)
+            if 'drb-ToReleaseList' in bearer:
+                data['release_drb'] = list(bearer['drb-ToReleaseList'])
+            if 'cellGroupId' in node:
+                data.setdefault('groups', []).append(_radio_group(node))
+            for k in ('masterCellGroup','secondaryCellGroup'):
+                kind, group = _radio_choice(node.get(k))
+                if kind == 'CellGroupConfig' and isinstance(group, dict):
+                    data.setdefault('groups', []).append(_radio_group(group))
+            if 'mobilityControlInfo' in node:
+                mobility = node['mobilityControlInfo']
+                g = _radio_fields(mobility, {'targetPhysCellId':'pci', 't304':'t304'})
+                g.update(_radio_fields(mobility.get('carrierFreq', {}), {'dl-CarrierFreq':'arfcn'}))
+                data.setdefault('groups', []).append(dict(g, sync=True))
+            if 'sCellToAddModList-r10' in node:
+                scells = []
+                for cell in node['sCellToAddModList-r10']:
+                    c = _radio_fields(cell.get('cellIdentification-r10', {}), {'physCellId-r10':'pci', 'dl-CarrierFreq-r10':'arfcn'})
+                    c['index'] = cell['sCellIndex-r10']
+                    scells.append(c)
+                data.setdefault('groups', []).append({'scells':scells})
+            node = node.get('nonCriticalExtension')
+        if data:
+            data['summary'] = _radio_label(data)
+        return data
+    except (TypeError, AttributeError, KeyError, ValueError, RecursionError):
+        return {}
+
+
+def link_radio(records, metadata):
+    """Resolve observed configuration deltas in sequence order, window-local.
+    Only a complete ID -> object + rule is linked. This is not proof that the
+    network accepted the configuration or the UE met a threshold.
+    """
+    states, previous = {}, {}
+    for seq in sorted(records):
+        r, meta = records[seq], metadata.get(str(seq), {})
+        key = (r.get('capture_id'), r.get('rat'), (meta.get('radio_context') or {}).get('index'))
+        if not key[0] or key[1] not in ('NR','LTE') or r.get('layer') != 'RRC':
+            continue
+        name = str(meta.get('rrc_name') or meta.get('rrc_prefix_type') or r.get('name') or '').lower().split(' / ')[0]
+        info = meta.get('radio') or {}
+        if (r.get('truncated') or r.get('incomplete_segments') or r.get('diag_observed') or
+                r.get('opaque') or meta.get('decoded') is not True):
+            # A missing downlink DCCH PDU could have replaced the mapping.
+            if 'reconfig' in name or r.get('channel') == 'DL_DCCH':
+                states.pop(key, None)
+            continue
+        if (name in ('rrcrelease','rrcconnectionrelease','rrcsetup','rrcconnectionsetup',
+                     'rrcreestablishment','rrcconnectionreestablishment','rrcresume','rrcconnectionresume')
+                or info.get('reset')):
+            states.pop(key, None)
+        if not info:
+            continue
+        state = states.setdefault(key, {'objects':{}, 'reports':{}, 'links':{}})
+        cfg = info.get('config', {})
+        if cfg and r.get('direction') != 'uplink':
+            for field in ('objects','reports','links'):
+                for ident in cfg.get('remove_' + field, ()):
+                    state[field].pop(ident, None)
+                    # References to removed rules/objects must not resurrect
+                    # just because the network reuses the same numeric ID.
+                    if field != 'links':
+                        ref = 'object_id' if field == 'objects' else 'report_id'
+                        state['links'] = {k:v for k,v in state['links'].items() if v[0][ref] != ident}
+                for row in cfg.get(field, ()):
+                    state[field][row['id']] = row, seq
+        if 'measurement' not in info or r.get('direction') == 'downlink':
+            continue
+        radio = meta['radio'] = dict(info)
+        radio.pop('match', None)
+        link, ls = state['links'].get(radio['measurement']['id'], (None, None))
+        if link:
+            obj, osq = state['objects'].get(link['object_id'], (None, None))
+            rule, rs = state['reports'].get(link['report_id'], (None, None))
+            if obj and rule and obj.get('rat') and max(ls, osq, rs) < seq:
+                match = {k:v for k,v in rule.items() if k != 'id'}
+                match.update(object_id=link['object_id'], report_id=link['report_id'],
+                             link_seq=ls, object_seq=osq, report_seq=rs, rat=obj['rat'])
+                if 'arfcn' in obj:
+                    match['arfcn'] = obj['arfcn']
+                radio['match'] = match
+                if match.get('event') == 'periodical' and match.get('interval_ms'):
+                    clock_key = (key, link['object_id'], link['report_id'], ls, osq, rs)
+                    stamp = _host_us(r)
+                    before = previous.get(clock_key)
+                    if stamp is not None and before and stamp > before[0]:
+                        match.update(previous_seq=before[1], observed_gap_us=stamp-before[0],
+                                     interval_delta_us=stamp-before[0]-match['interval_ms']*1000)
+                    if stamp is not None:
+                        previous[clock_key] = (stamp, seq)
+        radio['summary'] = _radio_label(radio)
 
 
 def decode_rrc(record):
@@ -778,6 +1295,9 @@ def decode_rrc(record):
             if name:
                 result["name"] = name
                 result['rrc_name'] = name
+                radio = radio_summary(result['value'], rat, name)
+                if radio:
+                    result['radio'] = radio
             tx = _rrc_tx(value)
             if tx is not None:
                 result['rrc_tx'] = tx
@@ -1129,6 +1649,435 @@ def _observe_record_nas(capture_id, record):
             NAS_CRYPTO.observe_nas_bytes(capture_id, rat, embedded)
 
 
+# Passive observations from the current session owner only. A new WDS client
+# can report disconnected even when another client owns a working bearer.
+NETWORK_FILE = '/tmp/u60-signaling-network.json'
+STATUS_FILE = '/tmp/u60-signaling-status.json'
+STATE_FILE = '/tmp/u60-state.json'
+WDS_ENV = '/tmp/run/u60-5g.env'
+WDS_NOTE = '/tmp/run/u60-wds-indication.json'
+NETWORK_LIMIT = 128
+
+
+def _small_file(path, limit=65536):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > limit:
+            raise ValueError('invalid state file')
+        return f.read(limit + 1)
+
+
+def _small_json(path):
+    try:
+        obj = json.loads(_small_file(path))
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, OSError, RecursionError):
+        pass
+    return {}
+
+
+def _wds_ready(path):
+    try:
+        pairs = dict(row.split(b'=', 1) for row in _small_file(path, 8192).splitlines() if b'=' in row)
+    except FileNotFoundError:
+        return 'missing'
+    except (OSError, ValueError):
+        return 'unknown'
+    if pairs.get(b'READY') != b'1':
+        return 'unknown'
+    families = [i for i in ('4', '6') if re.fullmatch(rb'[1-9][0-9]{0,9}', pairs.get(b'PDH' + i.encode(), b''))]
+    return 'ready' + ''.join(families)
+
+
+def _network_sample(s, wds, now):
+    # u60-modemd's Serving System state is polled and debounced. WAN.up is
+    # interface readiness, not the modem's packet service status indication.
+    out = {'wds_session': wds}
+    if type(s.get('ts')) is not int or not 0 <= now - s['ts'] <= 15:
+        return out
+    modem, wan = s.get('modem'), s.get('wan')
+    if isinstance(modem, dict):
+        for k in ('registered', 'roaming'):
+            if type(modem.get(k)) is bool:
+                out[k] = modem[k]
+        if modem.get('registered') is True:
+            if modem.get('rat') in ('5G','4G','3G','2G','LTE','NR','5G NSA','5G SA'):
+                out['rat'] = modem['rat']
+            for k, maxval in (('pci', 1007), ('arfcn', 3279165)):
+                if type(modem.get(k)) is int and 0 <= modem[k] <= maxval and (k != 'arfcn' or modem[k]):
+                    out[k] = modem[k]
+    if isinstance(wan, dict) and type(wan.get('up')) is bool:
+        out['wan_up'] = wan['up']
+    return out
+
+
+def _parse_serving_system(text):
+    # qmicli builds use both 'PS:' and 'PS attach state:'. Never retain
+    # operator, area, phone number or any other serving-system fields.
+    def field(label, allowed):
+        m = re.search(r"(?im)^\s*" + label + r":\s*'([a-z0-9-]+)'", text)
+        return m[1].lower() if m and m[1].lower() in allowed else None
+    reg = field('Registration state', ('registered','not-registered','not-registered-searching',
+                                        'registration-denied','unknown'))
+    if not reg:
+        return {}
+    result = {'registration':reg}
+    for part in ('PS', 'CS'):
+        value = field(part + '(?: attach state)?', ('attached','detached','unknown'))
+        if value:
+            result[part.lower()+'_attach'] = value
+    radios = re.findall(r"(?im)^\s*\[\d+\]:\s*'(5gnr|nr5g|lte)'", text)
+    if radios:
+        result['rat'] = 'NR' if any(x.lower() != 'lte' for x in radios) else 'LTE'
+    return result
+
+
+def _nas_direct_sample():
+    try:
+        proc = subprocess.run(['/usr/bin/qmicli','-d','qrtr://3','--nas-get-serving-system'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=2, check=False, text=True, env=dict(os.environ, LC_ALL='C'))
+        return {} if proc.returncode else _parse_serving_system(proc.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return {}
+
+
+_WDS_REASONS = {1:'未指定', 2:'客户端结束'}
+_WDS_INTERNAL = {
+    201:'内部错误', 202:'会话已结束', 205:'正在关闭', 206:'网络侧发起终止',
+    208:'不允许 IPv4 会话', 209:'IPv4 会话受限', 210:'不允许 IPv6 会话', 211:'IPv6 会话受限',
+    212:'调制解调器重启', 215:'正在关闭物理链路', 219:'低功耗或关机', 220:'APN 已禁用',
+    227:'PDN 空闲计时器到期', 230:'APN 不匹配', 231:'IP 版本不匹配', 233:'配置文件无效',
+    237:'接口正在使用', 239:'漫游时禁止该 APN', 240:'APN 参数变化',
+}
+
+
+def _annotate_wds(event):
+    if event.get('source') != 'wds_indication':
+        return event
+    event = dict(event)
+    if event.get('reason') in _WDS_REASONS:
+        event['reason_text'] = _WDS_REASONS[event['reason']]
+    if event.get('verbose_type') == 2 and event.get('verbose_code') in _WDS_INTERNAL:
+        event['verbose_text'] = _WDS_INTERNAL[event['verbose_code']]
+    return event
+
+
+class NetworkTimeline:
+    """Single writer. All qmicli calls run off the IPC and acquisition lanes."""
+    def __init__(self):
+        self.cid = None
+        self.events = []
+        self.last = {}
+        self.last_nas = None
+        self.started = self.dropped = 0
+        self.recent = []
+
+    def update(self, cid, stamp, snapshot, note, nas=None, begin=None):
+        if self.cid != cid:
+            self.__init__()
+            self.cid, self.started = cid, begin if begin is not None else stamp
+        initial = not self.events
+        count = len(self.events)
+        changes = {k:v for k,v in snapshot.items() if self.last.get(k) != v}
+        self.last = dict(snapshot)
+        history = note.get('history')
+        for n in (history[-16:] if isinstance(history,list) and history else [note]):
+            if not isinstance(n,dict):
+                continue
+            t, family, status = n.get('mono_us'), n.get('family'), n.get('status')
+            if not (type(t) is int and self.started <= t <= stamp and family in (4,6) and
+                    status in ('connected','disconnected','suspended','authenticating','unknown')):
+                continue
+            identity = (t, family, status)
+            if identity in self.recent:
+                continue
+            self.recent = (self.recent + [identity])[-32:]
+            event = {'source':'wds_indication', 'at_us':t, 'family':family, 'status':status}
+            for k in ('reason','verbose_type','verbose_code'):
+                if type(n.get(k)) is int and n[k] != -1:
+                    event[k] = n[k]
+            self.events.append(_annotate_wds(event))
+        if changes:
+            self.events.append({'source':'state_sample','at_us':stamp,'baseline':initial,'changes':changes})
+        if nas and nas != self.last_nas:
+            self.events.append(dict(nas, source='nas_snapshot', at_us=stamp, begin_us=begin,
+                                    baseline=self.last_nas is None))
+            self.last_nas = dict(nas)
+        if len(self.events) == count:
+            return False
+        self.events.sort(key=lambda e:e['at_us'])
+        if len(self.events) > NETWORK_LIMIT:
+            self.dropped += len(self.events) - NETWORK_LIMIT
+            self.events = self.events[-NETWORK_LIMIT:]
+        return True
+
+    def poll(self):
+        status = _small_json(STATUS_FILE)
+        cid, pid = status.get('capture_id'), status.get('pid')
+        if not (status.get('running') and status.get('capture_ready') and isinstance(cid,str) and cid
+                and type(pid) is int and pid > 1 and os.path.isdir('/proc/%d' % pid)):
+            return False
+        begin = time.monotonic_ns() // 1000
+        nas = _nas_direct_sample()
+        now = _small_json(STATUS_FILE)
+        if not now.get('running') or now.get('capture_id') != cid or now.get('pid') != pid:
+            return False
+        state = _network_sample(_small_json(STATE_FILE), _wds_ready(WDS_ENV), int(time.time()))
+        note = _small_json(WDS_NOTE)
+        stamp = time.monotonic_ns() // 1000
+        if self.cid != cid:
+            saved = _small_json(NETWORK_FILE)
+            if saved.get('capture_id') == cid and isinstance(saved.get('events'), list):
+                self.__init__()
+                self.cid, self.started = cid, begin
+                self.events = saved['events'][-NETWORK_LIMIT:]
+                self.dropped = int(saved.get('dropped') or 0)
+        if self.update(cid, stamp, state, note, nas, begin):
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile('w',dir=os.path.dirname(NETWORK_FILE),delete=False) as stream:
+                    tmp = stream.name
+                    json.dump({'capture_id':cid,'events':self.events,'dropped':self.dropped},stream)
+                os.replace(tmp, NETWORK_FILE)
+            finally:
+                if tmp and os.path.exists(tmp):
+                    os.unlink(tmp)
+        return True
+
+    def observe(self, stop, active):
+        while not stop.is_set():
+            try:
+                running = self.poll()
+            except (OSError, ValueError, TypeError):
+                running = False
+            if running:
+                active.set()
+            else:
+                active.clear()
+            # Bound background work; no second WDS client or busy poll.
+            fast = running and (time.monotonic_ns()//1000 - self.started < 30000000 or
+                                not self.last_nas or self.last_nas['registration'] != 'registered' or
+                                self.last.get('wds_session') == 'missing')
+            stop.wait(0.45 if fast else 1.0)
+
+
+def _attach_network(path, records, metadata):
+    if not records:
+        return
+    # A decoded JSONL is self-contained. Do not silently strip sidecar data
+    # on re-export, or attach the live capture's events to another session.
+    if os.fspath(path) != os.fspath(CAPTURE_PATH):
+        for seq, record in records.items():
+            events = record.get('network_events')
+            if not isinstance(events, list):
+                continue
+            valid = [_annotate_wds(e) for e in events[-NETWORK_LIMIT:] if isinstance(e,dict)
+                     and type(e.get('at_us')) is int and 0 <= e['at_us'] < 2**63
+                     and e.get('source') in ('state_sample','nas_snapshot','wds_indication')
+                     and len(json.dumps(e)) <= 4096]
+            if valid:
+                metadata[str(seq)]['network_events'] = valid
+            if type(record.get('network_evicted')) is int:
+                metadata[str(seq)]['network_evicted'] = record['network_evicted']
+        return
+    sample = _small_json(NETWORK_FILE)
+    cid = sample.get('capture_id')
+    if not cid or not isinstance(sample.get('events'), list):
+        return
+    times = sorted((_host_us(r), seq) for seq,r in records.items()
+                   if r.get('capture_id') == cid and _host_us(r) is not None)
+    if not times:
+        return
+    # Anchor to the next row only for serialization. Preserve actual observation
+    # time; a state observation never proves the content of that row.
+    from bisect import bisect_left
+    for event in sample['events'][-NETWORK_LIMIT:]:
+        if not isinstance(event, dict) or type(event.get('at_us')) is not int:
+            continue
+        i = min(len(times)-1,bisect_left(times, (event['at_us'],)))
+        metadata[str(times[i][1])].setdefault('network_events', []).append(_annotate_wds(event))
+    if sample.get('dropped'):
+        metadata[str(times[0][1])]['network_evicted'] = sample['dropped']
+
+
+def _host_us(record, stem='recv_mono'):
+    us = record.get(stem + '_us')
+    if type(us) is int and us >= 0:
+        return us
+    ms = record.get(stem + '_ms')
+    return ms * 1000 if type(ms) is int and ms >= 0 else None
+
+
+def _nr_cell_context(r, cells):
+    """MU5250 B821 v26: context from the log header, not the active SIM.
+    The upper 24 bits in the observed 60-bit field carry PLMN BCD. Keep
+    the full field private; use a capture-local ordinal to distinguish reuse.
+    """
+    if (r.get('rat') != 'NR' or r.get('log_id') != 'B821' or r.get('version') != 26
+            or not r.get('capture_id') or r.get('opaque') or r.get('diag_observed')):
+        return None
+    try:
+        hdr = bytes.fromhex(r.get('raw_hex', '')[:94])
+        if len(hdr) != 47 or hdr[2:4] != b'\x21\xb8' or hdr[12:16] != b'\x1a\0\0\0':
+            return None
+        pci, packed, freq = struct.unpack_from('<HQI', hdr, 19)
+        if (pci > 1007 or not 0 < freq <= 3279165 or not 0 < packed < 1 << 60
+                or r.get('pci') != pci or r.get('arfcn') != freq):
+            return None
+        digits = '%06x' % (packed >> 36)
+        plmn = digits[1]+digits[0]+digits[3]+digits[5]+digits[4]+('' if digits[2]=='f' else digits[2])
+        if not plmn.isdigit() or plmn.startswith('000'):
+            return None
+        mapping = cells.setdefault(r['capture_id'], {})
+        index = mapping.setdefault((packed, pci, freq), len(mapping)+1)
+        return dict(index=index, plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
+    except (TypeError, ValueError):
+        return None
+
+
+class CaptureClocks:
+    """Validate the candidate 1.25 ms coarse QXDM tick, never assume a UTC epoch.
+
+    One independent domain per capture/RAT/source. Ignore unverified low bits.
+    A relative origin is the first arrival, not an absolute transmit timestamp.
+    """
+    def __init__(self):
+        self.domains = {}
+        self.cells = {}
+
+    def observe(self, r):
+        host = _host_us(r)
+        meta = {'host_precision': 'us' if type(r.get('recv_mono_us')) is int else 'ms',
+                'qxdm_valid': False, 'clock_status': 'unavailable'}
+        cell = _nr_cell_context(r, self.cells)
+        if cell:
+            meta['radio_context'] = cell
+        if host is None:
+            meta['host_precision'] = 'unknown'
+        raw = r.get('qxdm_ts')
+        if (host is None or r.get('opaque') or r.get('diag_observed') or r.get('qxdm_valid') is False
+                or not isinstance(raw, str) or not re.fullmatch('[0-9a-fA-F]{16}', raw)):
+            return meta
+        q = int(raw, 16)
+        ticks = q >> 16
+        if not ticks:
+            return meta
+        name = '%s:%s' % (r.get('rat', 'unknown'), r.get('source') or 'zlog')
+        key = (r.get('capture_id'), name)
+        state = self.domains.get(key)
+        back = bool(state and q < state['prev'])
+        # A small inversion may be a delayed event. Do not silently clamp or
+        # reorder it. A large discontinuity starts an independent epoch.
+        reset = state and (host < state['last'] or
+                           abs((ticks - (state['prev'] >> 16)) * 1250 - (host - state['last'])) > 2000000)
+        if not state or reset:
+            state = {'epoch': state['epoch'] + 1 if state else 0, 'anchor': ticks,
+                     'origin': host, 'count': 0, 'residuals': []}
+            self.domains[key] = state
+        state.update(last=host, prev=q, count=state['count'] + 1)
+        relative = (ticks - state['anchor']) * 1250
+        elapsed = host - state['origin']
+        residual = elapsed - relative
+        samples = state['residuals']
+        samples.append(residual)
+        if len(samples) > 32:
+            samples.pop(0)
+        meta.update(qxdm_valid=True, clock_domain=name, clock_epoch=state['epoch'],
+                    clock_status='pending', qxdm_backstep=back)
+        if reset:
+            meta['clock_status'] = 'discontinuity'
+        elif back:
+            meta['clock_status'] = 'backstep'
+        elif elapsed >= 5000000 and state['count'] >= 8:
+            # Bound both accumulated scale drift and local timing spread.
+            # Median offset is only a presentation estimate, never a link key.
+            ordered = sorted(samples)
+            median = ordered[len(ordered) // 2]
+            spread = ordered[-1] - ordered[0]
+            if abs(residual) <= 500000 + elapsed // 100 and spread <= 1000000:
+                meta.update(clock_status='estimated', modem_relative_us=relative,
+                            modem_est_mono_us=state['origin'] + relative + median,
+                            clock_spread_us=spread, clock_tick_us=1250)
+            else:
+                meta['clock_status'] = 'unstable'
+        return meta
+
+
+def _evidence(record, item, embedded=False):
+    if record.get('diag_observed') or record.get('opaque'):
+        return 'header_only'
+    if record.get('incomplete_segments'):
+        return 'incomplete'
+    if record.get('truncated'):
+        return 'prefix' if item.get('rrc_prefix_type') else 'truncated'
+    if item.get('nas_encrypted') and not item.get('nas_decrypted') and record.get('layer') != 'RRC':
+        return 'protected'
+    if item.get('decoded') is not True:
+        return 'undecoded' if item.get('decoded') is False else 'pending'
+    if item.get('nas_decrypted') and record.get('layer') != 'RRC':
+        return 'decrypted'
+    return 'embedded' if embedded else 'decoded'
+
+
+def _link_observations(records, metadata):
+    """An independent DIAG header can corroborate, never supply, an embedded PDU.
+
+    Compare NR standalone log size (12-byte log + 7-byte NAS header) only for
+    decoded plain NAS with a known direction. No global time, sequence or
+    body is manufactured for a header. Reject ambiguous and many-to-one links.
+    """
+    link_radio(records, metadata)
+    link_bearers(records, metadata)
+    heads, children = {}, []
+    for seq, r in records.items():
+        item = metadata.get(str(seq))
+        if item is None:
+            continue
+        item['evidence'] = _evidence(r, item)
+        if item.get('paired_plain_nas'):
+            item['hint_evidence'] = 'time_pair'
+        elif item.get('inferred_name'):
+            item['hint_evidence'] = 'inferred'
+        if item.get('diag_ambiguous') or r.get('diag_ambiguous'):
+            item['diag_ambiguous'] = True
+        cid = r.get('capture_id')
+        timestamp = _host_us(r)
+        direction = r.get('direction')
+        eligible = (cid and r.get('rat') == 'NR' and timestamp is not None and
+                    direction in ('uplink', 'downlink'))
+        if eligible and r.get('diag_observed') and r.get('dropped_in_zlog'):
+            key = (cid, direction, r.get('log_id'), r.get('diag_item_len'))
+            heads.setdefault(key, []).append((seq, timestamp))
+        for idx, child in enumerate(item.get('embedded_nas') or ()):
+            child['evidence'] = _evidence(child, child, True)
+            if (not eligible or r.get('layer') != 'RRC' or item['evidence'] != 'decoded' or
+                    child['evidence'] != 'embedded' or child.get('direct_seq') or
+                    child.get('security_header_type') not in (None, 0) or not child.get('name')):
+                continue
+            pair = {'5GMM': ('B80B', 'B80A'), '5GSM': ('B801', 'B800')}.get(child.get('protocol'))
+            size = child.get('nas_bytes')
+            if pair and type(size) is int and size >= 3:
+                key = (cid, direction, pair[direction == 'downlink'], size + 19)
+                children.append((seq, idx, timestamp, key))
+    used, candidates = {}, []
+    for parent, idx, stamp, key in children:
+        choices = [(seq, ts - stamp) for seq, ts in heads.get(key, ()) if abs(ts - stamp) <= 600000]
+        for seq, _ in choices:
+            used[seq] = used.get(seq, 0) + 1
+        if len(choices) == 1:
+            candidates.append((parent, idx, *choices[0]))
+    for parent, idx, seq, delta in candidates:
+        if used[seq] != 1:
+            continue
+        child = metadata[str(parent)]['embedded_nas'][idx]
+        child.update(observation_seq=seq, observation_delta_us=delta, observation_link='candidate')
+        metadata[str(seq)].update(candidate_parent_seq=parent, candidate_child_index=idx,
+                                  candidate_name=child['name'], observation_link='candidate')
+
+
 class CaptureIndex:
     """Index complete JSONL records from one capture, advancing in bounded batches."""
     def __init__(self):
@@ -1139,6 +2088,8 @@ class CaptureIndex:
         self.mtime = None
         self.crypto_fp = ''
         self.entries = {}
+        self.clocks = CaptureClocks()
+        self.signals = {}
         self.context = {}
         self.last_nas = None
         self.plain_nas = []
@@ -1147,7 +2098,7 @@ class CaptureIndex:
         self._pair_cache_sig = None
         self.pending = False
 
-    def refresh(self, handle):
+    def refresh(self, handle, max_bytes=None):
         info = os.fstat(handle.fileno())
         identity = (info.st_dev, info.st_ino)
         cur_fp = NAS_CRYPTO.active_key_fingerprint() if NAS_CRYPTO is not None else ''
@@ -1162,7 +2113,7 @@ class CaptureIndex:
             self.identity = identity
         self.crypto_fp = cur_fp
         self.prefix, self.mtime = prefix, info.st_mtime_ns
-        self.size = info.st_size
+        self.size = min(info.st_size, max_bytes) if max_bytes is not None else info.st_size
         handle.seek(self.offset)
         stop = min(self.size, self.offset + INDEX_BATCH)
         scanned = 0
@@ -1191,6 +2142,11 @@ class CaptureIndex:
             eligible = not record.get('diag_observed') and (
                 record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
             self.entries[seq] = (start, len(line), key, eligible)
+            # Store only scalar evidence, never full raw or decoded bodies.
+            meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed','channel','name',
+                    'diag_item_len','dropped_in_zlog','truncated','incomplete_segments','diag_ambiguous',
+                    'recv_mono_us','recv_mono_ms','source','opaque') if k in record}
+            self.signals[seq] = (meta, self.clocks.observe(record))
             identity = record.get('capture_id')
             if cur_fp:
                 _observe_record_nas(identity, record)
@@ -1233,6 +2189,7 @@ class CaptureIndex:
             if len(self.entries) > INDEX_LIMIT:
                 oldest = next(iter(self.entries))
                 self.entries.pop(oldest)
+                self.signals.pop(oldest, None)
                 self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
 
@@ -1424,7 +2381,7 @@ def _n1_key(raw, detail):
 def _flow_cache(record, detail):
     # Content-only fields: never store a capture ID, sequence or a pairing
     # in the shared decoder cache. Fingerprints stay inside the worker.
-    fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type',
+    fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'radio',
                                      'outer_name', 'inner_name') if detail.get(k) is not None}
     if record.get('layer') == 'RRC' and detail.get('embedded_nas'):
         fields['embedded_nas'] = detail['embedded_nas']
@@ -1469,6 +2426,10 @@ def decode_record_cached(record):
     direction = inferred_nas_direction(record)
     if direction:
         detail["direction"] = direction
+    if record.get('rat') == 'NR' and record.get('layer') != 'RRC':
+        qfis = extract_qfis(detail)
+        if qfis:
+            detail['qfis'] = qfis
     flow = _flow_cache(record, detail)
     encoded = json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     with CACHE_LOCK:
@@ -1479,7 +2440,7 @@ def decode_record_cached(record):
             DETAIL_CACHE[key] = encoded
             DETAIL_CACHE_BYTES += len(encoded)
         fields = {k: detail[k] for k in (
-            'psi', 'pti', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_decrypted',
+            'psi', 'pti', 'qfis', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_decrypted',
             'nas_security_types', 'security_header_type', 'security_header_label') if k in detail}
         fields['_flow'] = flow
         NAME_CACHE[key] = (detail.get('name'), detail.get('direction'), fields)
@@ -1539,7 +2500,7 @@ class DecodeLane:
         self.thread.join()
 
 
-def _link_embedded(row_contexts, snapshot, metadata):
+def _link_embedded(row_contexts, snapshot, metadata, records=None):
     """Only collapse unique, byte-identical copies within the visible window.
 
     This is independent of the encrypted/plain timing heuristic. Keep both
@@ -1552,6 +2513,10 @@ def _link_embedded(row_contexts, snapshot, metadata):
         cid, stamp, _, direction, layer, rat = context
         if not cid:
             continue
+        r = (records or {}).get(seq, {})
+        if r.get('truncated') or r.get('incomplete_segments') or r.get('opaque'):
+            continue
+        stamp = _host_us(r) if type(r.get('recv_mono_us')) is int else stamp * 1000
         direction = snapshot.get(key, (None, None))[1] or direction
         if direction not in ('uplink', 'downlink'):
             continue
@@ -1579,25 +2544,36 @@ def _link_embedded(row_contexts, snapshot, metadata):
         for parent, idx, stamp, key, target in children:
             if target != field or 'parent_seq' in metadata[str(parent)]:
                 continue
-            matches = [seq for seq, ts in direct.get(key, ()) if abs(ts - stamp) <= 120]
-            for seq in matches:
+            # Preserve the 120 ms window. Extend to 300 ms only for NR RRC
+            # copies with precise receive times and no competing copy either way.
+            matches = []
+            for seq, ts in direct.get(key, ()):
+                delta = ts - stamp
+                extended = (field == 'direct_seq' and key[1] == 'NR' and records and
+                            all(type(records.get(i, {}).get('recv_mono_us')) is int for i in (seq,parent)))
+                if abs(delta) <= (300000 if extended else 120000):
+                    matches.append((seq, delta))
+            for seq, _ in matches:
                 uses[seq] = uses.get(seq, 0) + 1
             if len(matches) == 1:
-                candidates.append((parent, idx, matches[0]))
-        for parent, idx, seq in candidates:
+                candidates.append((parent, idx, *matches[0]))
+        for parent, idx, seq, delta in candidates:
             if uses[seq] != 1 or 'parent_seq' in metadata[str(seq)]:
                 continue
             owner = metadata[str(parent)]
             if idx is not None:
                 owner = owner['embedded_nas'][idx]
             owner[field] = seq
-            metadata[str(seq)]['parent_seq'] = parent
+            tag = 'extended' if abs(delta) > 120000 else 'strict'
+            metadata[str(seq)].update(parent_seq=parent, copy_window=tag, copy_delta_us=delta)
+            if tag == 'extended':
+                owner.update(copy_window=tag, copy_delta_us=delta)
 
 
-def decode_names(path, limit, lane=None):
+def decode_names(path, limit, lane=None, *, cached_only=False):
     names, directions, metadata = {}, {}, {}
     misses = []
-    row_contexts = []
+    row_contexts, signals = [], {}
     with INDEX_LOCK:
         try:
             with open(path, 'rb') as handle:
@@ -1605,7 +2581,9 @@ def decode_names(path, limit, lane=None):
                 rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
                 for seq, (_, _, key, eligible) in rows:
                     row_contexts.append((seq, key, CAPTURE_INDEX.context.get(seq)))
-                    if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
+                    if seq in CAPTURE_INDEX.signals:
+                        signals[seq] = CAPTURE_INDEX.signals[seq]
+                    if not cached_only and eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
                         record = CAPTURE_INDEX.read(handle, seq)
                         if record is not None:
                             misses.append((key, record))
@@ -1660,7 +2638,15 @@ def decode_names(path, limit, lane=None):
                     item.update({k: v for k, v in hint.items() if k != 'security_type'})
                 item.pop('nas_security_types', None)
                 metadata[str(seq)] = item
-    _link_embedded(row_contexts, name_snap, metadata)
+    scoped = {}
+    for seq, (record, clock) in signals.items():
+        if record.get('capture_id'):
+            item = metadata.setdefault(str(seq), {})
+            item.update(clock, capture_id=record['capture_id'])
+            scoped[seq] = record
+    _link_embedded(row_contexts, name_snap, metadata, scoped)
+    _link_observations(scoped, metadata)
+    _attach_network(path, scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
             'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
@@ -1748,6 +2734,26 @@ def with_nas_hint(record, detail, path=None):
     return detail
 
 
+def _detail_evidence(record, detail):
+    # Cache entries are shared across captures: only attach window-dependent
+    # fields to a copy. Do not trigger background decoding from a detail call.
+    out = dict(detail, evidence=_evidence(record, detail))
+    seq = record.get('seq')
+    if record.get('capture_id') and type(seq) is int:
+        with INDEX_LOCK:
+            entry = CAPTURE_INDEX.signals.get(seq)
+            if entry and entry[0].get('capture_id') == record['capture_id']:
+                out.update(entry[1])
+        if record.get('diag_observed') or detail.get('embedded_nas') or detail.get('radio') or record.get('layer') == 'NAS':
+            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
+            if meta.get('capture_id') == record['capture_id']:
+                for k in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
+                          'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
+                    if k in meta:
+                        out[k] = meta[k]
+    return out
+
+
 def worker_response(command, lane):
     if command == 'PING':
         with STATE_LOCK:
@@ -1764,7 +2770,7 @@ def worker_response(command, lane):
         return {'ok': False, 'error': 'index_pending' if pending else 'record_not_found',
                 'seq': sequence}
     if record.get('diag_observed') is True:
-        return {'ok': True, 'record': record, 'detail': diag_metadata_detail(record)}
+        return {'ok': True, 'record': record, 'detail': _detail_evidence(record, diag_metadata_detail(record))}
     detail = cached_detail(detail_cache_key(record))
     cache_hit = detail is not None
     if not cache_hit:
@@ -1778,7 +2784,7 @@ def worker_response(command, lane):
             detail, cache_hit = outcome[0]
         finally:
             lane.detail_slots.release()
-    detail = with_nas_hint(record, detail)
+    detail = _detail_evidence(record, with_nas_hint(record, detail))
     if detail.get("name"):
         record["name"] = detail["name"]
     if detail.get("direction"):
@@ -1830,6 +2836,23 @@ def client_main():
         return 1
 
 
+def _response_frame(response):
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+    wire = encode(response)
+    if len(wire) > MAX_RESPONSE and 'metadata' in response:
+        # Long windows may carry thousands of per-beam arrays. Compact the
+        # list only; retain full evidence in the detail API and JSONL.
+        for item in response['metadata'].values():
+            radio = item.get('radio')
+            if radio:
+                item['radio'] = {'summary':radio['summary'], 'compact':True}
+        wire = encode(response)
+    if len(wire) > MAX_RESPONSE:
+        return b'{"ok":false,"error":"response_too_large"}\n'
+    return wire
+
+
 def serve_client(conn, lane, slots):
     try:
         with conn:
@@ -1840,9 +2863,7 @@ def serve_client(conn, lane, slots):
                 response = {'ok': False, 'error': '%s: %s' % (type(exc).__name__, exc)}
             with STATE_LOCK:
                 update_worker_state(requests=WORKER_STATE['requests'] + 1, last_request_ts=int(time.time()))
-            wire = json.dumps(response, ensure_ascii=False).encode('utf-8') + b'\n'
-            if len(wire) > MAX_RESPONSE:
-                wire = b'{"ok":false,"error":"response_too_large"}\n'
+            wire = _response_frame(response)
             conn.settimeout(2)
             conn.sendall(wire)
     except OSError:
@@ -1861,7 +2882,12 @@ def serve_connections(server):
             lane.submit(1, decoder_module, prewarm, PREWARM_MODULES[prewarm])
         server.settimeout(1.0)
         last_active = time.monotonic()
+        stop, active = threading.Event(), threading.Event()
+        observer = threading.Thread(target=NetworkTimeline().observe, args=(stop, active), daemon=True)
+        observer.start()
         while time.monotonic() - last_active < WORKER_IDLE_SEC:
+            if active.is_set():
+                last_active = time.monotonic()
             try:
                 conn, _ = server.accept()
             except socket.timeout:
@@ -1880,6 +2906,9 @@ def serve_connections(server):
             clients.append(client)
             client.start()
     finally:
+        if 'observer' in locals() and observer.is_alive():
+            stop.set()
+            observer.join(timeout=3)
         for client in clients:
             client.join()
         lane.close()
@@ -1982,36 +3011,70 @@ def _pcap_dissector_name(record):
 
 
 def _load_records_and_details(path, decode_details=True):
-    records = []
-    if not os.path.exists(path):
-        return records
-    with INDEX_LOCK:
-        with open(path, 'rb') as handle:
-            CAPTURE_INDEX.refresh(handle)
-    with open(path, 'r', encoding='utf-8', errors='replace') as handle:
-        for line in handle:
-            if not line.endswith('\n'):
-                continue
-            stripped = line.strip()
-            if not stripped:
-                continue
+    # Bound reads to the initial file length. The worker's sliding index can
+    # evict earlier sequences, so never treat it as the export manifest.
+    try:
+        handle = open(path, 'rb')
+    except FileNotFoundError:
+        return []
+    records, groups = [], {}
+    clocks = CaptureClocks()
+    with handle:
+        size = os.fstat(handle.fileno()).st_size
+        with INDEX_LOCK:
+            CAPTURE_INDEX.refresh(handle, size)
+            while CAPTURE_INDEX.pending and CAPTURE_INDEX.offset < size:
+                before = CAPTURE_INDEX.offset
+                CAPTURE_INDEX.refresh(handle, size)
+                if CAPTURE_INDEX.offset <= before:
+                    break
+        handle.seek(0)
+        while handle.tell() < size:
+            line = handle.readline(size - handle.tell())
+            if not line or not line.endswith(b'\n'):
+                break
             try:
-                record = json.loads(stripped)
-            except Exception:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 records.append(record)
     if not decode_details:
         return [(r, None) for r in records]
-    pass1 = []
+    pairs = []
     for record in records:
-        if record.get('diag_observed') is True:
-            detail = diag_metadata_detail(record)
-        else:
-            detail, _ = decode_record_cached(record)
-        pass1.append((record, detail))
-    return [(record, detail if record.get('diag_observed') is True else with_nas_hint(record, detail, path=path))
-            for record, detail in pass1]
+        seq = record.get('seq')
+        cid = record.get('capture_id')
+        key = detail_cache_key(record)
+        item = clocks.observe(record)
+        pairs.append((record, item))
+        contexts, snapshot, metadata, by_seq = groups.setdefault(cid, ([], {}, {}, {}))
+        detail, _ = decode_record_cached(record)
+        # Avoid retaining ASN.1 trees and text for the entire capture.
+        item.update({k: v for k, v in detail.items() if k not in ('value','text','message','errors')})
+        item['evidence'] = _evidence(record, item)
+        if 'embedded_nas' in item:
+            item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+        if type(seq) is not int or seq <= 0:
+            continue
+        by_seq[seq] = record
+        metadata[str(seq)] = item
+        received = record.get('recv_mono_ms')
+        if cid and type(received) is int:
+            contexts.append((seq, key, (cid, received, None, record.get('direction'),
+                                        record.get('layer'), record.get('rat'))))
+        if not record.get('diag_observed'):
+            snapshot[key] = (detail.get('name'), detail.get('direction'),
+                             {'_flow': _flow_cache(record, detail)})
+    for contexts, snapshot, metadata, by_seq in groups.values():
+        for seq, r in by_seq.items():
+            item = metadata[str(seq)]
+            if len(groups) == 1 and r.get('layer') == 'RRC' and item.get('nas_encrypted'):
+                item.update(with_nas_hint(r, item, path=path))
+        _link_embedded(contexts, snapshot, metadata, by_seq)
+        _link_observations(by_seq, metadata)
+        _attach_network(path, by_seq, metadata)
+    return pairs
 
 
 def export_decoded_jsonl(path, out_stream):
@@ -2019,7 +3082,12 @@ def export_decoded_jsonl(path, out_stream):
     written = 0
     for record, detail in pairs:
         out = dict(record)
-        for stale in ('inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas'):
+        out['schema_version'] = 3
+        out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
+        for stale in ('radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+                      'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
+                      'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
+                      'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
             out.pop(stale, None)
         raw_name = record.get('name')
         if detail.get('name'):
@@ -2035,6 +3103,10 @@ def export_decoded_jsonl(path, out_stream):
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
+            'radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
+            'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
+            'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
+            'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
         ):
             if field in detail and detail[field] is not None:
                 out[field] = detail[field]
@@ -2111,11 +3183,7 @@ def export_pcap(path, out_bin_stream):
             frame = _build_exported_pdu_frame(record)
             if not frame:
                 continue
-            ts_ms = int(record.get('ts_ms') or 0)
-            if ts_ms < 0:
-                ts_ms = 0
-            ts_sec = ts_ms // 1000
-            ts_usec = (ts_ms % 1000) * 1000
+            ts_sec, ts_usec = divmod(_host_us(record, 'ts') or 0, 1000000)
             out_bin_stream.write(struct.pack('<IIII', ts_sec, ts_usec, len(frame), len(frame)))
             out_bin_stream.write(frame)
             written += 1
@@ -2153,6 +3221,29 @@ def _format_pcapng_comment(record, detail):
     name = det.get('name') or record.get('name')
     if name:
         parts.append(str(name))
+    if det.get('radio', {}).get('summary'):
+        parts.append(det['radio']['summary'])
+    context = det.get('radio_context')
+    if context:
+        parts.append('B821 context C%d / PLMN %s' % (context['index'], context['plmn']))
+    if det.get('bearer_chain'):
+        parts.append('bearer_chain=' + json.dumps(det['bearer_chain'], separators=(',', ':')))
+    for field in ('qfis','copy_window','copy_delta_us'):
+        if field in det:
+            parts.append('%s=%s' % (field, det[field]))
+    parts.append('source=' + str(record.get('source') or 'zlog'))
+    parts.append('time=' + ('host-us' if type(record.get('ts_us')) is int else 'host-ms'))
+    for field in ('evidence', 'hint_evidence', 'rrc_tx', 'parent_seq', 'inner_seq', 'inference_seq',
+                  'outer_name', 'inner_name', 'psi', 'pti', 'clock_status', 'clock_epoch', 'modem_relative_us'):
+        if det.get(field) is not None:
+            parts.append('%s=%s' % (field, det[field]))
+    for child in det.get('embedded_nas') or ():
+        parts.append('embedded=' + str(child.get('name') or 'NAS'))
+        for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence', 'qfis', 'copy_window', 'copy_delta_us'):
+            if child.get(field) is not None:
+                parts.append('child.%s=%s' % (field, child[field]))
+    if record.get('diag_ambiguous'):
+        parts.append('ambiguous DIAG match')
     if det.get('security_header_label'):
         parts.append(str(det['security_header_label']))
     if det.get('inferred_name'):
@@ -2163,7 +3254,7 @@ def _format_pcapng_comment(record, detail):
     if record.get('incomplete_segments'):
         parts.append('缺片 mask=0x%x' % int(record.get('missing_mask') or 0))
     if record.get('dropped_in_zlog'):
-        parts.append('ZLOG覆写漏采 diag_seq=%s' % record.get('diag_seq'))
+        parts.append('仅日志头，未匹配 diag_seq=%s' % record.get('diag_seq'))
     if record.get('truncated') and record.get('declared_payload_len'):
         plen = len(record.get('payload_hex') or '') // 2
         parts.append('截断 %d/%s B' % (plen, record['declared_payload_len']))
@@ -2174,13 +3265,13 @@ def _format_pcapng_comment(record, detail):
             cap_bits.append('NR频段:' + ','.join('n%d' % b for b in det['ue_nr_bands']))
         if cap_bits:
             parts.append(' '.join(cap_bits))
-    return ' | '.join(parts)
+    return ' | '.join(parts)[:15000]
 
 
-def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment):
+def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment, interface=0):
     pkt_pad = b'\x00' * ((-len(frame)) % 4)
     opts = (_pcapng_opt(1, comment.encode('utf-8')) + struct.pack('<HH', 0, 0)) if comment else b''
-    epb_body = struct.pack('<IIIII', 0, ts_high, ts_low, len(frame), orig_len) + frame + pkt_pad + opts
+    epb_body = struct.pack('<IIIII', interface, ts_high, ts_low, len(frame), orig_len) + frame + pkt_pad + opts
     out_bin_stream.write(_pcapng_block(0x00000006, epb_body))
 
 
@@ -2205,7 +3296,41 @@ def export_pcapng(path, out_bin_stream):
     except Exception:
         pairs = _load_records_and_details(path, decode_details=False)
     written = 0
+    # Separate JSON Exported PDU interface, never fabricate a zero-byte OTA
+    # packet or assign a monotonic clock value directly as a Unix timestamp.
+    events = []
+    for r, d in pairs:
+        for e in (d or {}).get('network_events', ()):
+            mono, wall = _host_us(r), _host_us(r, 'ts')
+            if mono is None or wall is None or type(e.get('at_us')) is not int:
+                continue
+            ts = wall + e['at_us'] - mono
+            if 0 <= ts < 2**64:
+                events.append((e['at_us'],ts,r.get('seq'),e))
+    # The stack below pops from the end. Sort ascending first, then reverse
+    # the entire stack so ties retain the JSONL/worker order (e.g. baseline
+    # and the first independent NAS snapshot share the same microsecond).
+    events.sort(key=lambda v:v[0])
+    events.reverse()
+    if events:
+        opts = (_pcapng_opt(2, b'u60-network-state') + _pcapng_opt(9, b'\x06') +
+                _pcapng_opt(3, b'Host status observations only, NOT OTA; wall time estimated via anchor') + b'\x00'*4)
+        out_bin_stream.write(_pcapng_block(1, struct.pack('<HHI',252,0,65535) + opts))
+
+    def flush_events(through=None):
+        nonlocal written
+        while events and (through is None or events[-1][0] <= through):
+            _, ts, anchor, event = events.pop()
+            payload = json.dumps(event, ensure_ascii=False, separators=(',',':')).encode('utf8')
+            frame = _build_exported_pdu_tlvs('json', None) + payload
+            comment = 'status-observation=' + payload.decode('utf8') + ' | not OTA | anchor=#%s' % anchor
+            _write_pcapng_epb(out_bin_stream, ts >> 32, ts & 0xffffffff, frame, len(frame), comment, 1)
+            written += 1
     for record, detail in pairs:
+        if _host_us(record) is not None:
+            flush_events(_host_us(record))
+        if detail and detail.get('direction'):
+            record = dict(record, direction=detail['direction'])
         parts = _build_exported_pdu_parts(record)
         if not parts:
             continue
@@ -2215,10 +3340,7 @@ def export_pcapng(path, out_bin_stream):
         decl_payload_len = record.get('declared_payload_len')
         if record.get('truncated') and isinstance(decl_payload_len, int) and decl_payload_len > len(payload):
             orig_len = len(tlvs) + decl_payload_len
-        ts_ms = int(record.get('ts_ms') or 0)
-        if ts_ms < 0:
-            ts_ms = 0
-        ts_us = ts_ms * 1000
+        ts_us = _host_us(record, 'ts') or 0
         ts_high = (ts_us >> 32) & 0xFFFFFFFF
         ts_low = ts_us & 0xFFFFFFFF
         comment = _format_pcapng_comment(record, detail)
@@ -2246,6 +3368,7 @@ def export_pcapng(path, out_bin_stream):
                 cap_parts.append('截断 %d/%d B' % (len(inner_bytes), max(len(inner_bytes), decl_cap_len)))
                 _write_pcapng_epb(out_bin_stream, ts_high, ts_low, cap_frame, cap_orig_len, ' | '.join(cap_parts))
                 written += 1
+    flush_events()
     out_bin_stream.flush()
     return written
 

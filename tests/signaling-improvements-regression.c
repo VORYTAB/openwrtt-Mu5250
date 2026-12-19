@@ -326,7 +326,7 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
     zlen = 49; /* pad exact zlen = 49 */
     zbuf[0] = (uint8_t)zlen; zbuf[1] = 0;
     uint64_t now = monotonic_ms();
-    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB821, 0, 1, now, 1000, zbuf, zlen));
+    assert(sig_ring_push_us(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB821, 0, 1, now * 1000 + 347, 1000891, zbuf, zlen));
     usleep(30000);
     /* Push matching 0x9e (same B821, len 49, diag_seq=101) and dropped 0x9e (B80A, len 30, diag_seq=102) */
     pthread_mutex_lock(&ctx->lock);
@@ -433,18 +433,18 @@ static void test_consumer_extra(void) {
     sig_diag_aux_cb(pkt, sizeof(pkt), aux);
     sig_diag_aux_cb(pkt, sizeof(pkt), aux);
     assert(ring.slots[0].kind == SIG_SLOT_AUX_RECORD);
-    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 1, 1, 1, pkt + 4, 19));
+    assert(sig_ring_push_us(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 1, 1, 1, pkt + 4, 19));
     pkt[8] = 2;
-    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 2, 2, 2, pkt + 4, 19));
+    assert(sig_ring_push_us(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 2, 2, 2, pkt + 4, 19));
     sig_diag_aux_cb(pkt, sizeof(pkt), aux);
     pkt[22] = 1; /* Same timestamp and length, different bytes. */
     sig_diag_aux_cb(pkt, sizeof(pkt), aux);
-    assert(sig_ring_push(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, 2, 3, 3, pkt + 4, 19));
+    assert(sig_ring_push_us(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, 2, 3, 3, pkt + 4, 19));
     /* Record limit leaves heap payloads both inside the batch and on the ring.
      * LeakSanitizer checks ownership of both groups after destruction. */
     uint8_t large[SIG_ZLOG_MAX + 1] = {0};
     for (unsigned i = 0; i < 65; i++)
-        assert(sig_ring_push(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, i, 4, 4, large, sizeof(large)));
+        assert(sig_ring_push_us(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, i, 4, 4, large, sizeof(large)));
     ring.producer_done = true;
     pthread_attr_t attr;
     pthread_t tid;
@@ -758,9 +758,9 @@ static void test_ordered_match(void) {
     };
     /* A greedy 200 ms preference consumes the later record first and
      * strands the second observation. The unrelated NAS ID is independent. */
-    a->queued[0] = (SigDiagObservation){0xB821, 40, UINT32_MAX, t + 300, 1};
-    a->queued[1] = (SigDiagObservation){0xB821, 40, 0, t + 650, 1};
-    a->queued[2] = (SigDiagObservation){0xB80A, 40, 1, t + 200, 1};
+    a->queued[0] = (SigDiagObservation){0xB821, 40, UINT32_MAX, t + 300, 1000, 0};
+    a->queued[1] = (SigDiagObservation){0xB821, 40, 0, t + 650, 1000, 0};
+    a->queued[2] = (SigDiagObservation){0xB80A, 40, 1, t + 200, 1000, 0};
     a->count = 3;
     sig_align_batch(m, &c, NULL, 0);
     sig_expire_pending(m, &c, false, &reason);
@@ -776,16 +776,16 @@ static void test_ordered_match(void) {
     z[2].len = 41;
     sig_align_batch(m, &c, z, 3);
     a->head = 0; a->count = 1;
-    a->queued[0] = (SigDiagObservation){0xB821, 41, 2, t + 300, 1};
+    a->queued[0] = (SigDiagObservation){0xB821, 41, 2, t + 300, 1000, 0};
     sig_align_batch(m, &c, NULL, 0);
     sig_expire_pending(m, &c, false, &reason);
     a->head = 0; a->count = 1;
-    a->queued[0] = (SigDiagObservation){0xB821, 40, 3, t + 320, 1};
+    a->queued[0] = (SigDiagObservation){0xB821, 40, 3, t + 320, 1000, 0};
     sig_align_batch(m, &c, NULL, 0);
     sig_expire_pending(m, &c, true, &reason);
     assert(cap.zlog_matched == 4 && cap.zlog_missed == 1 && cap.count == 1);
     SigZlogRecent raw = {.log_id=0xB821, .rlen=1016, .decl_len=4252, .mono_ms=t};
-    SigDiagObservation obs = {0xB821, 4252, 4, t - 100, 1};
+    SigDiagObservation obs = {0xB821, 4252, 4, t - 100, 1000, 0};
     assert(sig_pair_cost(&obs, &raw) == 0);
     obs.mono_ms--; assert(sig_pair_cost(&obs, &raw) < 0);
     obs.mono_ms = t+600; obs.item_len = 1016; assert(sig_pair_cost(&obs, &raw) == 1);
@@ -795,7 +795,7 @@ static void test_ordered_match(void) {
     memset(m, 0, sizeof(*m));
     m->np = SIG_DIAG_PEND_CAP; m->nz = SIG_ZLOG_RECENT_CAP;
     assert(sig_metric_ids[0] == 0xB821);
-    for (size_t i = 0; i < m->np; i++) m->pending[i] = (SigDiagObservation){0xB821, 40, i, t+200, 1};
+    for (size_t i = 0; i < m->np; i++) m->pending[i] = (SigDiagObservation){0xB821, 40, i, t+200, 1000, 0};
     for (size_t j = 0; j < m->nz; j++) m->recent[j] = (SigZlogRecent){0xB821, 40, 40, t, NULL};
     sig_align_id(m, &cap, 0);
     assert(cap.zlog_matched == 4 + SIG_ZLOG_RECENT_CAP);
@@ -826,8 +826,29 @@ static void test_slow_chain(void) {
     free(tr);
 }
 
+static void test_native_p3(void) {
+    SigCapture cap = {0};
+    sig_check_scheduler(&cap, false);
+    assert(atomic_load(&cap.sched_published) && cap.get_rc == 0 && cap.set_rc == -1);
+    SigRawSlot s = {.kind = SIG_SLOT_ZLOG_RECORD, .recv_mono_us = 1234567, .qxdm_ts = 100, .log_id = 0xB821};
+    sig_note_clock(&cap, &s, "UL_DCCH");
+    s.recv_mono_us += 198000; s.qxdm_ts--;
+    sig_note_clock(&cap, &s, "DL_DCCH");
+    s.recv_mono_us += 202000; s.qxdm_ts++;
+    sig_note_clock(&cap, &s, "PCCH");
+    s.recv_mono_us += 202001;
+    sig_note_clock(&cap, &s, "UL_DCCH");
+    assert(cap.b821_pairs == 3 && cap.b821_200 == 2);
+    assert(cap.nonpcch_pairs == 1 && cap.nonpcch_200 == 1);
+    assert(cap.b821_back == 1 && cap.zlog_back == 1);
+    s.kind = SIG_SLOT_DCI_RECORD; s.qxdm_ts--;
+    sig_note_clock(&cap, &s, "UL_DCCH");
+    assert(cap.b821_pairs == 3 && cap.b821_back == 1);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    test_native_p3();
     test_slow_chain();
     test_poll_plan();
     test_ordered_match();

@@ -9,6 +9,8 @@ import * as uci from 'uci';
 const STATE_JSON  = '/tmp/u60-state.json';
 const LOCK_STATE  = '/data/openwrt-custom/state/modem-lock.json';
 const ORIG_IMEI   = '/data/openwrt-custom/state/original-imei.txt';
+const ORIG_IMEI2  = '/data/openwrt-custom/state/original-imei2.txt';
+const IMEI2_CACHE = '/data/openwrt-custom/state/imei2.txt';
 const AMBR_CACHE  = '/data/openwrt-custom/state/ambr-cache.json';
 const TRAF_CFG    = '/data/openwrt-custom/state/traffic-cfg.json';
 const TRAF_LEDGER = '/data/openwrt-custom/state/traffic-ledger.json';
@@ -320,7 +322,7 @@ let cached_modem = {
 };
 let cached_slow = {
 	qci: 0, qci2: 0, ambr_dl_mbps: 0, ambr_ul_mbps: 0, dnn: '', ambr_source: '',
-	imei: '', original_imei: '', iccid: '', imsi: '', sim_state: 'ready',
+	imei: '', imei2: '', original_imei: '', original_imei2: '', iccid: '', imsi: '', sim_state: 'ready',
 	spn: '', spn_b2: 0, nitz_long: '', nitz_short: '', pnn_long: '', zh_long: '', eons_long: '', op_source: '',
 	mode_pref: 'auto', net_sel_mode: 'auto', lte_bands: '', nr_sa_bands: '', nr_nsa_bands: '',
 	hst_mode: false, hst_lte: 0, hst_5g: 0,
@@ -332,6 +334,7 @@ let g_scc_sig_cache = {};
 let g_unreg_strikes = 0;
 let g_ca_fail_strikes = 0;
 let g_last_op_plmn_key = '';
+let g_imei2_next_try_s = 0;
 
 function round1(v) {
 	return int(v * 10.0 + (v >= 0 ? 0.5 : -0.5)) / 10.0;
@@ -1551,6 +1554,24 @@ function poll_modem_slow() {
 		}
 	}
 	cached_slow.original_imei = read_first(ORIG_IMEI, cached_slow.imei);
+
+	// 1b. IMEI2：优先通过 DMS subscription 2 读取真实生效值（失败回退本地缓存，每 10 分钟按单调时钟重试）
+	let mono_now_s = now_monotonic_s();
+	if (!cached_slow.imei2 && (g_imei2_next_try_s == 0 || mono_now_s >= g_imei2_next_try_s || mono_now_s < g_imei2_next_try_s - 600)) {
+		let id2j = safe_json(sh(`${QMI_DIAG} get-imei2`), {});
+		if (id2j && id2j.ok && id2j.imei2) {
+			cached_slow.imei2 = id2j.imei2;
+			if (!fs.access(ORIG_IMEI2) && (id2j.source == 'dms_sub2' || id2j.source == 'nv')) {
+				fs.mkdir('/data/openwrt-custom/state');
+				fs.writefile(ORIG_IMEI2, id2j.imei2 + '\n');
+			}
+		} else {
+			let imei2_cache = trim(fs.readfile(IMEI2_CACHE) || '');
+			if (length(imei2_cache) == 15) cached_slow.imei2 = imei2_cache;
+			g_imei2_next_try_s = mono_now_s + 600;
+		}
+	}
+	cached_slow.original_imei2 = read_first(ORIG_IMEI2, cached_slow.imei2);
 
 	// 2. Mode & Band Lock Preferences
 	let pref = sh('qmicli -d qrtr://3 --nas-get-system-selection-preference');
@@ -2809,8 +2830,14 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 	let wcfg = read_first('/dev/.u60-wlan-gipaconfig', '');
 	if (wcfg == '') {
 		let ini_raw = fs.readfile('/data/openwrt-custom/state/WCNSS_qcom_cfg.ini') || '';
-		let im = match(ini_raw, /(?:^|\n)gIPAConfig=([^\r\n]+)/);
-		wcfg = im ? trim(im[1]) : '0';
+		wcfg = '0';
+		for (let line in split(ini_raw, '\n')) {
+			if (substr(line, 0, 11) != 'gIPAConfig=') continue;
+			let value = trim(substr(line, 11));
+			if (match(value, /^(0[xX][0-9A-Fa-f]+|[0-9]+)$/))
+				wcfg = match(value, /^(0[xX])?0+$/) ? '0' : value;
+			break;
+		}
 	}
 	let wdi3_active = !!(fs.access('/sys/module/wlan') && wcfg != '' && wcfg != '0' && wcfg != '0x0');
 	let ipacm_running = (supported && enabled) ? check_ipacm_running(mono_s) : false;
@@ -3404,6 +3431,7 @@ function build_full_state(ui_active) {
 		cfg_apn,
 		cfg_pdp,
 		imei: cached_slow.imei,
+		imei2: cached_slow.imei2,
 		wan_ipv4: wan_v4 || '--',
 		rx_bps,
 		tx_bps,
@@ -3489,6 +3517,8 @@ function build_full_state(ui_active) {
 			ambr_source: cached_slow.ambr_source,
 			imei: cached_slow.imei,
 			original_imei: cached_slow.original_imei,
+			imei2: cached_slow.imei2,
+			original_imei2: cached_slow.original_imei2,
 			iccid: cached_slow.iccid,
 			imsi: cached_slow.imsi,
 			mode_pref: cached_slow.mode_pref,

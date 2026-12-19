@@ -2140,6 +2140,116 @@ return view.extend({
 					])
 				]),
 
+				// Card A2: IMEI2 (second slot)
+				E('div', { 'class': 'ut-card', 'style': 'display:flex;flex-direction:column;gap:16px;' }, [
+					E('div', {}, [
+						E('h3', { 'class': 'ut-card-title' }, [ '第二卡槽 IMEI (IMEI2)' ]),
+						E('p', { 'class': 'ut-card-desc' }, [ '写入 [NV_EFS0] filepath=/nvm/context1/550，与卡槽1互不影响；重启设备生效。' ])
+					]),
+					E('div', { 'style': 'display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:12px;' }, [
+						E('div', { 'class': 'ut-stat-box' }, [
+							E('span', { 'style': 'font-size:12px;color:var(--ut-muted);' }, [ '当前 IMEI2' ]),
+							E('b', { 'id': 'u60-imei2-cur', 'class': 'ut-mono', 'style': 'font-size:15px !important;color:var(--ut-text);' }, [ m.imei2 || '--' ])
+						]),
+						E('div', { 'class': 'ut-stat-box' }, [
+							E('span', { 'style': 'font-size:12px;color:var(--ut-muted);' }, [ '出厂备份 IMEI2' ]),
+							E('b', { 'class': 'ut-mono', 'style': 'font-size:15px !important;color:#10b981;' }, [ m.original_imei2 || m.imei2 || '--' ])
+						])
+					]),
+					E('div', {}, [
+						E('label', { 'class': 'ut-label' }, [ '目标 15 位 IMEI2' ]),
+						E('input', {
+							'id': 'u60-imei2-input',
+							'type': 'text',
+							'maxlength': '15',
+							'class': 'ut-input ut-mono',
+							'placeholder': '输入 14 位（自动算校验位）或完整 15 位数字',
+							'value': m.imei2 || ''
+						})
+					]),
+					E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'ut-btn',
+							'click': function() {
+								var inp = document.getElementById('u60-imei2-input');
+								var v = (inp.value || '').replace(/\D/g, '');
+								if (v.length === 14) {
+									inp.value = v + calcLuhnCheckDigit(v);
+									toastInfo('已自动补全校验位：' + inp.value);
+								} else {
+									var base = '86824507';
+									for (var i = 0; i < 6; i++) base += String(Math.floor(Math.random() * 10));
+									inp.value = base + calcLuhnCheckDigit(base);
+								}
+							}
+						}, [ '随机生成 / 补全' ]),
+						E('button', {
+							'type': 'button',
+							'class': 'ut-btn',
+							'click': function() {
+								return fs.exec('/usr/bin/u60-ctl', [ 'get-imei2' ]).then(function(res) {
+									var j = {};
+									try { j = JSON.parse(res.stdout || '{}'); } catch (e) {}
+									var el = document.getElementById('u60-imei2-cur');
+									if (j.ok && j.imei2) {
+										if (el) el.textContent = j.imei2;
+										toastInfo('IMEI2：' + j.imei2 + '（' + (j.source || 'nv') + '）');
+									} else {
+										ui.addNotification(null, E('p', '读取 IMEI2 失败：' + (j.error || res.stdout || '')), 'warning');
+									}
+								});
+							}
+						}, [ '读取 IMEI2' ]),
+						E('button', {
+							'type': 'button',
+							'class': 'ut-btn',
+							'click': function() {
+								return fs.exec('/usr/bin/u60-ctl', [ 'restore-imei2' ]).then(function(res) {
+									var j = {};
+									try { j = JSON.parse(res.stdout || '{}'); } catch (e) {}
+									if (j.ok) toastInfo('已恢复出厂备份 IMEI2，重启设备后生效');
+									else ui.addNotification(null, E('p', '恢复失败：' + (j.error || res.stdout || '')), 'warning');
+								});
+							}
+						}, [ '恢复出厂' ]),
+						E('button', {
+							'type': 'button',
+							'class': 'ut-btn ut-btn-primary',
+							'click': function() {
+								var raw = (document.getElementById('u60-imei2-input').value || '').replace(/\D/g, '');
+								if (raw.length === 14) raw += calcLuhnCheckDigit(raw);
+								if (!isValidImei(raw)) {
+									ui.addNotification(null, E('p', 'IMEI2 长度或 Luhn 校验位不合法'), 'warning');
+									return;
+								}
+								if (m.imei && raw === m.imei) {
+									ui.addNotification(null, E('p', 'IMEI2 不能与 IMEI1 相同'), 'warning');
+									return;
+								}
+								ui.showModal('确认写入 IMEI2？', [
+									E('p', {}, [ '即将向第二卡槽 NV 写入 IMEI2：', E('b', {}, [ raw ]), '。与卡槽1互不影响，重启后生效。' ]),
+									E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
+										E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '取消' ]),
+										E('button', {
+											'class': 'btn cbi-button-action important',
+											'click': function() {
+												ui.hideModal();
+												return fs.exec('/usr/bin/u60-ctl', [ 'set-imei2', raw ]).then(function(res) {
+													var j = {};
+													try { j = JSON.parse(res.stdout || '{}'); } catch (e) {}
+													if (j.ok) toastInfo('IMEI2 写入完成 (' + raw + ')，重启设备后生效');
+													else ui.addNotification(null, E('p', 'IMEI2 写入失败：' + (res.stdout || '')), 'warning');
+												});
+											}
+										}, [ '确认写入' ])
+									])
+								]);
+							}
+						}, [ '写入 IMEI2' ])
+					])
+				]),
+
 				// Card B: Better-Speedtest Engine & Small-Screen Defaults
 				E('div', { 'class': 'ut-card', 'style': 'display:flex;flex-direction:column;gap:16px;' }, [
 					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;' }, [

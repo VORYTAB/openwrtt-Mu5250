@@ -62,6 +62,13 @@ class SignalingImprovementsTest(unittest.TestCase):
         self.assertEqual(rows[1]["log_id"], "B80A")
         self.assertTrue(rows[1]["dropped_in_zlog"])
         self.assertEqual(rows[1]["diag_seq"], 102)
+        self.assertTrue(rows[0]['qxdm_valid'])
+        self.assertFalse(rows[1]['qxdm_valid'])
+        self.assertEqual(rows[0]['recv_mono_us'] % 1000, 347)
+        self.assertEqual(rows[0]['ts_us'], 1000891)
+        for row in rows:
+            self.assertEqual(row['recv_mono_us'] // 1000, row['recv_mono_ms'])
+            self.assertEqual(row['ts_us'] // 1000, row['ts_ms'])
         self.assertEqual((st["zlog_matched"], st["zlog_missed"], st["diag_observed"]), (1, 1, 2))
         self.assertTrue({"dci_enabled", "dci_records", "ring_dropped", "poll_p99_us", "poll_max_us"}.issubset(st.keys()))
 

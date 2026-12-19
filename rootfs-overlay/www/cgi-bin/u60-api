@@ -364,6 +364,12 @@ if (action == 'status') {
 	respond(200, sh_json(`/usr/bin/u60-ctl set-imei ${sq(body.imei || '')}`));
 } else if (action == 'restore_imei') {
 	respond(200, sh_json('/usr/bin/u60-ctl restore-imei'));
+} else if (action == 'set_imei2') {
+	respond(200, sh_json(`/usr/bin/u60-ctl set-imei2 ${sq(body.imei || '')}`));
+} else if (action == 'get_imei2') {
+	respond(200, sh_json('/usr/bin/u60-ctl get-imei2'));
+} else if (action == 'restore_imei2') {
+	respond(200, sh_json('/usr/bin/u60-ctl restore-imei2'));
 } else if (action == 'at') {
 	respond(200, sh_json(`/usr/bin/u60-ctl at ${sq(body.cmd || '')}`));
 } else if (action == 'sms_list') {

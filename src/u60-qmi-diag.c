@@ -13,6 +13,9 @@
  *   4. lock-nr         - 5G NR SA Cell Lock (PCI + NR-ARFCN + SCS) via QMI NAS Msg 0x010E
  *   5. unlock-nr       - Clear 5G NR SA Cell Lock via QMI NAS Msg 0x010E
  *   6. set-imei        - Modify IMEI (NV 550 in /nvefs/nvconfig.ini) via libdiag.so.1 DCI EFS client
+ *      set-imei2       - Same for the second slot ([NV_EFS0] filepath=/nvm/context1/550)
+ *      get-imei2       - Read IMEI2 through the stock DMS subscription-2 binding,
+ *                        with NV 550 / nvconfig.ini / local cache fallbacks
  *   7. stream-neighbors- True real-time, zero-disk-IO 4G/5G neighbor cell engine via libdiag.so.1
  *                        CALLBACK_MODE (6) + 0x4B 0x44 0x9001 QSH live trace + QMI NAS 0x0043 fusion
  */
@@ -1399,24 +1402,163 @@ static int dci_send_sync(diag_send_dci_async_req_fn fn_send, int client_id,
 static int silence_stdout_begin(void);
 static void silence_stdout_end(int saved);
 static void efs_close_leaked_fds(diag_send_dci_async_req_fn pSend, int client_id);
-static int cmd_set_imei(const char *imei) {
+static int efs_read_blob(diag_send_dci_async_req_fn pSend, int client_id,
+                         const char *path, uint8_t *out, int max_len);
+
+/* ---------------- IMEI / IMEI2 shared helpers ---------------- */
+#define IMEI_INI_PATH    "/nvefs/nvconfig.ini"
+#define IMEI2_EFS_PATH   "/nvm/context1/550"
+#define IMEI2_CACHE_PATH "/data/openwrt-custom/state/imei2.txt"
+
+/* Format a 15-digit IMEI into the QC NV 550 9-byte BCD list: 0x08,0x8A,... */
+static void imei_format_par(const char *imei, char *out, size_t out_sz) {
+    int pos = 0;
+    out[0] = 0;
+    pos += snprintf(out + pos, out_sz - (size_t)pos, "0x08,0x%cA", imei[0]);
+    for (int i = 1; i + 1 < 15 && pos + 8 < (int)out_sz; i += 2)
+        pos += snprintf(out + pos, out_sz - (size_t)pos, ",0x%c%c", imei[i + 1], imei[i]);
+}
+
+/* Decode NV 550's 9-byte BCD ([0]=0x08, [1] high nibble = digit 1, [2..8] low/high). */
+static int decode_imei_bcd(const uint8_t *b, int len, char *out, size_t out_sz) {
+    if (!b || out_sz < 16) return 0;
+    int start = (len >= 9 && b[0] == 0x08) ? 1 : 0;
+    if (len - start < 8) return 0;
+    int pos = 0;
+    int d = (b[start] >> 4) & 0xf;
+    if (d > 9) return 0;
+    out[pos++] = (char)('0' + d);
+    for (int i = start + 1; i <= start + 7 && pos < 15; i++) {
+        int lo = b[i] & 0xf, hi = (b[i] >> 4) & 0xf;
+        if (lo > 9 || hi > 9) return 0;
+        out[pos++] = (char)('0' + lo);
+        if (pos < 15) out[pos++] = (char)('0' + hi);
+    }
+    out[pos] = 0;
+    return (pos == 15) ? pos : 0;
+}
+
+/* Parse "par=0x08,0x8A,..." value list into bytes. */
+static int parse_par_hex_list(const char *s, uint8_t *out, int max) {
+    int n = 0;
+    const char *q = s;
+    while (*q && n < max) {
+        while (*q == ' ' || *q == '\t' || *q == ',') q++;
+        if (!*q) break;
+        char *endp = NULL;
+        unsigned long v = strtoul(q, &endp, 0);
+        if (endp == q) break;
+        out[n++] = (uint8_t)v;
+        q = endp;
+    }
+    return n;
+}
+
+static const char *ini_find_section(const char *text, const char *section) {
+    size_t sl = strlen(section);
+    const char *p = text;
+    while ((p = strstr(p, section)) != NULL) {
+        if (p == text || p[-1] == '\n') return p;
+        p += sl;
+    }
+    return NULL;
+}
+
+/* Copy the "par=" value of [section] inside nvconfig.ini text. */
+static int ini_section_par(const char *text, const char *section, char *out, size_t out_sz) {
+    const char *p = ini_find_section(text, section);
+    if (!p) return -1;
+    const char *end = strstr(p + strlen(section), "\n[");
+    size_t blen = end ? (size_t)(end - p) : strlen(p);
+    char blk[512];
+    if (blen >= sizeof(blk)) blen = sizeof(blk) - 1;
+    memcpy(blk, p, blen);
+    blk[blen] = 0;
+    const char *par = strstr(blk, "par=");
+    if (!par) return -1;
+    par += 4;
+    size_t n = strcspn(par, "\r\n");
+    if (n >= out_sz) n = out_sz - 1;
+    memcpy(out, par, n);
+    out[n] = 0;
+    return (int)n;
+}
+
+/* Replace the [section] block (or append it) in an ini text buffer. Returns new length. */
+static int ini_upsert_section(char *ini, int len, const char *section, const char *block) {
+    static char tmp[2048];
+    const char *p = ini_find_section(ini, section);
+    size_t blen = strlen(block);
+    if (!p) {
+        if (len + (int)blen + 2 >= (int)sizeof(tmp)) return -1;
+        int t = 0;
+        memcpy(tmp, ini, (size_t)len);
+        t = len;
+        if (t > 0 && tmp[t - 1] != '\n') tmp[t++] = '\n';
+        memcpy(tmp + t, block, blen);
+        t += (int)blen;
+        memcpy(ini, tmp, (size_t)t);
+        return t;
+    }
+    const char *end = strstr(p + strlen(section), "\n[");
+    int head = (int)(p - ini);
+    int tail_off = end ? (int)(end + 1 - ini) : len;
+    int need = head + (int)blen + (len - tail_off);
+    if (need < 0 || need >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, ini, (size_t)head);
+    memcpy(tmp + head, block, blen);
+    memcpy(tmp + head + blen, ini + tail_off, (size_t)(len - tail_off));
+    memcpy(ini, tmp, (size_t)need);
+    return need;
+}
+
+/* Read a whole EFS file: regular-file OPEN/READ first, then special-item GET (0x0026134b). */
+static int efs_read_file_any(diag_send_dci_async_req_fn pSend, int client_id,
+                             const char *path, uint8_t *out, int max_len) {
+    int nb = efs_read_blob(pSend, client_id, path, out, max_len);
+    if (nb > 0) return nb;
+    uint8_t req[256];
+    int off = 0;
+    put_le32(req, &off, 0x0026134bU);
+    put_le32(req, &off, (uint32_t)max_len);
+    put_le32(req, &off, (uint32_t)(strlen(path) + 1));
+    req[off++] = 0;
+    req[off++] = 0;
+    memcpy(req + off, path, strlen(path) + 1);
+    off += (int)strlen(path) + 1;
+    int n = dci_send_sync(pSend, client_id, req, off);
+    int roff = (n >= 4 && (get_le32(g_dci_rsp_buf) & 0xffffU) == 0x134bU) ? 4 : 0;
+    if (n - roff < 8 || get_le32(g_dci_rsp_buf + roff + 4) != 0) return -1;
+    nb = (int)get_le32(g_dci_rsp_buf + roff);
+    if (nb > (n - roff - 8)) nb = n - roff - 8;
+    if (nb > max_len) nb = max_len;
+    if (nb > 0) memcpy(out, g_dci_rsp_buf + roff + 8, (size_t)nb);
+    return nb;
+}
+
+/* Write one IMEI into nvconfig.ini. slot 1 -> [NV_SYS0] nvcode=550,
+ * slot 2 -> [NV_EFS0] filepath=/nvm/context1/550; the other section is preserved. */
+static int cmd_set_imei_slot(int slot, const char *imei) {
+    if (slot != 2) slot = 1;
     if (!validate_imei_luhn(imei)) {
         printf("{\"ok\":false,\"error\":\"IMEI 必须为 15 位数字且通过 Luhn 校验位检查\"}\n");
         return 1;
     }
 
-    /* Format /nvefs/nvconfig.ini NV 550 9-byte UE-IMEI BCD representation */
     char par[128];
-    int pos = 0;
-    pos += snprintf(par + pos, sizeof(par) - pos, "0x08,0x%cA", imei[0]);
-    for (int i = 1; i + 1 < 15; i += 2) {
-        pos += snprintf(par + pos, sizeof(par) - pos, ",0x%c%c", imei[i + 1], imei[i]);
-    }
+    imei_format_par(imei, par, sizeof(par));
 
-    char ini_content[256];
-    int ini_len = snprintf(ini_content, sizeof(ini_content),
-                           "[NV_SYS0]\nset=1\ntype=2\nnvcode=550\nlen=9\npar=%s\n",
-                           par);
+    char block[256];
+    if (slot == 2)
+        snprintf(block, sizeof(block),
+                 "[NV_EFS0]\nset=1\ntype=2\nfilepath=%s\nlen=9\npar=%s\n",
+                 IMEI2_EFS_PATH, par);
+    else
+        snprintf(block, sizeof(block),
+                 "[NV_SYS0]\nset=1\ntype=2\nnvcode=550\nlen=9\npar=%s\n", par);
+
+    static char ini_content[2048];
+    int ini_len = 0;
 
     bool started_dr = false;
     pid_t dr_pid = ensure_diag_router(&started_dr);
@@ -1456,8 +1598,32 @@ static int cmd_set_imei(const char *imei) {
         return 1;
     }
     efs_close_leaked_fds(pSend, client_id);
+
+    /* Read the current nvconfig.ini so the other slot's section survives the rewrite. */
+    {
+        static uint8_t prev[2048];
+        int prev_len = efs_read_file_any(pSend, client_id, IMEI_INI_PATH, prev, (int)sizeof(prev) - 1);
+        bool unreadable = (prev_len < 0);
+        if (unreadable) prev_len = 0;
+        prev[prev_len] = 0;
+        memcpy(ini_content, prev, (size_t)prev_len);
+        ini_content[prev_len] = 0;
+        ini_len = ini_upsert_section(ini_content, prev_len,
+                                     (slot == 2) ? "[NV_EFS0]" : "[NV_SYS0]", block);
+        if (ini_len <= 0 || ini_len > 900) {
+            pRel(&client_id); pDeInit();
+            silence_stdout_end(saved_out);
+            stop_diag_router_if_ours(started_dr, dr_pid);
+            printf("{\"ok\":false,\"error\":\"nvconfig.ini merge failed\"}\n");
+            return 1;
+        }
+        ini_content[ini_len] = 0;
+        if (unreadable)
+            fprintf(stderr, "WARN nvconfig.ini unreadable, other slot section not preserved\n");
+    }
+
     /* EFS Open /nvefs/nvconfig.ini (0x0002134b, O_WRONLY|O_CREAT|O_TRUNC = 0x241, 0100666) */
-    const char *efs_path = "/nvefs/nvconfig.ini";
+    const char *efs_path = IMEI_INI_PATH;
     uint8_t req[1024];
     int off = 0;
     put_le32(req, &off, 0x0002134bU);
@@ -1520,7 +1686,339 @@ static int cmd_set_imei(const char *imei) {
         printf("{\"ok\":false,\"error\":\"EFS write failed written=%d errno=%d\"}\n", written, werr);
         return 1;
     }
-    printf("{\"ok\":true,\"imei\":\"%s\",\"par\":\"%s\",\"reboot_required\":true}\n", imei, par);
+    if (slot == 2) {
+        /* Cache the value so the status daemon can show IMEI2 without a DCI session. */
+        FILE *cf = fopen(IMEI2_CACHE_PATH, "w");
+        if (cf) { fprintf(cf, "%s\n", imei); fclose(cf); }
+    }
+    printf("{\"ok\":true,\"slot\":%d,\"imei\":\"%s\",\"par\":\"%s\",\"reboot_required\":true}\n",
+           slot, imei, par);
+    return 0;
+}
+
+/* -------------------- IMEI2 via stock DMS sub2 binding -------------------- */
+static void *dms_make_obj(void *svc, int *maj_out, int *min_out, int *tool_out, const char **sym_out) {
+    static const char sym[] = "dms_get_service_object_internal_v01";
+    if (maj_out) *maj_out = -1;
+    if (min_out) *min_out = -1;
+    if (tool_out) *tool_out = -1;
+    if (sym_out) *sym_out = NULL;
+
+    get_svc_obj_fn fn = (get_svc_obj_fn)dlsym(svc, sym);
+    if (!fn) return NULL;
+    if (maj_out) *maj_out = 1;
+    if (min_out) *min_out = 0x60;
+    if (tool_out) *tool_out = 6;
+    if (sym_out) *sym_out = sym;
+    return fn(1, 0x60, 6);
+}
+
+/* Exact stock DMS Get IDs response: result/error, four string fields, then MSN.
+ * The IMEI valid byte and ASCII string are at offsets 42 and 43. */
+static int dms_ids_send(void *clnt, qmi_client_send_msg_sync_fn send,
+                        char *imei, size_t imei_cap,
+                        int *send_rc_out, uint32_t *result_out,
+                        uint8_t *resp, size_t resp_cap) {
+    if (imei && imei_cap) imei[0] = 0;
+    if (!resp || resp_cap < 0x170 || !imei || imei_cap < 16) return -6;
+    memset(resp, 0, 0x170);
+    int rc = send(clnt, 0x0025, NULL, 0, resp, 0x170, 30000);
+    if (send_rc_out) *send_rc_out = rc;
+    uint32_t result = get_le32(resp);
+    if (result_out) *result_out = result;
+    if (rc != 0) return -1;
+    if (result != 0) return -2;
+    if (!resp[42]) return -3;
+
+    size_t n = 0;
+    while (n < 32 && resp[43 + n] >= '0' && resp[43 + n] <= '9') n++;
+    if (n != 15) return -4;
+    memcpy(imei, resp + 43, 15);
+    imei[15] = 0;
+    return validate_imei_luhn(imei) ? 0 : -5;
+}
+
+static void *dl_open_first(const char *const *names, unsigned int n) {
+    for (unsigned int i = 0; i < n; i++) {
+        if (!names[i] || !names[i][0]) continue;
+        void *h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h) return h;
+    }
+    return NULL;
+}
+
+static int imei2_probe(bool verbose, char *out_imei, size_t out_cap) {
+    int ret = -1;
+    int notifier_rc = -1, list_rc = -1, init_rc = -1;
+    int event_rc = -1, bind_rc = -1, ids_rc = -1, parse_rc = -100;
+    uint32_t event_result = UINT32_MAX, bind_result = UINT32_MAX, ids_result = UINT32_MAX;
+    unsigned int services = 0, entries = 0;
+    int maj = -1, min = -1, tool = -1;
+    const char *sym = NULL;
+    char error[64] = "", detail[160] = "";
+    char imei[16] = "";
+    void *obj = NULL, *notifier = NULL, *clnt = NULL;
+    void *gcc = NULL, *stdcpp = NULL, *enc = NULL, *logh = NULL, *cci = NULL, *svc = NULL;
+    qmi_client_notifier_init_fn notif_init = NULL;
+    qmi_client_get_service_list_fn get_list = NULL;
+    qmi_client_init_fn init_svc = NULL;
+    qmi_client_send_msg_sync_fn send = NULL;
+    qmi_client_release_fn release = NULL;
+    qmi_cci_os_signal_type os_notif, os_cli;
+    uint64_t infos_storage[64];
+    qmi_service_info *infos = (qmi_service_info *)infos_storage;
+    uint8_t event_req[21] = {0}, event_resp[8] = {0};
+    uint8_t bind_resp[16] = {0}, ids_resp[0x170] = {0};
+    uint32_t subscription = 2;
+
+    if (out_imei && out_cap) out_imei[0] = 0;
+    memset(&os_notif, 0, sizeof(os_notif));
+    memset(&os_cli, 0, sizeof(os_cli));
+    memset(infos_storage, 0, sizeof(infos_storage));
+
+    /* Load the stock ABI directly, without requiring manually created symlinks. */
+    static const char *gcc_names[] = {
+        "/proc/1/root/lib/libgcc_s.so.1", "/lib/libgcc_s.so.1", "/usr/lib/libgcc_s.so.1"
+    };
+    static const char *stdcpp_names[] = {
+        "/proc/1/root/usr/lib/libstdc++.so.6", "/proc/1/root/lib/libstdc++.so.6",
+        "/usr/lib/libstdc++.so.6", "/lib/libstdc++.so.6"
+    };
+    static const char *encdec_names[] = {
+        "/proc/1/root/usr/lib/libqmi_encdec.so.1", "/proc/1/root/lib/libqmi_encdec.so.1",
+        "libqmi_encdec.so.1", "/usr/lib/libqmi_encdec.so.1"
+    };
+    static const char *log_names[] = {
+        "/proc/1/root/usr/lib/liblog.so.0", "/proc/1/root/system/lib64/liblog.so",
+        "/proc/1/root/vendor/lib64/liblog.so", "liblog.so.0", "/usr/lib/liblog.so.0"
+    };
+    static const char *cci_names[] = {
+        "/proc/1/root/usr/lib/libqmi_cci.so.1", "/proc/1/root/usr/lib/libqmi_cci.so",
+        "libqmi_cci.so.1", "libqmi_cci.so", "/usr/lib/libqmi_cci.so.1"
+    };
+    static const char *svc_names[] = {
+        "/proc/1/root/usr/lib/libqmiservices.so", "/proc/1/root/usr/lib/libqmiservices.so.1",
+        "libqmiservices.so", "libqmiservices.so.1", "/usr/lib/libqmiservices.so"
+    };
+    gcc = dl_open_first(gcc_names, sizeof(gcc_names) / sizeof(gcc_names[0]));
+    stdcpp = dl_open_first(stdcpp_names, sizeof(stdcpp_names) / sizeof(stdcpp_names[0]));
+    logh = dl_open_first(log_names, sizeof(log_names) / sizeof(log_names[0]));
+    enc = dl_open_first(encdec_names, sizeof(encdec_names) / sizeof(encdec_names[0]));
+    cci = dl_open_first(cci_names, sizeof(cci_names) / sizeof(cci_names[0]));
+    svc = dl_open_first(svc_names, sizeof(svc_names) / sizeof(svc_names[0]));
+    if (!cci || !svc) {
+        snprintf(error, sizeof(error), "dlopen stock QMI failed");
+        const char *de = dlerror();
+        int k = 0;
+        for (const char *p = de ? de : "unknown"; *p && k < (int)sizeof(detail) - 1; p++)
+            detail[k++] = (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) ? ' ' : *p;
+        detail[k] = 0;
+        goto out;
+    }
+
+    notif_init = (qmi_client_notifier_init_fn)dlsym(cci, "qmi_client_notifier_init");
+    get_list = (qmi_client_get_service_list_fn)dlsym(cci, "qmi_client_get_service_list");
+    init_svc = (qmi_client_init_fn)dlsym(cci, "qmi_client_init");
+    send = (qmi_client_send_msg_sync_fn)dlsym(cci, "qmi_client_send_msg_sync");
+    release = (qmi_client_release_fn)dlsym(cci, "qmi_client_release");
+    if (!notif_init || !get_list || !init_svc || !send || !release) {
+        snprintf(error, sizeof(error), "missing QMI CCI symbol");
+        goto out;
+    }
+
+    obj = dms_make_obj(svc, &maj, &min, &tool, &sym);
+    if (!obj) {
+        snprintf(error, sizeof(error), "dms service object NULL");
+        goto out;
+    }
+
+    notifier_rc = notif_init(obj, &os_notif, &notifier);
+    if (notifier_rc != 0 || !notifier) {
+        snprintf(error, sizeof(error), "qmi_client_notifier_init failed");
+        goto out;
+    }
+
+    /* Stock first queries the count, then fills service_info and uses infos[0]. */
+    for (int retry = 0; retry < 15; retry++) {
+        services = 0;
+        list_rc = get_list(obj, NULL, NULL, &services);
+        if (list_rc == 0 && services > 0) break;
+        usleep(100000);
+    }
+    if (list_rc != 0 || services == 0) {
+        snprintf(error, sizeof(error), "DMS service unavailable");
+        goto out;
+    }
+    entries = 1;
+    list_rc = get_list(obj, infos, &entries, &services);
+    if (list_rc != 0 || entries == 0) {
+        snprintf(error, sizeof(error), "qmi_client_get_service_list failed");
+        goto out;
+    }
+
+    init_rc = init_svc(&infos[0], obj, NULL, NULL, &os_cli, &clnt);
+    if (init_rc != 0 || !clnt) {
+        snprintf(error, sizeof(error), "qmi_client_init failed");
+        goto out;
+    }
+
+    /* zte_topsw_mdm_set_event_report: msg 0x01, 21-byte request, 8-byte response. */
+    event_req[0] = event_req[1] = 1;
+    event_req[5] = event_req[6] = 1;
+    event_req[9] = event_req[10] = event_req[11] = event_req[12] = 1;
+    event_rc = send(clnt, 0x0001, event_req, sizeof(event_req),
+                    event_resp, sizeof(event_resp), 30000);
+    event_result = get_le32(event_resp);
+
+    /* zte_topsw_mdm_sub_binging: bind this same client to subscription 2. */
+    bind_rc = send(clnt, 0x0054, &subscription, sizeof(subscription),
+                   bind_resp, sizeof(bind_resp), 30000);
+    bind_result = get_le32(bind_resp);
+    if (bind_rc != 0 || bind_result != 0) {
+        snprintf(error, sizeof(error), "DMS subscription 2 bind failed");
+        goto out;
+    }
+
+    parse_rc = dms_ids_send(clnt, send, imei, sizeof(imei),
+                            &ids_rc, &ids_result, ids_resp, sizeof(ids_resp));
+    if (parse_rc != 0) {
+        snprintf(error, sizeof(error), "DMS Get IDs parse failed");
+        goto out;
+    }
+
+    if (out_imei && out_cap) {
+        size_t n = strlen(imei);
+        if (n >= out_cap) n = out_cap - 1;
+        memcpy(out_imei, imei, n);
+        out_imei[n] = 0;
+    }
+    ret = 2;
+
+out:
+    if (clnt && release) release(clnt);
+    if (notifier && release) release(notifier);
+    if (verbose) {
+        char ids_hex[121];
+        for (unsigned int i = 0; i < 60; i++)
+            snprintf(ids_hex + i * 2, 3, "%02x", ids_resp[i]);
+        ids_hex[120] = 0;
+        printf("{\"ok\":%s,\"obj\":\"%d.%d.%d\",\"obj_sym\":\"%s\","
+               "\"services\":%u,\"entries\":%u,\"notifier_rc\":%d,\"list_rc\":%d,"
+               "\"init_rc\":%d,\"event_rc\":%d,\"event_result\":%u,"
+               "\"bind_rc\":%d,\"bind_result\":%u,\"ids_rc\":%d,\"ids_result\":%u,"
+               "\"imei_valid\":%u,\"parse_rc\":%d,\"imei\":\"%s\","
+               "\"subscription\":%d,\"error\":\"%s\",\"detail\":\"%s\",\"ids_hex\":\"%s\"}\n",
+               ret >= 0 ? "true" : "false", maj, min, tool, sym ? sym : "",
+               services, entries, notifier_rc, list_rc, init_rc, event_rc, event_result,
+               bind_rc, bind_result, ids_rc, ids_result, ids_resp[42], parse_rc, imei,
+               ret >= 0 ? 2 : 0, error, detail, ids_hex);
+    }
+    if (svc) dlclose(svc);
+    if (cci) dlclose(cci);
+    (void)gcc;
+    (void)stdcpp;
+    (void)enc;
+    (void)logh;
+    return ret;
+}
+
+/* Read IMEI2 from the bound DMS sub2 client, then NV/ini/cache fallbacks. */
+static int cmd_get_imei2(void) {
+    char qimei[16] = {0};
+    int qsub = imei2_probe(false, qimei, sizeof(qimei));
+    if (qsub >= 0 && qimei[0] && validate_imei_luhn(qimei)) {
+        printf("{\"ok\":true,\"imei2\":\"%s\",\"source\":\"dms_sub2\",\"subscription\":%d}\n", qimei, qsub);
+        return 0;
+    }
+
+    bool started_dr = false;
+    pid_t dr_pid = ensure_diag_router(&started_dr);
+    int saved_out = silence_stdout_begin();
+    void *dh = dlopen("libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!dh) dh = dlopen("/proc/1/root/usr/lib/libdiag.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!dh) {
+        stop_diag_router_if_ours(started_dr, dr_pid);
+        silence_stdout_end(saved_out);
+        printf("{\"ok\":false,\"error\":\"dlopen libdiag.so.1 failed\"}\n");
+        return 1;
+    }
+
+    Diag_LSM_Init_fn pInit = (Diag_LSM_Init_fn)dlsym(dh, "Diag_LSM_Init");
+    Diag_LSM_DeInit_fn pDeInit = (Diag_LSM_DeInit_fn)dlsym(dh, "Diag_LSM_DeInit");
+    diag_register_dci_client_fn pReg = (diag_register_dci_client_fn)dlsym(dh, "diag_register_dci_client");
+    diag_get_dci_support_list_fn pList = (diag_get_dci_support_list_fn)dlsym(dh, "diag_get_dci_support_list");
+    diag_send_dci_async_req_fn pSend = (diag_send_dci_async_req_fn)dlsym(dh, "diag_send_dci_async_req");
+    diag_release_dci_client_fn pRel = (diag_release_dci_client_fn)dlsym(dh, "diag_release_dci_client");
+
+    if (!pInit || !pDeInit || !pReg || !pList || !pSend || !pRel || pInit(NULL) == 0) {
+        stop_diag_router_if_ours(started_dr, dr_pid);
+        silence_stdout_end(saved_out);
+        printf("{\"ok\":false,\"error\":\"Diag_LSM_Init failed\"}\n");
+        return 1;
+    }
+    int client_id = 0;
+    uint8_t reg_buf[256] = {0}, sig_buf[128] = {0};
+    if (pReg(&client_id, reg_buf, 0, sig_buf, (void *)dci_noop_cb) != DIAG_DCI_NO_ERROR ||
+        pList(reg_buf) != DIAG_DCI_NO_ERROR) {
+        pDeInit();
+        stop_diag_router_if_ours(started_dr, dr_pid);
+        silence_stdout_end(saved_out);
+        printf("{\"ok\":false,\"error\":\"DCI register failed\"}\n");
+        return 1;
+    }
+    efs_close_leaked_fds(pSend, client_id);
+
+    static uint8_t buf[4096];
+    char imei[16];
+    char source[16] = "";
+    bool ok = false;
+
+    int nb = efs_read_file_any(pSend, client_id, IMEI2_EFS_PATH, buf, (int)sizeof(buf) - 1);
+    if (nb > 0 && decode_imei_bcd(buf, nb, imei, sizeof(imei)) == 15) {
+        ok = true;
+        snprintf(source, sizeof(source), "%s", "nv");
+    }
+    if (!ok) {
+        int nl = efs_read_file_any(pSend, client_id, IMEI_INI_PATH, buf, (int)sizeof(buf) - 1);
+        if (nl > 0) {
+            char par[128];
+            buf[nl] = 0;
+            if (ini_section_par((const char *)buf, "[NV_EFS0]", par, sizeof(par)) > 0) {
+                uint8_t bcd[32];
+                int bn = parse_par_hex_list(par, bcd, (int)sizeof(bcd));
+                if (decode_imei_bcd(bcd, bn, imei, sizeof(imei)) == 15) {
+                    ok = true;
+                    snprintf(source, sizeof(source), "%s", "ini");
+                }
+            }
+        }
+    }
+
+    pRel(&client_id);
+    pDeInit();
+    silence_stdout_end(saved_out);
+    stop_diag_router_if_ours(started_dr, dr_pid);
+
+    if (!ok) {
+        /* Last resort: the value cached by the last successful set-imei2. */
+        FILE *cf = fopen(IMEI2_CACHE_PATH, "r");
+        if (cf) {
+            if (fgets(imei, sizeof(imei), cf)) {
+                size_t l = strlen(imei);
+                while (l && (imei[l - 1] == '\n' || imei[l - 1] == '\r')) imei[--l] = 0;
+                if (validate_imei_luhn(imei)) {
+                    ok = true;
+                    snprintf(source, sizeof(source), "%s", "cache");
+                }
+            }
+            fclose(cf);
+        }
+    }
+    if (!ok) {
+        printf("{\"ok\":false,\"error\":\"未读到 IMEI2（NV 550 第二卡槽项为空）\"}\n");
+        return 1;
+    }
+    printf("{\"ok\":true,\"imei2\":\"%s\",\"source\":\"%s\"}\n", imei, source);
     return 0;
 }
 
@@ -4662,6 +5160,11 @@ typedef struct {
     unsigned long long output_bytes;
     unsigned count, max_records, diag_observed, diag_queue_dropped;
     unsigned diag_callbacks, diag_valid_frames, diag_pending, diag_ambiguous;
+    unsigned b821_pairs, b821_200, nonpcch_pairs, nonpcch_200, b821_back, zlog_back;
+    uint64_t prev_z_ts, prev_rrc_ts, prev_rrc_us;
+    bool prev_nonpcch;
+    atomic_bool sched_published;
+    int set_rc, get_rc, policy, priority;
     bool diag_enabled, diag_shutdown_timeout;
     bool diag_mask_raw_sent, diag_mask_hdlc_sent;
     int diag_mask_raw_rc, diag_mask_hdlc_rc;
@@ -4723,6 +5226,30 @@ static bool sig_write_can_continue(SigCapture *cap, enum SigWriteResult status,
     return false;
 }
 
+/* Only one writer. Acquire/release protects the once-only scheduler snapshot. */
+static void sig_check_scheduler(SigCapture *cap, bool requested) {
+    struct sched_param sp = {.sched_priority = 10};
+    cap->set_rc = requested ? pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) : -1;
+    cap->get_rc = pthread_getschedparam(pthread_self(), &cap->policy, &sp);
+    cap->priority = cap->get_rc ? -1 : sp.sched_priority;
+    atomic_store_explicit(&cap->sched_published, true, memory_order_release);
+}
+
+static void sig_clock_status(FILE *fp, const SigCapture *cap) {
+    if (atomic_load_explicit(&cap->sched_published, memory_order_acquire)) {
+        const char *policy = cap->get_rc ? "unknown" : cap->policy == SCHED_FIFO ? "SCHED_FIFO" :
+            cap->policy == SCHED_RR ? "SCHED_RR" : cap->policy == SCHED_OTHER ? "SCHED_OTHER" : "other";
+        fprintf(fp, ",\"scheduler_requested\":\"%s\",\"scheduler_requested_priority\":%d,"
+                    "\"scheduler_effective\":\"%s\",\"scheduler_priority\":%d,"
+                    "\"scheduler_set_rc\":%d,\"scheduler_get_rc\":%d",
+                cap->set_rc < 0 ? "none" : "SCHED_FIFO", cap->set_rc < 0 ? 0 : 10,
+                policy, cap->priority, cap->set_rc, cap->get_rc);
+    }
+    fprintf(fp, ",\"b821_pairs\":%u,\"b821_cadence_200ms\":%u,\"b821_non_pcch_pairs\":%u,"
+                "\"b821_non_pcch_cadence_200ms\":%u,\"b821_qxdm_backsteps\":%u,\"zlog_qxdm_backsteps\":%u",
+            cap->b821_pairs, cap->b821_200, cap->nonpcch_pairs, cap->nonpcch_200, cap->b821_back, cap->zlog_back);
+}
+
 static bool sig_write_status(const SigCapture *cap, const char *path, bool running, time_t started, int duration,
                              unsigned count, unsigned fragments, unsigned errors,
                              unsigned truncated_errors,
@@ -4755,6 +5282,7 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
             cap->dci_enabled ? "true" : "false", cap->dci_records, cap->ring_dropped,
             cap->zlog_matched, cap->zlog_missed);
     sig_metrics_json(fp, cap->metrics);
+    sig_clock_status(fp, cap);
 #ifdef SIG_ENABLE_DIAG_AUX
     fprintf(fp, ",\"diag_observed\":%u,\"diag_queue_dropped\":%u,\"diag_callbacks\":%u,\"diag_valid_frames\":%u,"
                 "\"diag_pending\":%u,\"diag_enabled\":%s,\"diag_shutdown_timeout\":%s",
@@ -4972,7 +5500,7 @@ typedef struct {
     uint16_t decl_len;
     uint64_t qxdm_ts;
     uint64_t recv_mono_ms;
-    uint64_t wall_ms;
+    uint64_t recv_mono_us, wall_us;
     size_t len;
     uint8_t data[SIG_ZLOG_MAX];
     uint8_t *heap_data;
@@ -5019,9 +5547,9 @@ static void sig_ring_destroy(SigRawRing *r) {
     pthread_mutex_destroy(&r->lock);
 }
 
-static bool sig_ring_push(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_t log_id,
-                          uint16_t decl_len, uint64_t qxdm_ts, uint64_t recv_mono_ms,
-                          uint64_t wall_ms, const uint8_t *raw, size_t len) {
+static bool sig_ring_push_us(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_t log_id,
+                          uint16_t decl_len, uint64_t qxdm_ts, uint64_t recv_mono_us,
+                          uint64_t wall_us, const uint8_t *raw, size_t len) {
     if (!r || !r->slots || len > 65535u) return false;
     uint8_t *heap_buf = NULL;
     if (raw && len > SIG_ZLOG_MAX) {
@@ -5054,8 +5582,9 @@ static bool sig_ring_push(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_
     slot->log_id = log_id;
     slot->decl_len = decl_len;
     slot->qxdm_ts = qxdm_ts;
-    slot->recv_mono_ms = recv_mono_ms;
-    slot->wall_ms = wall_ms;
+    slot->recv_mono_ms = recv_mono_us / 1000;
+    slot->recv_mono_us = recv_mono_us;
+    slot->wall_us = wall_us;
     slot->len = len;
     if (raw && len > 0) {
         if (heap_buf) slot->heap_data = heap_buf;
@@ -5222,9 +5751,9 @@ static void sig_dci_log_cb(unsigned char *buf, int len) {
         if (!dup) {
             struct timespec rt;
             clock_gettime(CLOCK_REALTIME, &rt);
-            uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-            sig_ring_push(ring, SIG_SLOT_DCI_RECORD, 0, log_id, 0, qts,
-                          monotonic_ms(), wall_ms, raw, item_len);
+            uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+            sig_ring_push_us(ring, SIG_SLOT_DCI_RECORD, 0, log_id, 0, qts,
+                          sig_mono_us(), wall_us, raw, item_len);
         }
         p += adv;
         rem -= adv;
@@ -5312,7 +5841,7 @@ static void sig_dci_stop(SigDciCtx *ctx) {
 typedef struct {
     uint16_t log_id, item_len;
     uint32_t diag_seq;
-    uint64_t mono_ms, wall_ms;
+    uint64_t mono_ms, wall_us, mono_us;
 } SigDiagObservation;
 
 typedef struct {
@@ -5399,7 +5928,8 @@ static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t i
     }
     struct timespec rt;
     clock_gettime(CLOCK_REALTIME, &rt);
-    uint64_t now_mono = monotonic_ms();
+    uint64_t mono_us = sig_mono_us();
+    uint64_t now_mono = mono_us / 1000;
     atomic_store(&ctx->hint_log_id, log_id);
     atomic_fetch_add(&ctx->epoch, 1);
     if (log_id != 0xB800 && (log_id >> 8) == 0xB8) {
@@ -5413,7 +5943,7 @@ static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t i
         return;
     }
     SigDiagObservation observation = { log_id, item_len, diag_seq, now_mono,
-        (uint64_t)rt.tv_sec * 1000 + (uint64_t)rt.tv_nsec / 1000000 };
+        (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000, mono_us };
     ctx->queued[(ctx->head + ctx->count) % SIG_DIAG_QUEUE_CAP] = observation;
     ctx->count++;
 
@@ -5483,14 +6013,15 @@ static enum SigWriteResult sig_diag_write_observation(SigCapture *cap, FILE *out
     const char *family = sig_diag_aux_layer(item->log_id);
     const char *rat = ((item->log_id >> 8) == 0xB0) ? "LTE" : "NR";
     bool rrc = (item->log_id == 0xB821 || item->log_id == 0xB0C0);
-    char line[704];
+    char line[864];
     int n = snprintf(line, sizeof(line),
         "{\"capture_id\":\"%s\",\"recv_mono_ms\":%llu,\"ts_ms\":%llu,"
-        "\"seq\":%u,\"qxdm_ts\":\"0000000000000000\",\"log_id\":\"%04X\",\"log_type\":0,\"rat\":\"%s\","
+        "\"recv_mono_us\":%llu,\"ts_us\":%llu,\"qxdm_valid\":false,\"seq\":%u,\"qxdm_ts\":\"0000000000000000\",\"log_id\":\"%04X\",\"log_type\":0,\"rat\":\"%s\","
         "\"layer\":\"%s\",\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"DIAG 观测（内容未知）\","
         "\"source\":\"diag_secure\",\"opaque\":true,\"diag_observed\":true%s,\"diag_seq\":%u,"
         "\"diag_item_len\":%u,\"length\":0,\"record_len\":0,\"payload_hex\":\"\",\"raw_hex\":\"\"}\n",
-        cap->id, (unsigned long long)item->mono_ms, (unsigned long long)item->wall_ms,
+        cap->id, (unsigned long long)item->mono_ms, (unsigned long long)(item->wall_us / 1000),
+        (unsigned long long)item->mono_us, (unsigned long long)item->wall_us,
         cap->count + 1, item->log_id, rat, rrc ? "RRC" : "NAS", dir, rrc ? "UNKNOWN" : family,
         mark_dropped ? ",\"dropped_in_zlog\":true" : "",
         item->diag_seq, item->item_len);
@@ -5553,9 +6084,9 @@ static void sig_diag_aux_handle_pkt(SigDiagAuxCtx *ctx, const uint8_t *f, size_t
             if (ctx->ring && !atomic_load(&ctx->ring->stop) && !atomic_load(&ctx->ring->consumer_failed)) {
                 struct timespec rt;
                 clock_gettime(CLOCK_REALTIME, &rt);
-                uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-                sig_ring_push(ctx->ring, SIG_SLOT_AUX_RECORD, 0, log_id, 0, qts,
-                              monotonic_ms(), wall_ms, raw, item_len);
+                uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+                sig_ring_push_us(ctx->ring, SIG_SLOT_AUX_RECORD, 0, log_id, 0, qts,
+                              sig_mono_us(), wall_us, raw, item_len);
                 sig_wake_signal(ctx->wake, false);
             } else {
                 sig_diag_aux_enqueue(ctx, log_id, item_len, get_le32(raw + 4));
@@ -6019,6 +6550,30 @@ static void sig_expire_pending(SigMatcher *m, SigConsumerCtx *c, bool flush,
     c->cap->diag_pending += (unsigned)kept;
 }
 #endif
+/* Consumer-only: count received ZLOG bodies, not DIAG placeholders or DCI.
+ * A raw clock backstep is evidence about order, not a packet-loss counter. */
+static void sig_note_clock(SigCapture *c, const SigRawSlot *s, const char *channel) {
+    if (s->kind != SIG_SLOT_ZLOG_RECORD) return;
+    if (s->qxdm_ts && c->prev_z_ts > s->qxdm_ts) c->zlog_back++;
+    c->prev_z_ts = s->qxdm_ts;
+    if (s->log_id != 0xB821) return;
+    bool nonpcch = channel && strcmp(channel, "PCCH") != 0 && strcmp(channel, "UNKNOWN") != 0;
+    if (s->qxdm_ts && c->prev_rrc_ts > s->qxdm_ts) c->b821_back++;
+    if (c->prev_rrc_us && s->recv_mono_us >= c->prev_rrc_us) {
+        uint64_t dt = s->recv_mono_us - c->prev_rrc_us;
+        bool near = dt >= 198000 && dt <= 202000;
+        c->b821_pairs++;
+        c->b821_200 += near;
+        if (nonpcch && c->prev_nonpcch) {
+            c->nonpcch_pairs++;
+            c->nonpcch_200 += near;
+        }
+    }
+    c->prev_rrc_ts = s->qxdm_ts;
+    c->prev_rrc_us = s->recv_mono_us;
+    c->prev_nonpcch = nonpcch;
+}
+
 static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigAssembler *lte_asm,
                                    const SigPair *pair,
                                    const SigRawSlot *slot, const char **stop_reason) {
@@ -6062,6 +6617,7 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     } else {
         sig_parse_nas(src, raw, rlen, &p);
     }
+    sig_note_clock(c->cap, slot, p.channel);
     if (!p.emit) {
         c->fragments++;
         return true;
@@ -6088,10 +6644,13 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
                     "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
                     "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
             c->cap->id, (unsigned long long)slot->recv_mono_ms, c->cap->count + 1,
-            (unsigned long long)slot->wall_ms, (unsigned long long)slot->qxdm_ts,
+            (unsigned long long)(slot->wall_us / 1000), (unsigned long long)slot->qxdm_ts,
             src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
             p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
     sig_hex_json(record, p.payload, p.payload_len);
+    fprintf(record, ",\"recv_mono_us\":%llu,\"ts_us\":%llu,\"qxdm_valid\":%s",
+            (unsigned long long)slot->recv_mono_us, (unsigned long long)slot->wall_us,
+            slot->qxdm_ts ? "true" : "false");
     if (slot->kind == SIG_SLOT_DCI_RECORD)
         fprintf(record, ",\"source\":\"diag_dci\"");
     else if (slot->kind == SIG_SLOT_AUX_RECORD)
@@ -6660,12 +7219,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 
-    if (consumer_started && arm_count > 0) {
-        struct sched_param sp;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = 10;
-        (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-    }
+    if (consumer_started) sig_check_scheduler(&cap, arm_count > 0);
 
     bool next_woken_ambr = false;
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -6728,8 +7282,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
                     error_keys[next_error_key].length = length;
                     error_keys[next_error_key].ts = ts;
                     next_error_key = (next_error_key + 1) % (sizeof(error_keys) / sizeof(error_keys[0]));
-                    sig_ring_push(&ring, SIG_SLOT_TRUNC_ERR, loop_queries[i].type, id, length,
-                                  ts, recv_mono_ms, 0, NULL, 0);
+                    sig_ring_push_us(&ring, SIG_SLOT_TRUNC_ERR, loop_queries[i].type, id, length,
+                                  ts, query_end, 0, NULL, 0);
                 }
                 continue;
             }
@@ -6757,9 +7311,9 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             }
             struct timespec rt;
             clock_gettime(CLOCK_REALTIME, &rt);
-            uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-            sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, src->log_type, actual_id, 0, qxdm_ts,
-                          recv_mono_ms, wall_ms, raw, rlen);
+            uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+            sig_ring_push_us(&ring, SIG_SLOT_ZLOG_RECORD, src->log_type, actual_id, 0, qxdm_ts,
+                          query_end, wall_us, raw, rlen);
         }
 
         if (fresh) last_fresh_mono = monotonic_ms();
@@ -7140,7 +7694,7 @@ static int cmd_nfc_set(bool enable, const char *ssid, const char *enc, const cha
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|hst-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|hst-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|set-imei2|get-imei2|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
@@ -7164,7 +7718,17 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "unlock-nr") == 0) {
         return cmd_cell_lock_nr(false, 0, 0, 0, 0);
     } else if (strcmp(cmd, "set-imei") == 0 && argc >= 3) {
-        return cmd_set_imei(argv[2]);
+        return cmd_set_imei_slot(1, argv[2]);
+    } else if (strcmp(cmd, "set-imei2") == 0 && argc >= 3) {
+        return cmd_set_imei_slot(2, argv[2]);
+    } else if (strcmp(cmd, "get-imei2") == 0) {
+        return cmd_get_imei2();
+    } else if (strcmp(cmd, "probe-imei2") == 0) {
+        /* Diagnostic: reproduce the stock DMS sub2 registration and Get IDs call. */
+        char v[16] = {0};
+        int subscription = imei2_probe(true, v, sizeof(v));
+        printf("{\"picked_subscription\":%d,\"picked_imei\":\"%s\"}\n", subscription, v);
+        return 0;
     } else if (strcmp(cmd, "get-voice-nv") == 0) {
         return cmd_voice_nv(false, false);
     } else if (strcmp(cmd, "set-voice-nv") == 0 && argc >= 3) {

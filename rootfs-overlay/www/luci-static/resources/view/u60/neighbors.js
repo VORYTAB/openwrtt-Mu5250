@@ -19,7 +19,35 @@ function parseJsonStdout(res) {
 }
 
 function ctlSig(args) {
-	return fs.exec('/usr/bin/u60-ctl', [ 'signaling' ].concat(args || [])).then(parseJsonStdout);
+	var cmd = '/usr/bin/u60-ctl', params = [ 'signaling' ].concat(args || []);
+	// rpcd file.exec rejects large stdout with UBUS_STATUS_NOT_SUPPORTED.
+	// LuCI's authenticated CGI transport streams stdout without that limit.
+	// Only retry read-only calls. Never replay a capture start/stop/clear.
+	if (params[1] === 'list' || params[1] === 'detail') {
+		var list = params[1] === 'list';
+		function read(argv, direct) {
+			var req = direct ? fs.exec_direct(cmd, argv, 'text') : fs.exec(cmd, argv);
+			return req.then(function(res) {
+				var reply = parseJsonStdout(direct ? { stdout: res } : res);
+				if (!reply || (list ? !Array.isArray(reply.items) : !('ok' in reply)))
+					throw new Error('无效的信令响应');
+				return reply;
+			});
+		}
+		function fallback() {
+			function attempt(limit) {
+				var argv = list ? [ 'signaling', 'list', String(limit) ] : params;
+				return read(argv, false).catch(function(err) {
+					if (!list || err.name !== 'UnsupportedError' || limit <= 10) throw err;
+					return attempt(Math.max(10, Math.floor(limit / 2)));
+				});
+			}
+			return attempt(list ? Math.min(Number(params[2]) || 100, 100) : 0);
+		}
+		if (typeof fs.exec_direct !== 'function') return fallback();
+		return read(params, true).catch(fallback);
+	}
+	return fs.exec(cmd, params).then(parseJsonStdout);
 }
 
 function inferScs(band, arfcn) {
@@ -348,12 +376,13 @@ return view.extend({
 		var wantNbrLive = forceBoth || this.activePane === 'nbr';
 
 		var pSig = wantSigLive
-			? Promise.all([ ctlSig([ 'status' ]), ctlSig([ 'list', '500' ]) ])
+			? Promise.all([ ctlSig([ 'status' ]).catch(function() { return self.readSigStatusPassive(); }),
+				ctlSig([ 'list', '500' ]).catch(function(err) { return { listError: err.name || 'Error' }; }) ])
 			: Promise.all([ this.readSigStatusPassive(), Promise.resolve(null) ]);
 
 		var canStreamNbr = wantNbrLive && this.nbrStreaming && (Date.now() >= this.lockBusyUntil);
 		var pNbr = canStreamNbr
-			? fs.exec('/usr/bin/u60-ctl', [ 'neighbors' ]).then(parseJsonStdout)
+			? fs.exec('/usr/bin/u60-ctl', [ 'neighbors' ]).then(parseJsonStdout).catch(function() { return self.readNbrPassive(); })
 			: this.readNbrPassive();
 
 		var run = Promise.all([ pState, pSig, pNbr ]).then(function(res) {
@@ -362,7 +391,10 @@ return view.extend({
 			self.lastLock = (self.lastModem && self.lastModem.cell_lock) || null;
 			if (gen === self._pollGen) {
 				if (res[1] && res[1][0]) self.sigStatus = Object.assign({}, self.sigStatus, res[1][0]);
-				if (res[1] && res[1][1] && Array.isArray(res[1][1].items)) self.sigItems = res[1][1].items;
+				if (res[1] && res[1][1]) {
+					self.sigListError = res[1][1].listError || '';
+					self.sigItems = Array.isArray(res[1][1].items) ? res[1][1].items : [];
+				}
 			}
 			self.lastNbr = res[2] || {};
 			return res;
@@ -379,7 +411,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261216-p2';
+			script.src = '/u60/sig-flow.js?v=20261217-cell1';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);
@@ -387,6 +419,7 @@ return view.extend({
 		this.activePane = (typeof window !== 'undefined' && window.location && window.location.hash === '#nbr') ? 'nbr' : 'sig';
 		this.sigStatus = {};
 		this.sigItems = [];
+		this.sigListError = '';
 		this.sigBusy = false;
 		this.detailBusy = false;
 		this.sigWarmed = false;
@@ -633,6 +666,10 @@ return view.extend({
 			}
 			dec.className = dc;
 			dec.textContent = dt;
+			if (this.sigListError) {
+				dec.className = 'u60-ns-decbadge warn';
+				dec.textContent = '信令列表读取失败（' + this.sigListError + '），自动重试中；邻区仍可用';
+			}
 		}
 
 		this.syncSigPciOptions();
@@ -867,7 +904,7 @@ return view.extend({
 		if (shtLabel)
 			metaItems.push(metaBox('NAS 安全头 (SHT)', shtLabel));
 		if (rec.recv_mono_ms != null)
-			metaItems.push(metaBox('主机接收时间（单调毫秒）', rec.recv_mono_ms));
+			metaItems.push(metaBox('主机接收时间（单调）', rec.recv_mono_us != null ? rec.recv_mono_us + ' µs' : rec.recv_mono_ms + ' ms'));
 		if (rec.dnn)
 			metaItems.push(metaBox('DNN', rec.dnn));
 		if (Array.isArray(rec.five_qi) && rec.five_qi.length)

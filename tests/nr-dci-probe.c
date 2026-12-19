@@ -56,8 +56,8 @@ static void nr_probe_cb(unsigned char *p, int len) {
         if (id >= 0) {
             nr[id].records++;
             if (size > nr[id].max_record) nr[id].max_record = (unsigned)size;
-            sig_ring_push(&queue, SIG_SLOT_DCI_RECORD, 0, nr[id].id, 0, 0,
-                          monotonic_ms(), 0, p, size);
+            sig_ring_push_us(&queue, SIG_SLOT_DCI_RECORD, 0, nr[id].id, 0, 0,
+                          sig_mono_us(), 0, p, size);
         } else if (sig_le16(p + 2) == 0xB0C0) lte_control++;
         else unknown++;
         p += size; left -= size;

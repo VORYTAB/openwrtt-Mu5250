@@ -119,17 +119,96 @@ static void garray_to_ipv6_str(GArray *arr, gchar out[INET6_ADDRSTRLEN])
     inet_ntop(AF_INET6, &in6, out, INET6_ADDRSTRLEN);
 }
 
+/* Bounded in-process history.  The top-level fields remain for old readers;
+ * history is advisory and not a lossless event queue.  We intentionally do
+ * not import the old file on daemon restart, so stale events cannot masquerade
+ * as new notifications.  The latest old record remains until a new indication
+ * overwrites the file. */
+typedef struct {
+    gint64 mono_us;
+    guint family;
+    const char *status;
+    gint reason;
+    gint verbose_type;
+    gint verbose_code;
+} WdsNote;
+
+#define WDS_NOTE_HISTORY_MAX 16
+static WdsNote g_wds_note_history[WDS_NOTE_HISTORY_MAX];
+static guint g_wds_note_history_count;
+
+static const char *wds_status_name(QmiWdsConnectionStatus status)
+{
+    return status == QMI_WDS_CONNECTION_STATUS_CONNECTED ? "connected" :
+           status == QMI_WDS_CONNECTION_STATUS_DISCONNECTED ? "disconnected" :
+           status == QMI_WDS_CONNECTION_STATUS_SUSPENDED ? "suspended" :
+           status == QMI_WDS_CONNECTION_STATUS_AUTHENTICATING ? "authenticating" : "unknown";
+}
+
+static void wds_note_push(WdsNote note)
+{
+    if (g_wds_note_history_count < WDS_NOTE_HISTORY_MAX) {
+        g_wds_note_history[g_wds_note_history_count++] = note;
+        return;
+    }
+    memmove(g_wds_note_history, g_wds_note_history + 1,
+            sizeof(g_wds_note_history[0]) * (WDS_NOTE_HISTORY_MAX - 1));
+    g_wds_note_history[WDS_NOTE_HISTORY_MAX - 1] = note;
+}
+
+static void wds_note_append_json(GString *json, const WdsNote *note)
+{
+    g_string_append_printf(json,
+        "{\"mono_us\":%" G_GINT64_FORMAT ",\"family\":%u,\"status\":\"%s\","
+        "\"reason\":%d,\"verbose_type\":%d,\"verbose_code\":%d}",
+        note->mono_us, note->family, note->status, note->reason,
+        note->verbose_type, note->verbose_code);
+}
+
+/* Observe only the WDS client that owns the call.  No addresses, handles or
+ * APNs are written, and no Connected event is invented. */
+static void publish_wds_note(QmiClientWds *client,
+                             QmiIndicationWdsPacketServiceStatusOutput *output,
+                             AppCtx *ctx, QmiWdsConnectionStatus status)
+{
+    if (!ctx->state_file || strcmp(ctx->state_file, "/tmp/run/u60-5g.env") != 0)
+        return;
+    QmiWdsCallEndReason reason;
+    QmiWdsVerboseCallEndReasonType kind;
+    gint16 code;
+    gboolean has_reason = qmi_indication_wds_packet_service_status_output_get_call_end_reason(output, &reason, NULL);
+    gboolean verbose = qmi_indication_wds_packet_service_status_output_get_verbose_call_end_reason(output, &kind, &code, NULL);
+    WdsNote note = {
+        .mono_us = g_get_monotonic_time(), .family = client == ctx->wds6 ? 6 : 4,
+        .status = wds_status_name(status), .reason = has_reason ? (gint)reason : -1,
+        .verbose_type = verbose ? (gint)kind : -1, .verbose_code = verbose ? (gint)code : -1
+    };
+    wds_note_push(note);
+    GString *json = g_string_new(NULL);
+    g_string_append_printf(json,
+        "{\"mono_us\":%" G_GINT64_FORMAT ",\"family\":%u,\"status\":\"%s\","
+        "\"reason\":%d,\"verbose_type\":%d,\"verbose_code\":%d,\"history\":[",
+        note.mono_us, note.family, note.status, note.reason, note.verbose_type, note.verbose_code);
+    for (guint i = 0; i < g_wds_note_history_count; ++i) {
+        if (i) g_string_append_c(json, ',');
+        wds_note_append_json(json, &g_wds_note_history[i]);
+    }
+    g_string_append(json, "]}\n");
+    (void)g_file_set_contents("/tmp/run/u60-wds-indication.json", json->str, -1, NULL);
+    g_string_free(json, TRUE);
+}
+
 static void on_packet_service_status(QmiClientWds *client,
                                      QmiIndicationWdsPacketServiceStatusOutput *output,
                                      AppCtx *ctx)
 {
-    (void)client;
     QmiWdsConnectionStatus status;
     gboolean reconf = FALSE;
     if (ctx->shutting_down)
         return;
     if (qmi_indication_wds_packet_service_status_output_get_connection_status(
             output, &status, &reconf, NULL)) {
+        publish_wds_note(client, output, ctx, status);
         if (status == QMI_WDS_CONNECTION_STATUS_DISCONNECTED) {
             g_printerr("u60-qmi-wwan: modem reported session disconnected, exiting for reconnect\n");
             start_teardown(ctx, 2);
